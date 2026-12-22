@@ -350,6 +350,31 @@ fn set_country(d: &dyn Device, cc: &str, set_by_module: bool) {
     run("iw", &["dev", "wlan0", "set", "type", "__ap"]);
 }
 
+fn try_set_factory_mac(d: &dyn Device, iface: &str, mac: &str) {
+    let has_mac = |name: &str| {
+        d.read(&format!("/sys/class/net/{name}/address"))
+            .is_some_and(|addr| addr.trim().eq_ignore_ascii_case(mac))
+    };
+    if has_mac(iface) {
+        return;
+    }
+    // B31 的 main_5g 可能填了 wlan0 的地址，驱动已从 wlan_mac.bin 分配独立地址。
+    for other in d.list("/sys/class/net") {
+        if other.starts_with("wlan") && other != iface && has_mac(&other) {
+            tracing::warn!("{iface} 的原厂 MAC {mac} 已由 {other} 使用，保留驱动分配的地址");
+            return;
+        }
+    }
+    if let Err(e) = d.run("ip", &["link", "set", "dev", iface, "address", mac]) {
+        tracing::warn!("设置 {iface} 的原厂 MAC {mac} 失败，保留当前地址，{e:#}");
+    }
+}
+
+fn is_ap(d: &dyn Device, iface: &str) -> bool {
+    d.run("iw", &["dev", iface, "info"])
+        .is_ok_and(|info| info.lines().any(|line| line.trim() == "type AP"))
+}
+
 pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
     if !cfg.enabled {
         s.stop("hostapd");
@@ -365,12 +390,13 @@ pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
     let iface = interface(cfg.band);
     s.stop("hostapd");
     set_country(d, cc, set_by_module);
-    let phy = d
-        .list("/sys/class/ieee80211")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "phy0".into());
-    if !d.exists(&format!("/sys/class/net/{iface}")) {
+    let created = !d.exists(&format!("/sys/class/net/{iface}"));
+    if created {
+        let phy = d
+            .list("/sys/class/ieee80211")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "phy0".into());
         d.run(
             "iw",
             &["phy", &phy, "interface", "add", iface, "type", "__ap"],
@@ -380,9 +406,11 @@ pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
         let _ = d.run("ip", &["link", "set", "dev", iface, action]);
     }
     if let Some(mac) = factory.mac {
-        d.run("ip", &["link", "set", "dev", iface, "address", &mac])?;
+        try_set_factory_mac(d, iface, &mac);
     }
-    d.run("iw", &["dev", iface, "set", "type", "__ap"])?;
+    if !created && !is_ap(d, iface) {
+        d.run("iw", &["dev", iface, "set", "type", "__ap"])?;
+    }
     d.remove(&format!("{CONTROL}/{iface}"));
     let exe = if d.exists("/usr/sbin/hostapd") {
         "/usr/sbin/hostapd"
@@ -464,9 +492,7 @@ fn kernel_ap_enabled(d: &dyn Device, iface: &str) -> bool {
     let state = d.read(&format!("/sys/class/net/{iface}/operstate"));
     match state.as_deref().map(str::trim) {
         Some("up") => true,
-        Some("unknown") | None => d
-            .run("iw", &["dev", iface, "info"])
-            .is_ok_and(|info| info.lines().any(|line| line.trim() == "type AP")),
+        Some("unknown") | None => is_ap(d, iface),
         _ => false,
     }
 }
@@ -630,9 +656,87 @@ mod tests {
         assert!(log[2..]
             .iter()
             .any(|cmd| cmd == "iw phy phy0 interface add wlan2 type __ap"));
+        assert!(!log.iter().any(|cmd| cmd == "iw dev wlan2 set type __ap"));
         assert!(log.last().unwrap().starts_with("spawn hostapd "));
         assert!(s.running("hostapd"));
     }
+
+    fn existing_wlan2() -> (crate::mock::Fake, WifiConfig) {
+        let d = crate::mock::Fake::default();
+        d.put(INI, "END\n");
+        d.put(WLAN0, "");
+        d.put("iw reg get", "phy#0\ncountry CN:");
+        d.put("/sys/class/net/wlan2", "");
+        d.put("/sys/class/net/wlan2/address", "5c:4d:bf:a6:a4:64\n");
+        d.put("iw dev wlan2 info", "Interface wlan2\n\ttype AP\n");
+        d.put(
+            "/etc/config/wireless",
+            "config wifi-iface 'main_5g'\n option macaddr '5C:4D:BF:AE:A4:64'",
+        );
+        let cfg = WifiConfig {
+            passphrase: Some("wifi-test".into()),
+            ..Default::default()
+        };
+        (d, cfg)
+    }
+
+    #[test]
+    fn factory_mac_conflicting_with_wlan0_keeps_driver_address() {
+        let (d, cfg) = existing_wlan2();
+        d.put("/sys/class/net/wlan0/address", "5c:4d:bf:ae:a4:64\n");
+        let mut s = Services::default();
+        start(&d, &mut s, &cfg).unwrap();
+        assert!(!d
+            .take()
+            .iter()
+            .any(|cmd| cmd.starts_with("ip link set dev wlan2 address ")));
+        assert!(s.running("hostapd"));
+    }
+
+    #[test]
+    fn rejected_factory_mac_does_not_block_hostapd() {
+        let (d, cfg) = existing_wlan2();
+        d.put("/sys/class/net/br-lan/address", "5c:4d:bf:ae:a4:64\n");
+        let set_mac = "ip link set dev wlan2 address 5C:4D:BF:AE:A4:64";
+        d.put(&format!("fail:{set_mac}"), "");
+        let mut s = Services::default();
+        start(&d, &mut s, &cfg).unwrap();
+        assert!(d.take().iter().any(|cmd| cmd == set_mac));
+        assert!(s.running("hostapd"));
+    }
+
+    #[test]
+    fn existing_ap_with_matching_mac_needs_no_reconfiguration() {
+        let (d, cfg) = existing_wlan2();
+        d.put("/sys/class/net/wlan2/address", "5c:4d:bf:ae:a4:64\n");
+        let mut s = Services::default();
+        start(&d, &mut s, &cfg).unwrap();
+        let log = d.take();
+        assert!(!log
+            .iter()
+            .any(|cmd| cmd.starts_with("ip link set dev wlan2 address ")));
+        assert!(log.iter().any(|cmd| cmd == "iw dev wlan2 info"));
+        assert!(!log.iter().any(|cmd| cmd == "iw dev wlan2 set type __ap"));
+        assert!(s.running("hostapd"));
+    }
+
+    #[test]
+    fn existing_managed_interface_must_switch_to_ap() {
+        let (d, cfg) = existing_wlan2();
+        d.put("iw dev wlan2 info", "Interface wlan2\n\ttype managed\n");
+        let mut s = Services::default();
+        start(&d, &mut s, &cfg).unwrap();
+        assert!(d
+            .take()
+            .iter()
+            .any(|cmd| cmd == "iw dev wlan2 set type __ap"));
+        assert!(s.running("hostapd"));
+
+        d.put("fail:iw dev wlan2 set type __ap", "");
+        assert!(start(&d, &mut s, &cfg).is_err());
+        assert!(!s.running("hostapd"));
+    }
+
     #[test]
     fn driver_waits_are_bounded_and_missing_wlan0_stops_ap_setup() {
         let d = crate::mock::Fake::default();

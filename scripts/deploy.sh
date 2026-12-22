@@ -79,7 +79,8 @@ device_adb() {
 }
 remote() {
     if [ "$transport" = adb ]; then
-        device_adb shell -T sh -s
+        _cmd="$(cat)"
+        device_adb shell "$_cmd"
     else
         ssh -T "$host" sh -s
     fi

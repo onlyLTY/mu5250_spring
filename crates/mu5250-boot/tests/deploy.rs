@@ -45,7 +45,7 @@ fn deploy(transport: &[&str]) {
         test "$1 $2" = "-s serial-1"
         shift 2
         case "$1" in
-            shell) test "$*" = "shell -T sh -s"; exec sh -s ;;
+            shell) shift; test "$1" != "-T"; exec sh -c "$*" ;;
             push) cp "$2" "$3" ;;
             *) exit 1 ;;
         esac
