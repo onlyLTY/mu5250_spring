@@ -4,7 +4,8 @@ use crate::{
 };
 use mu5250_proto::{
     config::{BandSelection, ChargePolicy, NetworkMode, ProxyMode},
-    esim::{EsimProfile, SimSlot, SimSlotInfo},
+    esim::{EsimProfile, SimKind, SimSlot, SimSlotInfo},
+    ipc::ErrorCode,
     sms::{SmsDirection, SmsMessage},
     IpcEvent, IpcRequest, IpcResponse,
 };
@@ -112,11 +113,15 @@ impl Controller {
         Some(req)
     }
 
+    fn clear_profiles(&mut self, ui: &MainWindow) {
+        self.profiles.clear();
+        model::profiles(ui, &[]);
+    }
+
     fn clear_slot(&mut self, ui: &MainWindow) {
         self.sms_event_seen = false;
         self.refresh_pending = false;
-        self.profiles.clear();
-        model::profiles(ui, &[]);
+        self.clear_profiles(ui);
         ui.set_sms("No messages".into());
         ui.set_sms_number("Inbox".into());
     }
@@ -136,7 +141,12 @@ impl Controller {
 
     fn slots(&mut self, ui: &MainWindow, slots: &[SimSlotInfo]) -> Vec<IpcRequest> {
         if let Some(active) = slots.iter().find(|s| s.active) {
-            self.select(ui, active.slot)
+            let mut requests = self.select(ui, active.slot);
+            if active.kind == SimKind::Uicc {
+                self.clear_profiles(ui);
+                requests.retain(|req| !matches!(req, IpcRequest::ListEsimProfiles { .. }));
+            }
+            requests
         } else {
             ui.set_slot(0);
             vec![]
@@ -253,8 +263,18 @@ impl Controller {
                 }
             }
             Reply(req, IpcResponse::Error { code, message }) => {
-                if matches!(req,ListEsimProfiles {slot} if slot==self.slot) {
-                    self.refresh_pending = false;
+                if let ListEsimProfiles { slot } = req {
+                    if slot != self.slot {
+                        return vec![];
+                    }
+                    let manual = std::mem::take(&mut self.refresh_pending);
+                    if code == ErrorCode::NotEuicc || (!manual && code == ErrorCode::Unsupported) {
+                        self.clear_profiles(ui);
+                        if manual {
+                            self.toast(ui, "Standard SIM (no eUICC)", false);
+                        }
+                        return vec![];
+                    }
                 }
                 self.toast(
                     ui,

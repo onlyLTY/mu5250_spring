@@ -3,6 +3,7 @@ use crate::controller::Controller;
 use crate::ipc_client::Update;
 use mu5250_proto::{
     esim::{EsimProfile, ProfileClass, ProfileState, SimKind, SimSlot, SimSlotInfo},
+    ipc::ErrorCode,
     sms::{SmsDirection, SmsMessage},
     IpcEvent, IpcRequest, IpcResponse,
 };
@@ -141,6 +142,101 @@ fn navigation_and_confirm_dialog_require_two_taps() {
     }
 }
 
+fn profile_snapshot(slot: SimSlot, iccid: &str) -> Update {
+    Update::Reply(
+        IpcRequest::ListEsimProfiles { slot },
+        IpcResponse::EsimProfiles {
+            slot,
+            profiles: vec![EsimProfile {
+                iccid: iccid.into(),
+                isd_p_aid: String::new(),
+                state: ProfileState::Disabled,
+                provider: String::new(),
+                name: "测试".into(),
+                nickname: None,
+                class: ProfileClass::Operational,
+            }],
+        },
+    )
+}
+
+fn profile_error(slot: SimSlot, code: ErrorCode) -> Update {
+    Update::Reply(
+        IpcRequest::ListEsimProfiles { slot },
+        IpcResponse::Error {
+            code,
+            message: format!("{code:?}"),
+        },
+    )
+}
+
+#[test]
+fn background_profile_checks_are_silent_on_standard_sims() {
+    use slint::Model;
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    let mut c = Controller::default();
+    c.update(ui, Update::Connected(true));
+    let slot = SimSlot::Slot1;
+    for code in [ErrorCode::NotEuicc, ErrorCode::Unsupported] {
+        c.update(ui, profile_snapshot(slot, "8986001234567890123"));
+        assert_eq!(ui.get_profiles().row_count(), 1);
+        c.update(ui, profile_error(slot, code));
+        assert_eq!(ui.get_profiles().row_count(), 0);
+        assert!(c.action(ui, Action::Enable, 0).is_none());
+        assert!(ui.get_toast().is_empty());
+        assert!(c.toast_expiry.is_none());
+    }
+}
+
+#[test]
+fn manual_refresh_on_standard_sim_shows_a_hint_even_after_a_late_reply() {
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    let mut c = Controller::default();
+    c.update(ui, Update::Connected(true));
+    let slot = SimSlot::Slot2;
+    let requests = c.update(
+        ui,
+        Update::Reply(
+            IpcRequest::ListSimSlots,
+            IpcResponse::SimSlots {
+                slots: vec![SimSlotInfo {
+                    slot,
+                    kind: SimKind::Uicc,
+                    active: true,
+                    iccid: None,
+                    eid: None,
+                }],
+            },
+        ),
+    );
+    assert_eq!(requests, [IpcRequest::ListSms { slot }]);
+    let req = c.action(ui, Action::Refresh, 0).unwrap();
+    assert_eq!(req, IpcRequest::ListEsimProfiles { slot });
+    c.update(ui, profile_error(SimSlot::Slot1, ErrorCode::NotEuicc));
+    assert_eq!(ui.get_toast(), "Sending request...");
+    c.update(ui, profile_error(slot, ErrorCode::NotEuicc));
+    assert_eq!(ui.get_toast(), "Standard SIM (no eUICC)");
+    assert!(!ui.get_failed());
+}
+
+#[test]
+fn profile_query_failures_still_show_error_toasts() {
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    let mut c = Controller::default();
+    c.update(ui, Update::Connected(true));
+    let slot = SimSlot::Slot1;
+    c.update(ui, profile_error(slot, ErrorCode::QmiError));
+    assert_eq!(ui.get_toast(), "QmiError");
+    assert!(ui.get_failed());
+    c.action(ui, Action::Refresh, 0).unwrap();
+    c.update(ui, profile_error(slot, ErrorCode::Unsupported));
+    assert_eq!(ui.get_toast(), "Unsupported");
+    assert!(ui.get_failed());
+}
+
 #[test]
 fn events_and_commands_follow_active_slot_and_response_ids() {
     let screen = Screen::new().unwrap();
@@ -172,24 +268,7 @@ fn events_and_commands_follow_active_slot_and_response_ids() {
         [IpcRequest::ListEsimProfiles { slot }]
     );
     let iccid = "8986001234567890123".to_string();
-    c.update(
-        ui,
-        Update::Reply(
-            IpcRequest::ListEsimProfiles { slot },
-            IpcResponse::EsimProfiles {
-                slot,
-                profiles: vec![EsimProfile {
-                    iccid: iccid.clone(),
-                    isd_p_aid: String::new(),
-                    state: ProfileState::Disabled,
-                    provider: String::new(),
-                    name: "测试".into(),
-                    nickname: None,
-                    class: ProfileClass::Operational,
-                }],
-            },
-        ),
-    );
+    c.update(ui, profile_snapshot(slot, &iccid));
     assert_eq!(
         c.action(ui, Action::Enable, 0),
         Some(IpcRequest::EnableEsimProfile { slot, iccid })

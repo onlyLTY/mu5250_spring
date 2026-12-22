@@ -5,7 +5,7 @@ use mu5250_proto::{
     ipc::{ErrorCode, IpcEvent, IpcMessage, IpcRequest, IpcResponse},
     telemetry::{ProxyTelemetry, RunningMode, TelemetrySnapshot},
 };
-use mu5250_qmi::nas::Nas;
+use mu5250_qmi::{codec::QmiError, euicc::apdu::NotEuicc, nas::Nas};
 use mu5250_sys::{firewall::Firewall, lan, net, power, proxy, wifi, Device, Linux, Services};
 use std::{
     path::PathBuf,
@@ -360,9 +360,15 @@ impl App {
         if self.stopping() {
             return error(ErrorCode::Busy, "正在退出");
         }
-        rt.handle(self, id, req)
-            .await
-            .unwrap_or_else(|e| error(ErrorCode::Device, format!("{e:#}")))
+        let list_profiles = matches!(req, IpcRequest::ListEsimProfiles { .. });
+        rt.handle(self, id, req).await.unwrap_or_else(|e| {
+            let code = if list_profiles {
+                profile_error_code(&e)
+            } else {
+                ErrorCode::Device
+            };
+            error(code, format!("{e:#}"))
+        })
     }
 }
 fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
@@ -381,6 +387,17 @@ fn error(code: ErrorCode, e: impl ToString) -> IpcResponse {
     IpcResponse::Error {
         code,
         message: e.to_string(),
+    }
+}
+
+fn profile_error_code(e: &anyhow::Error) -> ErrorCode {
+    if e.is::<NotEuicc>() {
+        return ErrorCode::NotEuicc;
+    }
+    match e.downcast_ref::<QmiError>() {
+        Some(QmiError::NotSupported | QmiError::InvalidCommand) => ErrorCode::Unsupported,
+        Some(_) => ErrorCode::QmiError,
+        None => ErrorCode::Device,
     }
 }
 
@@ -817,6 +834,24 @@ impl Runtime {
 #[cfg(test)]
 mod boot_tests {
     use super::*;
+
+    #[test]
+    fn profile_errors_preserve_the_isdr_diagnosis() {
+        let e = anyhow::Error::new(QmiError::Other(0x0050));
+        assert_eq!(profile_error_code(&e), ErrorCode::QmiError);
+        assert_eq!(
+            profile_error_code(&e.context(NotEuicc)),
+            ErrorCode::NotEuicc
+        );
+        assert_eq!(
+            profile_error_code(&anyhow::Error::new(QmiError::NotSupported)),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            profile_error_code(&anyhow::anyhow!("I/O")),
+            ErrorCode::Device
+        );
+    }
 
     #[test]
     fn monitor_tracks_single_stack_transitions_without_overwriting_radio() {

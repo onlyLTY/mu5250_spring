@@ -120,6 +120,8 @@ pub enum IpcRequest {
 pub enum ErrorCode {
     InvalidRequest,
     Unsupported,
+    NotEuicc,
+    QmiError,
     Busy,
     NotFound,
     Timeout,

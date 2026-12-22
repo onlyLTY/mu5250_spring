@@ -32,6 +32,10 @@ pub fn wan_addresses(d: &dyn Device) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
 }
 
 pub fn bridge(d: &dyn Device, lan: &LanConfig) -> Result<()> {
+    // 接管启动跳过原厂网络脚本，看门狗通过 127.0.0.1 检查 HTTP 服务。
+    d.run("ip", &["link", "set", "dev", "lo", "up"])?;
+    let _ = d.run("ip", &["-4", "addr", "replace", "127.0.0.1/8", "dev", "lo"]);
+    let _ = d.run("ip", &["-6", "addr", "replace", "::1/128", "dev", "lo"]);
     if !d.exists("/sys/class/net/br-lan") {
         d.run("ip", &["link", "add", "name", "br-lan", "type", "bridge"])?;
     }
@@ -289,6 +293,25 @@ pub fn probe(d: &dyn Device, c: Counters, settings: &[Settings; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_brings_up_loopback_before_lan_even_without_ipv6() {
+        let d = crate::mock::Fake::default();
+        d.put("fail:ip -6 addr replace ::1/128 dev lo", "");
+        bridge(&d, &LanConfig::default()).unwrap();
+        assert_eq!(
+            &d.take()[..4],
+            [
+                "ip link set dev lo up",
+                "ip -4 addr replace 127.0.0.1/8 dev lo",
+                "ip -6 addr replace ::1/128 dev lo",
+                "ip link add name br-lan type bridge",
+            ]
+        );
+        d.put("fail:ip link set dev lo up", "");
+        assert!(bridge(&d, &LanConfig::default()).is_err());
+        assert_eq!(d.take(), ["ip link set dev lo up"]);
+    }
+
     #[test]
     fn stock_wan_reads_only_global_addresses() {
         let d = crate::mock::Fake::default();

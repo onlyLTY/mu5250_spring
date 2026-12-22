@@ -91,6 +91,9 @@ fn stop_splash(p: &BootPaths) {
 
 fn prepare(p: &BootPaths) {
     prevent_ramdump(p);
+    let _ = p.run("ip", &["link", "set", "dev", "lo", "up"]);
+    let _ = p.run("ip", &["-4", "addr", "replace", "127.0.0.1/8", "dev", "lo"]);
+    let _ = p.run("ip", &["-6", "addr", "replace", "::1/128", "dev", "lo"]);
     let krel = text(p.path("/proc/sys/kernel/osrelease"));
     let base = krel.trim_end_matches("-patched");
     let modules = p.path("/lib/modules");
@@ -679,6 +682,22 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn prepare_attempts_all_loopback_commands_even_if_ip_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = BootPaths::under(dir.path());
+        let log = p.path("/ip.log");
+        script(
+            &p.path("/sbin/ip"),
+            &format!("echo \"$*\" >> '{}'; exit 1", log.display()),
+        );
+        prepare(&p);
+        assert_eq!(
+            text(log),
+            "link set dev lo up\n-4 addr replace 127.0.0.1/8 dev lo\n-6 addr replace ::1/128 dev lo"
+        );
     }
 
     #[test]

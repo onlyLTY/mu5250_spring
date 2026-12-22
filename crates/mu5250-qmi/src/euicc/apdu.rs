@@ -9,6 +9,11 @@ use tokio::sync::MutexGuard;
 const ISDR: [u8; 16] = [
     0xa0, 0, 0, 5, 0x59, 0x10, 0x10, 0xff, 0xff, 0xff, 0xff, 0x89, 0, 0, 1, 0,
 ];
+
+#[derive(Debug, thiserror::Error)]
+#[error("not_euicc：当前卡槽为普通实体 SIM 卡（未检测到 SGP.22 eUICC ISD-R 应用）")]
+pub struct NotEuicc;
+
 pub struct Channel {
     uim: Uim,
     slot: SimSlot,
@@ -20,9 +25,7 @@ impl Channel {
         let lock = CARD_LOCK.lock().await;
         let id = uim.open_logical_channel(slot, &ISDR).await.map_err(|err| {
             match err.downcast_ref::<QmiError>() {
-                Some(QmiError::Other(0x0050 | 0x004a | 0x0010)) => err.context(
-                    "not_euicc：当前卡槽为普通实体 SIM 卡（未检测到 SGP.22 eUICC ISD-R 应用）",
-                ),
+                Some(QmiError::Other(0x0050 | 0x004a | 0x0010)) => err.context(NotEuicc),
                 _ => err,
             }
         })?;
@@ -137,6 +140,7 @@ mod tests {
                 );
             });
             let err = result.err().unwrap();
+            assert_eq!(err.is::<NotEuicc>(), not_euicc);
             assert_eq!(err.to_string().contains("not_euicc"), not_euicc);
             assert_eq!(
                 err.downcast_ref::<QmiError>(),
