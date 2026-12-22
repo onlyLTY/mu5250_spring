@@ -9,6 +9,7 @@ pub mod lan;
 pub mod net;
 pub mod power;
 pub mod proxy;
+pub mod time;
 pub mod wifi;
 
 use anyhow::{bail, Result};
@@ -33,6 +34,13 @@ pub trait Device: Send + Sync {
     }
     fn save(&self, path: &str, _data: &[u8]) -> Result<()> {
         bail!("无法保存 {path}")
+    }
+    /// 按 0644 原子发布公共文件。replace 为 false 时保留已有文件。
+    fn save_public(&self, path: &str, data: &[u8], replace: bool) -> Result<()> {
+        if replace || !self.exists(path) {
+            self.save(path, data)?;
+        }
+        Ok(())
     }
     fn remove(&self, _path: &str) {}
     fn run(&self, program: &str, _args: &[&str]) -> Result<String> {
@@ -67,6 +75,31 @@ pub trait Process: Send {
 pub struct Linux;
 #[cfg(not(target_os = "linux"))]
 impl Device for Linux {}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn save_public_file(path: &str, data: &[u8], replace: bool) -> Result<()> {
+    use anyhow::Context;
+    use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt, path::Path};
+
+    let path = Path::new(path);
+    if !replace && path.exists() {
+        return Ok(());
+    }
+    let dir = path.parent().context("缺少配置目录")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.as_file()
+        .set_permissions(Permissions::from_mode(0o644))?;
+    if replace {
+        tmp.persist(path)?;
+        return Ok(());
+    }
+    match tmp.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error.into()),
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -149,6 +182,9 @@ mod linux {
             tmp.as_file().sync_all()?;
             tmp.persist(path)?;
             Ok(())
+        }
+        fn save_public(&self, path: &str, data: &[u8], replace: bool) -> Result<()> {
+            save_public_file(path, data, replace)
         }
         fn remove(&self, path: &str) {
             let _ = fs::remove_file(path);

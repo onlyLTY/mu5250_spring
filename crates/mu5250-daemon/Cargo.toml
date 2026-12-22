@@ -24,6 +24,7 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 reqwest.workspace = true
 tokio-tungstenite = "0.29"
 futures-util = "0.3"

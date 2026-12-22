@@ -6,7 +6,7 @@ use mu5250_proto::{
     telemetry::{ProxyTelemetry, RunningMode, TelemetrySnapshot},
 };
 use mu5250_qmi::{codec::QmiError, euicc::apdu::NotEuicc, nas::Nas};
-use mu5250_sys::{firewall::Firewall, lan, net, power, proxy, wifi, Device, Linux, Services};
+use mu5250_sys::{firewall::Firewall, lan, net, power, proxy, time, wifi, Device, Linux, Services};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -175,13 +175,51 @@ impl App {
         let _ = self.events.send(e);
     }
     pub fn background(&self) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![
+        let mut tasks = Vec::new();
+        if self.takeover() {
+            if let Err(e) = time::ensure_timezone(&Linux) {
+                tracing::warn!("初始化时区失败，{e:#}");
+            }
+            tasks.push(tokio::spawn(self.clone().sync_clock(time::sync_once)));
+        }
+        tasks.extend([
             tokio::spawn(self.clone().sample()),
             tokio::spawn(self.clone().supervise()),
             tokio::spawn(modem::observe_signal(self.clone())),
             tokio::spawn(modem::observe_cards(self.clone())),
             tokio::spawn(modem::sms_events(self.clone())),
-        ]
+        ]);
+        tasks
+    }
+    async fn sync_clock<F>(self, mut sync: impl FnMut() -> F)
+    where
+        F: std::future::Future<Output = Result<(i64, u32)>>,
+    {
+        let run = async {
+            let mut snapshot = self.snapshot.subscribe();
+            let mut backoff = [5, 15, 30].into_iter();
+            let mut synced = false;
+            while snapshot.wait_for(|s| s.modem.connected).await.is_ok() {
+                match sync().await {
+                    Ok((secs, _)) => {
+                        synced = true;
+                        tracing::info!(secs, "SNTP 校时成功");
+                    }
+                    Err(e) => tracing::warn!("SNTP 校时失败，{e:#}"),
+                }
+                let delay = if synced {
+                    6 * 60 * 60
+                } else {
+                    backoff.next().unwrap_or(60)
+                };
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.stopped() => {}
+            _ = run => {}
+        }
     }
     async fn sample(self) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -905,6 +943,70 @@ impl Runtime {
 #[cfg(test)]
 mod boot_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn clock_waits_for_wan_backs_off_then_runs_every_six_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Takeover,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut attempts = 0;
+        let task = tokio::spawn(app.clone().sync_clock(move || {
+            attempts += 1;
+            tx.send(attempts).unwrap();
+            std::future::ready(if attempts <= 5 {
+                Err(anyhow::anyhow!("离线"))
+            } else {
+                Ok((1_735_689_600, 0))
+            })
+        }));
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        app.snapshot.send_modify(|s| s.modem.connected = true);
+        assert_eq!(rx.recv().await, Some(1));
+        for (attempt, seconds) in (2..).zip([5, 15, 30, 60, 60, 6 * 3600]) {
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            tokio::task::yield_now().await;
+            assert!(rx.try_recv().is_err());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(rx.try_recv(), Ok(attempt));
+        }
+        app.snapshot.send_modify(|s| s.modem.connected = false);
+        tokio::time::advance(Duration::from_secs(6 * 3600)).await;
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        app.snapshot.send_modify(|s| s.modem.connected = true);
+        assert_eq!(rx.recv().await, Some(8));
+        app.request_exit(Action::Exit);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_an_in_flight_time_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Takeover,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        app.snapshot.send_modify(|s| s.modem.connected = true);
+        let task = tokio::spawn(app.clone().sync_clock(std::future::pending));
+        tokio::task::yield_now().await;
+        app.request_exit(Action::Exit);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn roaming_stops_traffic_and_prevents_automatic_and_manual_dial() {

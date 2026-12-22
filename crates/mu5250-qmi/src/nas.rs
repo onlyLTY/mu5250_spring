@@ -186,6 +186,7 @@ impl Nas {
         let mut info = Registration {
             registration: Some(status),
             roaming: roaming_indicator(&r),
+            timezone_minutes: timezone_minutes(&r),
             rat: rat(rats.contains(&LTE), rats.contains(&NR)),
             ..Default::default()
         };
@@ -298,6 +299,26 @@ fn roaming_indicator(r: &TlvReader) -> Option<bool> {
         _ => None,
     }
 }
+
+fn timezone_minutes(r: &TlvReader) -> Option<i16> {
+    let quarters = match r.get(0x1a) {
+        Some([value]) => *value as i8,
+        // 部分固件使用 0x1f，排除标准 3GPP2 PRL 指示位的 0 和 1。
+        None => match r.get(0x1f)? {
+            [value] if *value > 1 => *value as i8,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let dst = match r.get(0x1b) {
+        Some([hours]) if *hours <= 2 => i16::from(*hours),
+        None => 0,
+        _ => return None,
+    };
+    let minutes = i16::from(quarters) * 15 + dst * 60;
+    (-720..=840).contains(&minutes).then_some(minutes)
+}
+
 fn rat(lte: bool, nr: bool) -> Option<Rat> {
     match (lte, nr) {
         (true, true) => Some(Rat::NrNsa),
@@ -444,6 +465,8 @@ pub fn parse_bands(r: &TlvReader) -> Result<Vec<CellTelemetry>> {
 pub struct Registration {
     pub registration: Option<u8>,
     pub roaming: Option<bool>,
+    /// 当地时间相对 UTC 的分钟偏移，含夏令时。
+    pub timezone_minutes: Option<i16>,
     pub rat: Option<Rat>,
     pub mcc: Option<String>,
     pub mnc: Option<String>,
@@ -573,6 +596,31 @@ mod tests {
                 io.reply(0x24, response().put(1, [1, 0, 0, 0, 1, LTE]))
             );
             assert_eq!(result.unwrap().roaming, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn serving_system_decodes_nitz_and_ignores_invalid_offsets() {
+        let (nas, mut io) = crate::mock::Mock::pair::<3>();
+        let base = || TlvBuilder::new().put(1, [1, 0, 0, 0, 1, LTE]);
+        for (response, expected) in [
+            (base(), None),
+            (base().put(0x1a, [32]), Some(480)),
+            (base().put(0x1a, [36]).put(0x1f, [32]), Some(540)),
+            (base().put(0x1a, [22]), Some(330)),
+            (base().put(0x1a, [0]), Some(0)),
+            (base().put(0x1a, [224]), Some(-480)),
+            (base().put(0x1a, [224]).put(0x1b, [1]), Some(-420)),
+            (base().put(0x1a, [48]).put(0x1b, [2]), Some(840)),
+            (base().put(0x1a, [56]).put(0x1b, [1]), None),
+            (base().put(0x1a, [207]), None),
+            (base().put(0x1a, [32]).put(0x1b, [3]), None),
+            (base().put(0x1a, [32, 0]), None),
+            (base().put(0x1f, [1]), None),
+            (base().put(0x1f, [32]), Some(480)),
+        ] {
+            let (result, _) = tokio::join!(nas.serving_system(), io.reply(0x24, response));
+            assert_eq!(result.unwrap().timezone_minutes, expected);
         }
     }
 

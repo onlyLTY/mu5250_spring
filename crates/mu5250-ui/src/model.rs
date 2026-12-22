@@ -138,14 +138,37 @@ pub fn sim_summary(slot: SimSlot, carrier: Option<&str>, iccid: Option<&str>) ->
     parts.join(" · ").into()
 }
 
-pub fn format_sms_time(timestamp_ms: Option<u64>) -> SharedString {
+// 识别接管模式写入的固定偏移，其余时区交给系统 localtime_r。
+fn posix_offset_seconds(zone: &str) -> Option<i64> {
+    let zone = zone.trim();
+    let value = zone
+        .strip_prefix("UTC")
+        .or_else(|| zone.strip_prefix("CST"))?;
+    let (sign, value) = match value.as_bytes().first()? {
+        b'-' => (1, &value[1..]),
+        b'+' => (-1, &value[1..]),
+        _ => (-1, value),
+    };
+    let (hours, minutes) = value.split_once(':').unwrap_or((value, "0"));
+    let hours = hours.parse::<u8>().ok()?;
+    let minutes = minutes.parse::<u8>().ok()?;
+    let offset = sign * (i64::from(hours) * 60 + i64::from(minutes));
+    (minutes < 60 && (-720..=840).contains(&offset)).then_some(offset * 60)
+}
+
+fn format_sms_time(timestamp_ms: Option<u64>, offset_seconds: Option<i64>) -> SharedString {
     let Some(ms) = timestamp_ms else {
         return SharedString::new();
     };
-    let secs = (ms / 1000) as libc::time_t;
+    let secs = ((ms / 1000) as i64 + offset_seconds.unwrap_or_default()) as _;
+    let convert = if offset_seconds.is_some() {
+        libc::gmtime_r
+    } else {
+        libc::localtime_r
+    };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: secs and tm are valid stack locals passed to localtime_r.
-    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    // SAFETY: secs 和 tm 在调用期间有效，tm 可写。
+    let ok = unsafe { !convert(&secs, &mut tm).is_null() };
     if !ok {
         return SharedString::new();
     }
@@ -160,13 +183,17 @@ pub fn format_sms_time(timestamp_ms: Option<u64>) -> SharedString {
 }
 
 pub fn sms_list(ui: &MainWindow, messages: &[SmsMessage]) {
+    let offset = std::fs::read_to_string("/tmp/TZ")
+        .ok()
+        .as_deref()
+        .and_then(posix_offset_seconds);
     let rows: Vec<SmsRow> = messages
         .iter()
         .map(|m| {
             let fallback = format!("短信（{} 字）", m.text.chars().count());
             SmsRow {
                 number: readable(&m.number, "未知号码"),
-                time: format_sms_time(m.timestamp_ms),
+                time: format_sms_time(m.timestamp_ms, offset),
                 preview: readable(&m.text, &fallback),
                 full: readable_multiline(&m.text, &fallback),
                 incoming: m.direction == SmsDirection::Incoming,
@@ -185,6 +212,25 @@ pub fn sms_list(ui: &MainWindow, messages: &[SmsMessage]) {
         ui.set_sms_number("收件箱".into());
         ui.set_sms("暂无短信".into());
     }
+}
+
+#[test]
+fn sms_time_follows_the_network_timezone_across_midnight() {
+    let timestamp = Some(1_704_038_400_000); // 2023-12-31 16:00 UTC
+    for (zone, expected) in [
+        ("CST-8\n", "01-01 00:00"),
+        ("UTC-9", "01-01 01:00"),
+        ("UTC-5:30", "12-31 21:30"),
+        ("UTC-5:45", "12-31 21:45"),
+        ("UTC+8", "12-31 08:00"),
+        ("UTC0", "12-31 16:00"),
+    ] {
+        let offset = posix_offset_seconds(zone).unwrap();
+        assert_eq!(format_sms_time(timestamp, Some(offset)).as_str(), expected);
+    }
+    assert_eq!(posix_offset_seconds("UTC-5:60"), None);
+    assert_eq!(posix_offset_seconds("Europe/London"), None);
+    assert!(format_sms_time(None, Some(0)).is_empty());
 }
 
 pub fn set_battery(ui: &MainWindow, level: Option<u8>, mw: Option<i32>) {

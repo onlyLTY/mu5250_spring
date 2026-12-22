@@ -371,6 +371,13 @@ pub async fn observe_signal(app: App) {
                 if reg.is_err() && signals.is_err() && carriers.is_err() {
                     break;
                 }
+                if let Ok(info) = &reg {
+                    if app.takeover() && !app.stopping() && info.timezone_minutes.is_some() {
+                        if let Err(e) = time::apply_timezone(&Linux, info.timezone_minutes) {
+                            tracing::warn!("应用网络时区失败，{e:#}");
+                        }
+                    }
+                }
                 let mut cells = carriers.unwrap_or_default();
                 for signal in signals.unwrap_or_default() {
                     if let Some(cell) = cells.iter_mut().find(|c| c.rat == signal.rat) {
