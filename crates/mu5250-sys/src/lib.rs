@@ -187,9 +187,11 @@ mod linux {
     }
 }
 
-pub const RAM_TARGETS: [&str; 2] = [
+pub const RAM_TARGETS: [&str; 4] = [
     "/etc/misc/wifi/WCNSS_qcom_cfg.ini",
     "/etc/data/ipa/IPACM_cfg.xml",
+    lan::ZWRT_REDIRECT,
+    lan::ZWRT_ROUTER,
 ];
 
 pub fn mount_present(dev: &dyn Device, target: &str) -> Option<bool> {

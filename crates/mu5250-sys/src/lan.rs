@@ -1,14 +1,25 @@
 use crate::{Device, Services};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use mu5250_proto::config::LanConfig;
 use std::{fmt::Write, net::Ipv4Addr};
 
 const DNS: &str = "/tmp/mu5250/dnsmasq.conf";
+const DNSMASQ: &str = "/data/mu5250_spring/bin/dnsmasq";
+const RESOLV_DIR: &str = "/tmp/resolv.conf.d";
+const RESOLV_AUTO: &str = "/tmp/resolv.conf.d/resolv.conf.auto";
+pub(super) const ZWRT_REDIRECT: &str = "/etc/config/zwrt_redirect";
+pub(super) const ZWRT_ROUTER: &str = "/etc/config/zwrt_router";
 const XML: &str = "/tmp/mu5250/IPACM_cfg.xml";
 const SHIM: &str = "/data/mu5250_spring/lib/libmu5250_ipacm_shim.so";
 
 pub fn dnsmasq(c: &LanConfig) -> Result<String> {
-    let mut conf=String::from("interface=br-lan\nbind-dynamic\nno-resolv\ndomain-needed\nbogus-priv\ncache-size=4000\nall-servers\nmin-cache-ttl=120\nuse-stale-cache=3600\nserver=223.5.5.5\nserver=223.6.6.6\nserver=119.29.29.29\nserver=2400:3200::1\nserver=2400:3200:baba::1\nserver=2402:4e00::\ndhcp-leasefile=/tmp/mu5250/dnsmasq.leases\npid-file=/tmp/mu5250/dnsmasq.pid\n");
+    let mut conf = String::from(
+        "interface=br-lan\ninterface=lo\nbind-dynamic\nno-resolv\ndomain-needed\nbogus-priv\n\
+         cache-size=4000\nall-servers\nmin-cache-ttl=120\nuse-stale-cache=3600\n\
+         server=223.5.5.5\nserver=223.6.6.6\nserver=119.29.29.29\n\
+         server=2400:3200::1\nserver=2400:3200:baba::1\nserver=2402:4e00::\n\
+         dhcp-leasefile=/tmp/mu5250/dnsmasq.leases\npid-file=/tmp/mu5250/dnsmasq.pid\n",
+    );
     if c.dhcp_enabled {
         ensure!((1..=30).contains(&c.prefix_len), "DHCP 需要可用主机地址");
         let addr = u32::from(c.address);
@@ -132,9 +143,60 @@ pub fn ipacm_xml() -> String {
 </IPACM></system>\n");
     text
 }
+// 原厂 dnsmasq 通过 libzterouter 读取 UCI，接管时原厂 WAN 状态会一直显示断开。
+fn prepare_stock_dns(d: &dyn Device, s: &mut Services) -> Result<()> {
+    for (target, source, key, value) in [
+        (ZWRT_REDIRECT, "/tmp/mu5250/zwrt_redirect", "switch", "0"),
+        (
+            ZWRT_ROUTER,
+            "/tmp/mu5250/zwrt_router",
+            "current_wan_status",
+            "ipv4_ipv6_connected",
+        ),
+    ] {
+        if s.mounted(d, target) {
+            continue;
+        }
+        let original = d
+            .read(target)
+            .with_context(|| format!("无法读取 {target}"))?;
+        let mut ram = String::with_capacity(original.len());
+        let replacement = format!("option {key} '{value}'");
+        let mut found = false;
+        for line in original.split_inclusive('\n') {
+            let directive = line.split_once('#').map_or(line, |(text, _)| text).trim();
+            let mut fields = directive.split_ascii_whitespace();
+            if fields.next() == Some("option") && fields.next() == Some(key) {
+                ram.push_str(&line.replacen(directive, &replacement, 1));
+                found = true;
+            } else {
+                ram.push_str(line);
+            }
+        }
+        ensure!(found, "{target} 缺少选项 {key}");
+        d.save(source, ram.as_bytes())?;
+        s.bind(d, source, target)?;
+    }
+    Ok(())
+}
+
 pub fn dns(d: &dyn Device, s: &mut Services, lan: &LanConfig) -> Result<()> {
     d.save(DNS, dnsmasq(lan)?.as_bytes())?;
-    s.start(d, "dnsmasq", "/usr/sbin/dnsmasq", &["-k", "-C", DNS], &[])
+    // 接管模式跳过 netifd，补齐 /etc/resolv.conf 链接的目标文件。
+    d.mkdir(RESOLV_DIR)?;
+    d.save(
+        RESOLV_AUTO,
+        b"nameserver 127.0.0.1\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n",
+    )?;
+    // Device 默认以 0700/0600 创建目录和文件，普通进程也需要读取系统 DNS。
+    d.run("chmod", &["a+rX", RESOLV_DIR, RESOLV_AUTO])?;
+    let program = if d.exists(DNSMASQ) {
+        DNSMASQ
+    } else {
+        prepare_stock_dns(d, s)?;
+        "/usr/sbin/dnsmasq"
+    };
+    s.start(d, "dnsmasq", program, &["-k", "-C", DNS], &[])
 }
 pub fn ra(_d: &dyn Device, _s: &mut Services) -> Result<()> {
     // dnsmasq 的 constructor:br-lan 自动跟踪重拨后的地址变化。
@@ -171,18 +233,49 @@ pub fn ipacm(d: &dyn Device, s: &mut Services) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock::Fake;
+
+    const REDIRECT: &str =
+        "config redirect 'main'\n\toption switch '1'  # redirect\n\toption switch_extra '1'\n";
+    const ROUTER: &str = "config router 'main'\n# option current_wan_status 'old'\n  option\tcurrent_wan_status 'disconnected'\n  option status 'disconnected'";
+
+    fn stock_device() -> Fake {
+        let d = Fake::default();
+        d.put("/etc/config/zwrt_redirect", REDIRECT);
+        d.put("/etc/config/zwrt_router", ROUTER);
+        d
+    }
+
+    fn assert_dns_files(d: &Fake) {
+        let config = d.read(DNS).unwrap();
+        for line in ["interface=lo", "interface=br-lan", "no-resolv"] {
+            assert!(config.lines().any(|v| v == line));
+        }
+        assert_eq!(
+            d.read("/tmp/resolv.conf.d/resolv.conf.auto").unwrap(),
+            "nameserver 127.0.0.1\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n"
+        );
+    }
+
     #[test]
-    fn dnsmasq_owns_ra_and_only_ipacm_needs_a_mount_and_shim() {
-        let d = crate::mock::Fake::default();
+    fn bundled_dnsmasq_owns_ra_without_stock_dns_mounts() {
+        let d = stock_device();
+        d.put("/data/mu5250_spring/bin/dnsmasq", "dnsmasq");
         d.put(SHIM, "shim");
         d.put("/proc/sys/net/netfilter/nf_conntrack_pkt_threshold", "0");
         let mut s = Services::default();
         dns(&d, &mut s, &LanConfig::default()).unwrap();
+        assert_dns_files(&d);
         ra(&d, &mut s).unwrap();
         assert!(s.running("dnsmasq") && !s.running("odhcpd"));
         let log = d.take();
-        assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("spawn /usr/sbin/dnsmasq") && !log[0].contains("LD_PRELOAD"));
+        assert!(!log.iter().any(|cmd| cmd.contains("zwrt_")));
+        assert!(!d.exists("/tmp/mu5250/zwrt_redirect") && !d.exists("/tmp/mu5250/zwrt_router"));
+        let last = log.last().unwrap();
+        assert!(
+            last.starts_with("spawn /data/mu5250_spring/bin/dnsmasq ")
+                && !last.contains("LD_PRELOAD")
+        );
         ipacm(&d, &mut s).unwrap();
         assert!(s.running("ipacm") && s.running("dnsmasq"));
         let log = d.take();
@@ -194,6 +287,64 @@ mod tests {
         assert_eq!(d.take(), ["umount /etc/data/ipa/IPACM_cfg.xml"]);
         assert!(!s.running("ipacm"));
     }
+
+    #[test]
+    fn stock_dnsmasq_overrides_redirect_and_wan_only_in_ram() {
+        let d = stock_device();
+        let mut s = Services::default();
+        dns(&d, &mut s, &LanConfig::default()).unwrap();
+        assert_dns_files(&d);
+        assert!(s.running("dnsmasq"));
+        let log = d.take();
+        assert!(log.ends_with(&[
+            "mount --bind /tmp/mu5250/zwrt_redirect /etc/config/zwrt_redirect".into(),
+            "mount --bind /tmp/mu5250/zwrt_router /etc/config/zwrt_router".into(),
+            format!("spawn /usr/sbin/dnsmasq {:?} []", ["-k", "-C", DNS]),
+        ]));
+        assert_eq!(
+            d.read("/tmp/mu5250/zwrt_redirect").unwrap(),
+            REDIRECT.replace("switch '1'", "switch '0'")
+        );
+        assert_eq!(
+            d.read("/tmp/mu5250/zwrt_router").unwrap(),
+            ROUTER.replace(
+                "option\tcurrent_wan_status 'disconnected'",
+                "option current_wan_status 'ipv4_ipv6_connected'"
+            )
+        );
+        assert_eq!(d.read(ZWRT_REDIRECT).unwrap(), REDIRECT);
+        assert_eq!(d.read(ZWRT_ROUTER).unwrap(), ROUTER);
+        for target in [ZWRT_REDIRECT, ZWRT_ROUTER] {
+            assert!(crate::RAM_TARGETS.contains(&target));
+        }
+
+        dns(&d, &mut s, &LanConfig::default()).unwrap();
+        assert!(!d.take().iter().any(|cmd| cmd.starts_with("mount ")));
+        s.shutdown(&d);
+        assert_eq!(
+            d.take(),
+            [
+                "umount /etc/config/zwrt_router",
+                "umount /etc/config/zwrt_redirect"
+            ]
+        );
+    }
+
+    #[test]
+    fn stock_dnsmasq_waits_for_both_mounts() {
+        let d = stock_device();
+        d.put(
+            "fail:mount --bind /tmp/mu5250/zwrt_router /etc/config/zwrt_router",
+            "",
+        );
+        let mut s = Services::default();
+        assert!(dns(&d, &mut s, &LanConfig::default()).is_err());
+        assert!(!s.running("dnsmasq"));
+        d.take();
+        s.shutdown(&d);
+        assert_eq!(d.take(), ["umount /etc/config/zwrt_redirect"]);
+    }
+
     #[test]
     fn lan_templates() {
         let mut c = LanConfig::default();
