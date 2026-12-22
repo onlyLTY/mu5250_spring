@@ -1,0 +1,126 @@
+//! 快照使用整数和显式单位，缺失的硬件测量为 None。
+
+use crate::config::{ChargePolicy, ProxyEngine, ProxyMode, WifiBand, WifiBandwidth};
+use crate::esim::SimSlot;
+use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub timestamp_ms: u64,
+    pub modem: ModemTelemetry,
+    pub traffic: TrafficTelemetry,
+    pub wifi: WifiTelemetry,
+    pub battery: BatteryTelemetry,
+    pub thermal: ThermalTelemetry,
+    pub proxy: ProxyTelemetry,
+    pub system: SystemTelemetry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rat {
+    Lte,
+    NrSa,
+    NrNsa,
+}
+
+/// 主载波和各聚合载波使用相同的字段。信号值的单位为 0.1 dB 或 0.1 dBm。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellTelemetry {
+    pub rat: Option<Rat>,
+    pub band: Option<u16>,
+    pub bandwidth_khz: Option<u32>,
+    pub pci: Option<u16>,
+    pub arfcn: Option<u32>,
+    pub rsrp_dbm_x10: Option<i16>,
+    pub rsrq_db_x10: Option<i16>,
+    pub sinr_db_x10: Option<i16>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModemTelemetry {
+    pub connected: bool,
+    pub primary: Option<CellTelemetry>,
+    pub ca: Vec<CellTelemetry>,
+    pub carrier: Option<String>,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+    pub sim_slot: Option<SimSlot>,
+    pub active_esim_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficTelemetry {
+    pub uplink_bps: u64,
+    pub downlink_bps: u64,
+    pub uplink_bytes: u64,
+    pub downlink_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiClient {
+    pub mac: String,
+    pub hostname: Option<String>,
+    pub ipv4: Option<Ipv4Addr>,
+    pub rssi_dbm: Option<i16>,
+    pub connected_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiTelemetry {
+    pub enabled: bool,
+    pub ssid: Option<String>,
+    pub band: Option<WifiBand>,
+    pub channel: Option<u16>,
+    pub bandwidth: Option<WifiBandwidth>,
+    pub clients: Vec<WifiClient>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryTelemetry {
+    pub level_percent: Option<u8>,
+    pub voltage_mv: Option<u32>,
+    /// 充入电池为正，放电为负。功率采用相同符号。
+    pub current_ma: Option<i32>,
+    pub power_mw: Option<i32>,
+    pub temperature_mc: Option<i32>,
+    pub soh_percent: Option<u8>,
+    pub policy: Option<ChargePolicy>,
+}
+
+/// 毫摄氏度。各组温区过滤无效样本之后取最高值。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThermalTelemetry {
+    pub cpu_mc: Option<i32>,
+    pub modem_mc: Option<i32>,
+    pub pmic_mc: Option<i32>,
+    pub battery_mc: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyTelemetry {
+    pub running: bool,
+    pub engine: Option<ProxyEngine>,
+    pub mode: Option<ProxyMode>,
+    pub current_node: Option<String>,
+}
+
+/// once 是启动指令，成功进入接管后报告 custom。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunningMode {
+    #[default]
+    Stock,
+    Custom,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemTelemetry {
+    /// 1、5、15 分钟平均负载乘 1000。
+    pub load_avg_x1000: Option<[u32; 3]>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_available_bytes: Option<u64>,
+    pub uptime_secs: u64,
+    pub boot_mode: RunningMode,
+}

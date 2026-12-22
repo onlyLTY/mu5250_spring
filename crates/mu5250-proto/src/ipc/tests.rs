@@ -1,0 +1,411 @@
+use super::*;
+use crate::config::{WifiBand, WifiBandwidth};
+use crate::esim::{NotificationOperation, ProfileClass, ProfileState, SimKind};
+use crate::sms::SmsDirection;
+use crate::telemetry::*;
+use std::io::{BufReader, Cursor};
+
+fn roundtrip(message: IpcMessage) {
+    let encoded = message.encode_line().unwrap();
+    assert_eq!(encoded.last(), Some(&b'\n'));
+    assert_eq!(encoded.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert_eq!(IpcMessage::decode_line(&encoded).unwrap(), message);
+}
+
+fn request(data: IpcRequest) -> IpcMessage {
+    IpcMessage::Request { id: 42, data }
+}
+
+#[test]
+fn all_requests_roundtrip() {
+    use IpcRequest::*;
+    let slot = SimSlot::Slot2;
+    let iccid = "8986001234567890123";
+    for data in [
+        GetStatus,
+        Subscribe { interval_ms: 1000 },
+        Unsubscribe,
+        Redial,
+        SetNetworkMode {
+            mode: NetworkMode::LteOnly,
+        },
+        SetNetworkMode {
+            mode: NetworkMode::NrOnly,
+        },
+        SetNetworkMode {
+            mode: NetworkMode::Prefer5g,
+        },
+        LockBands {
+            bands: BandSelection {
+                lte: vec![3, 8],
+                nr: vec![41, 78],
+            },
+        },
+        UnlockBands,
+        SetWifiEnabled { enabled: true },
+        SetWifiConfig {
+            config: WifiConfig::default(),
+        },
+        SetChargePolicy {
+            policy: ChargePolicy::Normal,
+        },
+        SetChargePolicy {
+            policy: ChargePolicy::Limited,
+        },
+        SetChargePolicy {
+            policy: ChargePolicy::Bypass,
+        },
+        StartProxy {
+            engine: ProxyEngine::Mihomo,
+        },
+        StartProxy {
+            engine: ProxyEngine::SingBox,
+        },
+        StopProxy,
+        SetProxyMode {
+            mode: ProxyMode::Direct,
+        },
+        SetProxyMode {
+            mode: ProxyMode::Global,
+        },
+        SetProxyMode {
+            mode: ProxyMode::Rule,
+        },
+        ListSms { slot },
+        SendSms {
+            message: SendSmsRequest {
+                slot,
+                to: "+8613800000000".into(),
+                text: "你好\n第二行".into(),
+            },
+        },
+        DeleteSms { slot, id: 7 },
+        ListSimSlots,
+        SwitchSimSlot { slot },
+        GetEuiccInfo { slot },
+        ListEsimProfiles { slot },
+        EnableEsimProfile {
+            slot,
+            iccid: iccid.into(),
+        },
+        DisableEsimProfile {
+            slot,
+            iccid: iccid.into(),
+        },
+        RenameEsimProfile {
+            slot,
+            iccid: iccid.into(),
+            nickname: "工作".into(),
+        },
+        DeleteEsimProfile {
+            slot,
+            iccid: iccid.into(),
+        },
+        DownloadAndInstallEsimProfile {
+            slot,
+            activation_code: "LPA:1$smdp.example$case_ID.1:ab$$1".parse().unwrap(),
+            confirmation_code: Some("01234".into()),
+        },
+        ListEsimNotifications { slot },
+        ReportEsimNotification { slot, sequence: 5 },
+        SwitchToStock,
+        Reboot,
+        Shutdown,
+        SetBrightness { percent: 0 },
+        SetScreenPower { on: false },
+    ] {
+        roundtrip(request(data));
+    }
+}
+
+fn snapshot() -> Box<TelemetrySnapshot> {
+    Box::new(TelemetrySnapshot {
+        timestamp_ms: 1_780_000_000_000,
+        modem: ModemTelemetry {
+            connected: true,
+            primary: Some(CellTelemetry {
+                rat: Some(Rat::NrNsa),
+                band: Some(78),
+                bandwidth_khz: Some(100_000),
+                pci: Some(12),
+                arfcn: Some(635334),
+                rsrp_dbm_x10: Some(-972),
+                rsrq_db_x10: Some(-125),
+                sinr_db_x10: Some(105),
+            }),
+            ca: vec![CellTelemetry {
+                rat: Some(Rat::Lte),
+                band: Some(3),
+                ..Default::default()
+            }],
+            carrier: Some("示例运营商".into()),
+            ipv4: Some("192.0.2.123".parse().unwrap()),
+            ipv6: Some("2001:db8::1".parse().unwrap()),
+            sim_slot: Some(SimSlot::Slot1),
+            active_esim_profile: Some("旅行".into()),
+        },
+        traffic: TrafficTelemetry {
+            uplink_bps: 1024,
+            downlink_bps: 4_800_000_000,
+            uplink_bytes: 55_000,
+            downlink_bytes: u64::MAX,
+        },
+        wifi: WifiTelemetry {
+            enabled: true,
+            ssid: Some("MU5250".into()),
+            band: Some(WifiBand::Ghz5),
+            channel: Some(149),
+            bandwidth: Some(WifiBandwidth::Eht80),
+            clients: vec![WifiClient {
+                mac: "02:00:00:00:00:01".into(),
+                hostname: None,
+                ipv4: Some("192.168.0.25".parse().unwrap()),
+                rssi_dbm: Some(-57),
+                connected_secs: Some(600),
+            }],
+        },
+        battery: BatteryTelemetry {
+            level_percent: Some(85),
+            voltage_mv: Some(4000),
+            current_ma: Some(-500),
+            power_mw: Some(-2000),
+            temperature_mc: Some(30200),
+            soh_percent: Some(98),
+            policy: Some(ChargePolicy::Normal),
+        },
+        thermal: ThermalTelemetry {
+            cpu_mc: Some(49000),
+            modem_mc: Some(45000),
+            pmic_mc: None,
+            battery_mc: Some(30200),
+        },
+        proxy: ProxyTelemetry {
+            running: true,
+            engine: Some(ProxyEngine::SingBox),
+            mode: Some(ProxyMode::Rule),
+            current_node: Some("node-1".into()),
+        },
+        system: SystemTelemetry {
+            load_avg_x1000: Some([1000, 250, 125]),
+            memory_total_bytes: Some(1 << 30),
+            memory_available_bytes: Some(1 << 29),
+            uptime_secs: 1234,
+            boot_mode: RunningMode::Custom,
+        },
+    })
+}
+
+#[test]
+fn all_responses_and_events_roundtrip() {
+    let slot = SimSlot::Slot1;
+    let iccid = "8986001234567890123";
+    let eid = "89049032000000000000000000000001";
+    let message = SmsMessage {
+        id: 7,
+        slot,
+        direction: SmsDirection::Incoming,
+        number: "+8613800000000".into(),
+        text: "带有\r\n换行与 \"引号\"".into(),
+        timestamp_ms: None,
+        read: false,
+    };
+    let slots = vec![
+        SimSlotInfo {
+            slot,
+            kind: SimKind::RemovableEuicc,
+            active: true,
+            iccid: Some(iccid.into()),
+            eid: Some(eid.into()),
+        },
+        SimSlotInfo {
+            slot: SimSlot::Slot2,
+            kind: SimKind::EmbeddedEuicc,
+            active: false,
+            iccid: None,
+            eid: None,
+        },
+    ];
+    let notification = EsimNotification {
+        sequence: 5,
+        operation: NotificationOperation::Enable,
+        address: "smdp.example".into(),
+        iccid: Some(iccid.into()),
+    };
+    for data in [
+        IpcResponse::Ok,
+        IpcResponse::Error {
+            code: ErrorCode::Busy,
+            message: "UIM 忙".into(),
+        },
+        IpcResponse::Status {
+            snapshot: snapshot(),
+        },
+        IpcResponse::SmsList {
+            messages: vec![message.clone()],
+        },
+        IpcResponse::SmsSent { id: Some(7) },
+        IpcResponse::SimSlots {
+            slots: slots.clone(),
+        },
+        IpcResponse::EuiccInfo {
+            info: EuiccInfo {
+                slot,
+                eid: eid.into(),
+                sgp22_version: Some("2.6.1".into()),
+                free_nvm_bytes: Some(1024),
+            },
+        },
+        IpcResponse::EsimProfiles {
+            slot,
+            profiles: vec![EsimProfile {
+                iccid: iccid.into(),
+                isd_p_aid: "A0000005591010".into(),
+                state: ProfileState::Enabled,
+                provider: "运营商".into(),
+                name: "主卡".into(),
+                nickname: Some("工作".into()),
+                class: ProfileClass::Operational,
+            }],
+        },
+        IpcResponse::EsimInstalled {
+            slot,
+            iccid: iccid.into(),
+        },
+        IpcResponse::EsimNotifications {
+            slot,
+            notifications: vec![notification.clone()],
+        },
+    ] {
+        roundtrip(IpcMessage::Response { id: 17, data });
+    }
+    for data in [
+        IpcEvent::Telemetry {
+            snapshot: snapshot(),
+        },
+        IpcEvent::SmsReceived { message },
+        IpcEvent::SimSlotsChanged { slots },
+        IpcEvent::EsimProfilesChanged { slot },
+        IpcEvent::EsimNotificationPending { slot, notification },
+        IpcEvent::EsimDownloadProgress {
+            request_id: 42,
+            slot,
+            stage: DownloadStage::Installing,
+        },
+        IpcEvent::StockFallback {
+            reason: "watchdog".into(),
+        },
+    ] {
+        roundtrip(IpcMessage::Event { data });
+    }
+}
+
+#[test]
+fn wire_format_is_stable_across_partial_reads_and_adjacent_frames() {
+    let first = request(IpcRequest::SetChargePolicy {
+        policy: ChargePolicy::Bypass,
+    });
+    let second = IpcMessage::Response {
+        id: 42,
+        data: IpcResponse::Ok,
+    };
+    let encoded = first.encode_line().unwrap();
+    assert_eq!(
+        encoded,
+        b"{\"type\":\"request\",\"id\":42,\"data\":{\"op\":\"set_charge_policy\",\"policy\":2}}\n"
+    );
+    let stream = [
+        encoded,
+        b"{\"type\":\"response\",\"id\":42,\"data\":{\"result\":\"ok\"}}\r\n".to_vec(),
+    ]
+    .concat();
+    let mut reader = BufReader::with_capacity(3, Cursor::new(stream));
+    assert_eq!(IpcMessage::read_from(&mut reader).unwrap(), Some(first));
+    assert_eq!(IpcMessage::read_from(&mut reader).unwrap(), Some(second));
+    assert_eq!(IpcMessage::read_from(&mut reader).unwrap(), None);
+}
+
+#[test]
+fn malformed_lines_and_out_of_range_requests_are_rejected() {
+    for line in [
+        "",
+        "\n",
+        "{}\n",
+        "{\n}\n",
+        "{}\r{}\n",
+        "{",
+        "null\n",
+        "{\"type\":\"request\"}\n",
+    ] {
+        assert!(
+            IpcMessage::decode_line(line.as_bytes()).is_err(),
+            "{line:?}"
+        );
+    }
+    for op in [
+        r#"{"op":"unknown"}"#,
+        r#"{"op":"subscribe","interval_ms":0}"#,
+        r#"{"op":"set_brightness","percent":101}"#,
+        r#"{"op":"set_charge_policy","policy":3}"#,
+        r#"{"op":"set_charge_policy","policy":1,"unexpected":0}"#,
+        r#"{"op":"switch_sim_slot","slot":3}"#,
+        r#"{"op":"lock_bands","bands":{}}"#,
+        r#"{"op":"set_wifi_config","config":{"channel":0}}"#,
+        r#"{"op":"download_and_install_esim_profile","slot":1,"activation_code":"LPA:1$bad$AB"}"#,
+        r#"{"op":"download_and_install_esim_profile","slot":1,"activation_code":"LPA:1$smdp.example$AB$$1"}"#,
+    ] {
+        let line = format!("{{\"type\":\"request\",\"id\":7,\"data\":{op}}}\n");
+        assert!(IpcMessage::decode_line(line.as_bytes()).is_err(), "{op}");
+    }
+    assert!(request(IpcRequest::SetBrightness { percent: 101 })
+        .encode_line()
+        .is_err());
+}
+
+#[test]
+fn enforces_frame_limit_before_reading_an_unbounded_line() {
+    let mut reader = Cursor::new(vec![b' '; MAX_FRAME_BYTES * 2]);
+    assert!(matches!(
+        IpcMessage::read_from(&mut reader),
+        Err(IpcError::TooLarge)
+    ));
+    assert_eq!(reader.position(), (MAX_FRAME_BYTES + 1) as u64);
+    let oversized = request(IpcRequest::SendSms {
+        message: SendSmsRequest {
+            slot: SimSlot::Slot1,
+            to: "+123".into(),
+            text: "a".repeat(MAX_FRAME_BYTES),
+        },
+    });
+    assert!(matches!(oversized.encode_line(), Err(IpcError::TooLarge)));
+    let mut exact = request(IpcRequest::Redial).encode_line().unwrap();
+    exact.pop();
+    exact.resize(MAX_FRAME_BYTES - 1, b' ');
+    exact.push(b'\n');
+    assert_eq!(
+        IpcMessage::decode_line(&exact).unwrap(),
+        request(IpcRequest::Redial)
+    );
+    assert!(matches!(
+        IpcMessage::read_from(&mut Cursor::new(b"{}")),
+        Err(IpcError::Framing)
+    ));
+}
+
+#[test]
+fn documented_ndjson_examples_are_valid_messages() {
+    for markdown in [
+        include_str!("../../../../README.md"),
+        include_str!("../../../../docs/ARCHITECTURE.md"),
+    ] {
+        let mut count = 0;
+        for block in markdown.split("```jsonl\n").skip(1) {
+            let (lines, _) = block.split_once("```").unwrap();
+            let mut reader = Cursor::new(lines);
+            while let Some(message) = IpcMessage::read_from(&mut reader).unwrap() {
+                roundtrip(message);
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+}

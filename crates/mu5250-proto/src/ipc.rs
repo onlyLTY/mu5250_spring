@@ -1,0 +1,309 @@
+//! Unix Domain Socket 上的 NDJSON 协议。客户端按 id 匹配响应，事件可穿插在响应之间。
+
+use crate::config::{BandSelection, ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, WifiConfig};
+use crate::esim::{ActivationCode, EsimNotification, EsimProfile, EuiccInfo, SimSlot, SimSlotInfo};
+use crate::sms::{SendSmsRequest, SmsMessage};
+use crate::telemetry::TelemetrySnapshot;
+use crate::SecretString;
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Read};
+use thiserror::Error;
+
+pub const SOCKET_PATH: &str = "/run/mu5250d.sock";
+/// 含行尾的单帧上限。超限后接收方应关闭该连接。
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IpcMessage {
+    Request { id: u64, data: IpcRequest },
+    Response { id: u64, data: IpcResponse },
+    Event { data: IpcEvent },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IpcRequest {
+    GetStatus,
+    Subscribe {
+        interval_ms: u32,
+    },
+    Unsubscribe,
+    Redial,
+    SetNetworkMode {
+        mode: NetworkMode,
+    },
+    LockBands {
+        bands: BandSelection,
+    },
+    UnlockBands,
+    SetWifiEnabled {
+        enabled: bool,
+    },
+    SetWifiConfig {
+        config: WifiConfig,
+    },
+    SetChargePolicy {
+        policy: ChargePolicy,
+    },
+    StartProxy {
+        engine: ProxyEngine,
+    },
+    StopProxy,
+    SetProxyMode {
+        mode: ProxyMode,
+    },
+    ListSms {
+        slot: SimSlot,
+    },
+    SendSms {
+        message: SendSmsRequest,
+    },
+    DeleteSms {
+        slot: SimSlot,
+        id: u32,
+    },
+    ListSimSlots,
+    SwitchSimSlot {
+        slot: SimSlot,
+    },
+    GetEuiccInfo {
+        slot: SimSlot,
+    },
+    ListEsimProfiles {
+        slot: SimSlot,
+    },
+    EnableEsimProfile {
+        slot: SimSlot,
+        iccid: String,
+    },
+    DisableEsimProfile {
+        slot: SimSlot,
+        iccid: String,
+    },
+    RenameEsimProfile {
+        slot: SimSlot,
+        iccid: String,
+        nickname: String,
+    },
+    DeleteEsimProfile {
+        slot: SimSlot,
+        iccid: String,
+    },
+    DownloadAndInstallEsimProfile {
+        slot: SimSlot,
+        activation_code: ActivationCode,
+        confirmation_code: Option<SecretString>,
+    },
+    ListEsimNotifications {
+        slot: SimSlot,
+    },
+    ReportEsimNotification {
+        slot: SimSlot,
+        sequence: u32,
+    },
+    SwitchToStock,
+    Reboot,
+    Shutdown,
+    SetBrightness {
+        percent: u8,
+    },
+    SetScreenPower {
+        on: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidRequest,
+    Unsupported,
+    Busy,
+    NotFound,
+    Timeout,
+    PermissionDenied,
+    Device,
+    Network,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Ok,
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+    Status {
+        snapshot: Box<TelemetrySnapshot>,
+    },
+    SmsList {
+        messages: Vec<SmsMessage>,
+    },
+    SmsSent {
+        id: Option<u32>,
+    },
+    SimSlots {
+        slots: Vec<SimSlotInfo>,
+    },
+    EuiccInfo {
+        info: EuiccInfo,
+    },
+    EsimProfiles {
+        slot: SimSlot,
+        profiles: Vec<EsimProfile>,
+    },
+    EsimInstalled {
+        slot: SimSlot,
+        iccid: String,
+    },
+    EsimNotifications {
+        slot: SimSlot,
+        notifications: Vec<EsimNotification>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadStage {
+    Authenticating,
+    Preparing,
+    Downloading,
+    Installing,
+    Reporting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum IpcEvent {
+    Telemetry {
+        snapshot: Box<TelemetrySnapshot>,
+    },
+    SmsReceived {
+        message: SmsMessage,
+    },
+    SimSlotsChanged {
+        slots: Vec<SimSlotInfo>,
+    },
+    EsimProfilesChanged {
+        slot: SimSlot,
+    },
+    EsimNotificationPending {
+        slot: SimSlot,
+        notification: EsimNotification,
+    },
+    EsimDownloadProgress {
+        request_id: u64,
+        slot: SimSlot,
+        stage: DownloadStage,
+    },
+    StockFallback {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("IPC 读取失败：{0}")]
+    Io(#[from] io::Error),
+    #[error("JSON 编解码失败：{0}")]
+    Json(#[from] serde_json::Error),
+    #[error("NDJSON 帧须为一行，以 LF 或 CRLF 结束")]
+    Framing,
+    #[error("NDJSON 帧超过 {MAX_FRAME_BYTES} 字节")]
+    TooLarge,
+    #[error("无效请求：{0}")]
+    Invalid(&'static str),
+}
+
+impl IpcRequest {
+    pub fn validate(&self) -> Result<(), IpcError> {
+        use IpcRequest::*;
+        let reason = match self {
+            Subscribe { interval_ms: 0 } => "订阅间隔必须大于零",
+            LockBands { bands }
+                if (bands.lte.is_empty() && bands.nr.is_empty())
+                    || bands.lte.contains(&0)
+                    || bands.nr.contains(&0) =>
+            {
+                "锁频需要至少一个有效频段"
+            }
+            SetWifiConfig { config } if config.validate().is_err() => "Wi-Fi 配置无效",
+            SendSms { message } if message.to.trim().is_empty() || message.text.is_empty() => {
+                "收件人和短信内容不能为空"
+            }
+            EnableEsimProfile { iccid, .. }
+            | DisableEsimProfile { iccid, .. }
+            | RenameEsimProfile { iccid, .. }
+            | DeleteEsimProfile { iccid, .. }
+                if iccid.trim().is_empty() =>
+            {
+                "ICCID 不能为空"
+            }
+            DownloadAndInstallEsimProfile {
+                activation_code,
+                confirmation_code,
+                ..
+            } if activation_code.confirmation_required()
+                && confirmation_code
+                    .as_ref()
+                    .is_none_or(|v| v.expose().is_empty()) =>
+            {
+                "激活码要求提供确认码"
+            }
+            SetBrightness { percent } if *percent > 100 => "亮度百分比超出 0 至 100",
+            _ => return Ok(()),
+        };
+        Err(IpcError::Invalid(reason))
+    }
+}
+
+impl IpcMessage {
+    fn validate(&self) -> Result<(), IpcError> {
+        if let Self::Request { data, .. } = self {
+            data.validate()?;
+        }
+        Ok(())
+    }
+
+    /// 返回可直接写入 UnixStream 的 UTF-8 字节，字符串里的换行会被转义。
+    pub fn encode_line(&self) -> Result<Vec<u8>, IpcError> {
+        self.validate()?;
+        let mut bytes = serde_json::to_vec(self)?;
+        if bytes.len() >= MAX_FRAME_BYTES {
+            return Err(IpcError::TooLarge);
+        }
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    pub fn decode_line(line: &[u8]) -> Result<Self, IpcError> {
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(IpcError::TooLarge);
+        }
+        let json = line.strip_suffix(b"\n").ok_or(IpcError::Framing)?;
+        let json = json.strip_suffix(b"\r").unwrap_or(json);
+        if json.is_empty() || json.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+            return Err(IpcError::Framing);
+        }
+        let message: Self = serde_json::from_slice(json)?;
+        message.validate()?;
+        Ok(message)
+    }
+
+    /// 使用同一个 BufReader 连续读帧。只有在完整帧边界遇到 EOF 才返回 None。
+    pub fn read_from(reader: &mut impl BufRead) -> Result<Option<Self>, IpcError> {
+        let mut bytes = Vec::new();
+        let n = reader
+            .take(MAX_FRAME_BYTES as u64 + 1)
+            .read_until(b'\n', &mut bytes)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Self::decode_line(&bytes).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests;

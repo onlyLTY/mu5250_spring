@@ -1,0 +1,9 @@
+[package]
+name = "mu5250-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mu5250-proto.workspace = true
+mu5250-qmi.workspace = true
+mu5250-sys.workspace = true

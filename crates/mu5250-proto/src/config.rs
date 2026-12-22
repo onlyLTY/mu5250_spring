@@ -1,0 +1,404 @@
+//! 设备配置。读取部分 TOML 时按节补全默认值，保存时同目录原子替换。
+
+use crate::{esim::SimSlot, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_repr::{Deserialize_repr, Serialize_repr};
+use std::{fs, io::Write, net::Ipv4Addr, path::Path};
+use tempfile::NamedTempFile;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppConfig {
+    pub modem: ModemConfig,
+    pub wifi: WifiConfig,
+    pub lan: LanConfig,
+    pub power: PowerConfig,
+    pub screen: ScreenConfig,
+    pub proxy: ProxyConfig,
+    pub esim: EsimConfig,
+    pub boot: BootConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    #[default]
+    Auto,
+    #[serde(rename = "4g")]
+    LteOnly,
+    #[serde(rename = "5g")]
+    NrOnly,
+    #[serde(rename = "prefer_5g")]
+    Prefer5g,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BandSelection {
+    /// 每种制式的空列表代表该制式不限频段。
+    pub lte: Vec<u16>,
+    pub nr: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModemConfig {
+    pub network_mode: NetworkMode,
+    pub apn: Option<String>,
+    pub bands: BandSelection,
+    pub roaming: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WifiBand {
+    #[serde(rename = "2.4ghz")]
+    Ghz2_4,
+    #[serde(rename = "5ghz")]
+    Ghz5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WifiBandwidth {
+    Eht20,
+    Eht40,
+    Eht80,
+    Eht160,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WifiConfig {
+    pub enabled: bool,
+    pub ssid: String,
+    /// 未指定时沿用设备已有凭据。
+    pub passphrase: Option<SecretString>,
+    pub band: WifiBand,
+    pub channel: u16,
+    pub bandwidth: WifiBandwidth,
+}
+
+impl Default for WifiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ssid: "MU5250".into(),
+            passphrase: None,
+            band: WifiBand::Ghz5,
+            channel: 149,
+            bandwidth: WifiBandwidth::Eht80,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LanConfig {
+    pub address: Ipv4Addr,
+    pub prefix_len: u8,
+    pub dhcp_enabled: bool,
+}
+
+impl Default for LanConfig {
+    fn default() -> Self {
+        Self {
+            address: Ipv4Addr::new(192, 168, 0, 1),
+            prefix_len: 24,
+            dhcp_enabled: true,
+        }
+    }
+}
+
+/// IPC 与 TOML 的策略编号。sys 层负责转换成对应固件的 sysfs 写入顺序。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
+#[repr(u8)]
+pub enum ChargePolicy {
+    #[default]
+    Normal = 0,
+    Limited = 1,
+    Bypass = 2,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PowerConfig {
+    pub policy: ChargePolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScreenConfig {
+    pub brightness_percent: u8,
+    pub timeout_secs: u32,
+}
+
+impl Default for ScreenConfig {
+    fn default() -> Self {
+        Self {
+            brightness_percent: 60,
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyEngine {
+    #[default]
+    Mihomo,
+    SingBox,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    Direct,
+    #[default]
+    Rule,
+    Global,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    pub engine: ProxyEngine,
+    pub mode: ProxyMode,
+    pub config_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EsimConfig {
+    pub preferred_slot: SimSlot,
+    pub auto_report_notifications: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BootMode {
+    #[default]
+    Stock,
+    Once,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BootConfig {
+    pub mode: BootMode,
+    pub watchdog_secs: u16,
+    pub strike_limit: u8,
+}
+
+impl Default for BootConfig {
+    fn default() -> Self {
+        Self {
+            mode: BootMode::Stock,
+            watchdog_secs: 90,
+            strike_limit: 2,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("读写配置失败：{0}")]
+    Io(#[from] std::io::Error),
+    #[error("TOML 解析失败：{0}")]
+    Decode(#[from] toml::de::Error),
+    #[error("TOML 编码失败：{0}")]
+    Encode(#[from] toml::ser::Error),
+    #[error("配置值无效：{0}")]
+    Invalid(&'static str),
+}
+
+impl WifiConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=32).contains(&self.ssid.len()) || self.ssid.contains(['\0', '\r', '\n']) {
+            return Err(ConfigError::Invalid(
+                "SSID 须为 1 至 32 字节且不含 NUL 或换行",
+            ));
+        }
+        if let Some(secret) = &self.passphrase {
+            let key = secret.expose();
+            if !(8..=63).contains(&key.len()) || key.contains(['\0', '\r', '\n']) {
+                return Err(ConfigError::Invalid(
+                    "Wi-Fi 口令须为 8 至 63 字节且不含 NUL 或换行",
+                ));
+            }
+        }
+        let valid = match self.band {
+            WifiBand::Ghz2_4 => {
+                (1..=14).contains(&self.channel)
+                    && matches!(self.bandwidth, WifiBandwidth::Eht20 | WifiBandwidth::Eht40)
+            }
+            WifiBand::Ghz5 => (32..=177).contains(&self.channel),
+        };
+        if !valid {
+            return Err(ConfigError::Invalid("Wi-Fi 信道或带宽与频段不匹配"));
+        }
+        Ok(())
+    }
+}
+
+impl AppConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.wifi.validate()?;
+        if self.lan.prefix_len > 32 {
+            return Err(ConfigError::Invalid("IPv4 前缀长度超出 0 至 32"));
+        }
+        if self.screen.brightness_percent > 100 {
+            return Err(ConfigError::Invalid("亮度百分比超出 0 至 100"));
+        }
+        if self.boot.watchdog_secs == 0 || self.boot.strike_limit == 0 {
+            return Err(ConfigError::Invalid("看门狗超时和熔断次数须大于零"));
+        }
+        if self.modem.bands.lte.contains(&0) || self.modem.bands.nr.contains(&0) {
+            return Err(ConfigError::Invalid("频段编号须大于零"));
+        }
+        Ok(())
+    }
+
+    pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
+        let config: Self = toml::from_str(input)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        self.validate()?;
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::from_toml(&fs::read_to_string(path)?)
+    }
+
+    /// 先同步临时文件，再原子替换目标并同步父目录，供 once 消费流程使用。
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let path = path.as_ref();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let text = self.to_toml()?;
+        let mut file = NamedTempFile::new_in(parent)?;
+        file.write_all(text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|err| err.error)?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_and_empty_file_use_safe_defaults() {
+        let defaults = AppConfig::default();
+        assert_eq!(AppConfig::from_toml("").unwrap(), defaults);
+        assert_eq!(
+            AppConfig::from_toml(include_str!("../../../config.example.toml")).unwrap(),
+            defaults
+        );
+        assert_eq!(defaults.lan.address, Ipv4Addr::new(192, 168, 0, 1));
+        assert_eq!(defaults.lan.prefix_len, 24);
+        assert_eq!(defaults.wifi.band, WifiBand::Ghz5);
+        assert_eq!(defaults.wifi.channel, 149);
+        assert_eq!(defaults.wifi.bandwidth, WifiBandwidth::Eht80);
+        assert!(!defaults.proxy.enabled);
+        assert_eq!(defaults.boot.mode, BootMode::Stock);
+        assert_eq!(defaults.boot.watchdog_secs, 90);
+        assert_eq!(defaults.boot.strike_limit, 2);
+        assert_eq!(
+            AppConfig::from_toml(&defaults.to_toml().unwrap()).unwrap(),
+            defaults
+        );
+    }
+
+    #[test]
+    fn partial_config_merges_and_roundtrips() {
+        let config = AppConfig::from_toml(
+            r#"
+            [modem]
+            network_mode = "5g"
+            apn = "example"
+            [modem.bands]
+            nr = [41, 78]
+            [wifi]
+            ssid = "移动热点"
+            passphrase = "example-key"
+            [power]
+            policy = 2
+            [proxy]
+            enabled = true
+            engine = "sing-box"
+            mode = "global"
+            [esim]
+            preferred_slot = 2
+            [boot]
+            mode = "once"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(config.modem.network_mode, NetworkMode::NrOnly);
+        assert!(config.modem.bands.lte.is_empty());
+        assert_eq!(config.modem.bands.nr, [41, 78]);
+        assert_eq!(config.wifi.channel, 149);
+        assert_eq!(config.power.policy, ChargePolicy::Bypass);
+        assert_eq!(config.proxy.engine, ProxyEngine::SingBox);
+        assert_eq!(config.esim.preferred_slot, SimSlot::Slot2);
+        assert_eq!(config.boot.mode, BootMode::Once);
+        assert!(!format!("{config:?}").contains("example-key"));
+        assert_eq!(
+            AppConfig::from_toml(&config.to_toml().unwrap()).unwrap(),
+            config
+        );
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<AppConfig>(&json).unwrap(), config);
+    }
+
+    #[test]
+    fn invalid_configurations_fail_closed() {
+        for input in [
+            "[wifi",
+            "typo = 1",
+            "[wifi]\nunknown = 1",
+            "[wifi]\nssid = ''",
+            "[wifi]\nchannel = 1",
+            "[wifi]\npassphrase = 'short'",
+            "[lan]\nprefix_len = 33",
+            "[screen]\nbrightness_percent = 101",
+            "[power]\npolicy = 3",
+            "[modem.bands]\n nr = [0]",
+            "[esim]\npreferred_slot = 0",
+            "[boot]\nmode = 'test'",
+            "[boot]\nwatchdog_secs = 0",
+            "[boot]\nstrike_limit = 0",
+            "[proxy]\nengine = 'other'",
+        ] {
+            assert!(AppConfig::from_toml(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn file_roundtrip_replaces_once_and_preserves_last_valid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(matches!(AppConfig::load(&path), Err(ConfigError::Io(_))));
+        let mut config = AppConfig::default();
+        config.boot.mode = BootMode::Once;
+        config.save(&path).unwrap();
+        assert_eq!(AppConfig::load(&path).unwrap(), config);
+        config.boot.mode = BootMode::Stock;
+        config.save(&path).unwrap();
+        config.screen.brightness_percent = 200;
+        assert!(matches!(config.save(&path), Err(ConfigError::Invalid(_))));
+        assert_eq!(AppConfig::load(&path).unwrap(), AppConfig::default());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "mu5250-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mu5250-proto.workspace = true
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

@@ -1,0 +1,43 @@
+[workspace]
+members = [
+    "crates/mu5250-proto",
+    "crates/mu5250-qmi",
+    "crates/mu5250-sys",
+    "crates/mu5250-daemon",
+    "crates/mu5250-ui",
+    "crates/mu5250-boot",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+mu5250-proto = { path = "crates/mu5250-proto" }
+mu5250-qmi = { path = "crates/mu5250-qmi" }
+mu5250-sys = { path = "crates/mu5250-sys" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_repr = "0.1"
+toml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytes = "1"
+libc = "0.2"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+slint = { version = "=1.13.1", default-features = false, features = ["compat-1-2", "renderer-software", "std"] }
+slint-build = "=1.13.1"
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,4 @@
+[package]
+name = "mu5250-qmi"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,7 @@
+[package]
+name = "mu5250-boot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mu5250-proto.workspace = true

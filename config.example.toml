@@ -1,0 +1,42 @@
+[modem]
+network_mode = "auto"
+roaming = false
+
+[modem.bands]
+lte = []
+nr = []
+
+[wifi]
+enabled = true
+ssid = "MU5250"
+band = "5ghz"
+channel = 149
+bandwidth = "eht80"
+# 省略 passphrase 时由设备沿用已有凭据。
+
+[lan]
+address = "192.168.0.1"
+prefix_len = 24
+dhcp_enabled = true
+
+[power]
+# 0 为常规充电，1 为受限充电，2 为 0 mA 旁路。
+policy = 0
+
+[screen]
+brightness_percent = 60
+timeout_secs = 30
+
+[proxy]
+enabled = false
+engine = "mihomo"
+mode = "rule"
+
+[esim]
+preferred_slot = 1
+auto_report_notifications = false
+
+[boot]
+mode = "stock"
+watchdog_secs = 90
+strike_limit = 2
