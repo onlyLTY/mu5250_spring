@@ -4,10 +4,13 @@ use std::{fs, path::Path};
 
 pub fn stage(line: &str) -> Option<(i32, SharedString)> {
     let (percent, label) = line.trim().split_once('|')?;
-    Some((
-        percent.trim().parse::<i32>().ok()?.clamp(0, 100),
-        readable(label, "Starting services"),
-    ))
+    let label = label.trim();
+    let mapped = if label.eq_ignore_ascii_case("Starting services") {
+        "正在启动服务".into()
+    } else {
+        readable(label, "正在启动服务")
+    };
+    Some((percent.trim().parse::<i32>().ok()?.clamp(0, 100), mapped))
 }
 
 pub fn battery(dir: &Path) -> (Option<u8>, Option<i32>) {
@@ -40,7 +43,12 @@ pub fn battery(dir: &Path) -> (Option<u8>, Option<i32>) {
 #[test]
 fn stage_and_charger_units() {
     assert_eq!(stage("65|Network\n"), Some((65, "Network".into())));
-    assert_eq!(stage("109|启动中"), Some((100, "Starting services".into())));
+    assert_eq!(
+        stage("20|Starting services"),
+        Some((20, "正在启动服务".into()))
+    );
+    assert_eq!(stage("109|启动中"), Some((100, "启动中".into())));
+    assert_eq!(stage("109|🙂"), Some((100, "正在启动服务".into())));
     assert_eq!(stage("incomplete"), None);
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(battery(dir.path()), (None, None));

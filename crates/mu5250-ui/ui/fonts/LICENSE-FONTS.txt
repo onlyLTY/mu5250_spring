@@ -1,0 +1,9 @@
+JetBrainsMonoSC.ttf is a merged subset font created from two SIL Open Font License 1.1 fonts:
+
+1. JetBrains Mono (Medium) — Latin, digits, and ASCII symbols
+   Copyright (c) 2020 JetBrains s.r.o. (https://github.com/JetBrains/JetBrainsMono)
+   Licensed under the SIL Open Font License, Version 1.1.
+
+2. Noto Sans SC (Medium, wght=500) — Simplified Chinese (GB2312 Level-1 + UI/punctuation)
+   Copyright (c) Google LLC / Adobe (https://github.com/notofonts/noto-cjk)
+   Licensed under the SIL Open Font License, Version 1.1.

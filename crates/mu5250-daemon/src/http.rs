@@ -26,6 +26,8 @@ use tower::ServiceExt;
 
 const POSTS: &[(&str, &str)] = &[
     ("/api/modem/redial", "redial"),
+    ("/api/modem/roaming", "set_data_roaming"),
+    ("/api/modem/apn", "set_apn"),
     ("/api/modem/mode", "set_network_mode"),
     ("/api/modem/bands", "lock_bands"),
     ("/api/modem/unlock-bands", "unlock_bands"),
@@ -477,6 +479,48 @@ mod tests {
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WireMessage};
 
     #[tokio::test]
+    async fn modem_settings_are_saved_and_published_while_roaming_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AppConfig::default();
+        c.modem.apn = Some("initial".into());
+        c.modem.roaming = true;
+        let app = App::new(Mode::Takeover, dir.path().join("config.toml"), c).unwrap();
+        assert_eq!(app.status().modem.apn.as_deref(), Some("initial"));
+        assert!(app.status().modem.roaming_enabled);
+        app.snapshot.send_modify(|s| {
+            s.modem.roaming = Some(true);
+            s.modem.connected = true;
+            s.modem.ipv4 = Some([192, 0, 2, 1].into());
+        });
+        let token = app.auth.login("mu5250".into()).await.unwrap();
+        let routes = router(app.clone());
+        for (path, body, expected) in [
+            ("roaming", json!({"enabled":false}), Some("initial")),
+            ("apn", json!({"apn":"cmnet"}), Some("cmnet")),
+            ("apn", json!({"apn":"cmnet"}), Some("cmnet")),
+            ("apn", json!({"apn":null}), None),
+        ] {
+            let req = axum::extract::Request::builder()
+                .method("POST")
+                .uri(format!("/api/modem/{path}"))
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(routes.clone().oneshot(req).await.unwrap().status(), 200);
+            let m = app.status().modem;
+            assert_eq!(m.apn.as_deref(), expected);
+            assert_eq!(m.roaming, Some(true));
+            assert!(!m.roaming_enabled && !m.connected && m.ipv4.is_none());
+            let saved = AppConfig::load(&app.path).unwrap().modem;
+            assert_eq!(saved, app.config().modem);
+            assert_eq!(saved.apn, m.apn);
+            assert!(!saved.roaming);
+            assert!(app.state.lock().await.last_dial.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn http_and_websocket() {
         let dir = tempfile::tempdir().unwrap();
         let app = App::new(
@@ -534,14 +578,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(check.status(), 400);
-        assert_eq!(
-            c.post(url("/api/modem/redial"))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            409
-        );
+        for (route, body, expected) in [
+            ("/api/modem/redial", json!({}), 409),
+            ("/api/modem/roaming", json!({"enabled":true}), 409),
+            ("/api/modem/roaming", json!({"enabled":"on"}), 400),
+            ("/api/modem/apn", json!({"apn":null}), 409),
+            ("/api/modem/apn", json!({"apn":"bad apn"}), 400),
+        ] {
+            assert_eq!(
+                c.post(url(route))
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                expected,
+                "{route}"
+            );
+        }
         assert_eq!(
             c.post(url("/api/system/shutdown"))
                 .header("Origin", "https://example.com")

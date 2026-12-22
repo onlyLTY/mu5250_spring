@@ -11,6 +11,7 @@ use std::{env, path::PathBuf, process::ExitCode};
 
 const HELP: &str = "mu5250-ctl [--socket <path>] [--json] <command>
   status | redial | mode auto|4g|5g|prefer_5g
+  modem roaming on|off | modem apn <name|auto>
   lock-bands <LTE列表|-> <NR列表|-> | unlock-bands
   wifi on|off | wifi config '<JSON>'
   charge normal|limited|bypass|0|1|2
@@ -62,6 +63,12 @@ fn parse(args: &[&str]) -> Result<IpcRequest> {
     let req = match args {
         ["status"] | ["proxy", "status"] => GetStatus,
         ["redial"] => Redial,
+        ["modem", "roaming", s] => SetDataRoaming {
+            enabled: switch(s)?,
+        },
+        ["modem", "apn", name] => SetApn {
+            apn: (*name != "auto").then(|| name.to_string()),
+        },
         ["mode", m] => SetNetworkMode { mode: value(m)? },
         ["lock-bands", lte, nr] => LockBands {
             bands: BandSelection {
@@ -201,6 +208,24 @@ fn main() -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn modem_settings() {
+        for (s, enabled) in [("on", true), ("off", false)] {
+            assert_eq!(
+                parse(&["modem", "roaming", s]).unwrap(),
+                IpcRequest::SetDataRoaming { enabled }
+            );
+        }
+        for (s, apn) in [("auto", None), ("cmnet", Some("cmnet".into()))] {
+            assert_eq!(
+                parse(&["modem", "apn", s]).unwrap(),
+                IpcRequest::SetApn { apn }
+            );
+        }
+        assert!(parse(&["modem", "roaming", "auto"]).is_err());
+        assert!(parse(&["modem", "apn", "bad apn"]).is_err());
+        assert!(parse(&["modem", "apn"]).is_err());
+    }
     #[test]
     fn command_shapes() {
         assert!(matches!(

@@ -383,6 +383,9 @@ pub async fn observe_signal(app: App) {
                 }
                 let mut cells = cells.into_iter();
                 app.snapshot.send_modify(|s| {
+                    if let Ok(r) = &reg {
+                        s.modem.roaming = r.roaming;
+                    }
                     s.modem.carrier = reg.ok().and_then(|r| r.name);
                     s.modem.primary = cells.next();
                     s.modem.ca = cells.collect();

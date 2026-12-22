@@ -115,7 +115,7 @@ fn splash(
         };
         if handoff {
             screen.ui.set_progress(100);
-            screen.ui.set_stage("Ready".into());
+            screen.ui.set_stage("已就绪".into());
         } else if now >= refresh {
             if let Some((n, label)) = fs::read_to_string(STAGE)
                 .ok()
@@ -247,6 +247,8 @@ pub fn run(opts: Options) -> Result<()> {
                 } else {
                     screen.window.dispatch_event(WindowEvent::PointerExited);
                     screen.ui.set_confirm(-1);
+                    screen.ui.set_apn_picker(false);
+                    screen.ui.set_sms_open(-1);
                 }
             }
         }

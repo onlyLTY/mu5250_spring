@@ -69,6 +69,11 @@ struct Runtime {
     started: bool,
 }
 
+fn sync_modem_settings(snapshot: &mut TelemetrySnapshot, c: &ModemConfig) {
+    snapshot.modem.apn.clone_from(&c.apn);
+    snapshot.modem.roaming_enabled = c.roaming;
+}
+
 impl App {
     pub fn new(mode: Mode, path: PathBuf, mut config: AppConfig) -> Result<Self> {
         if mode == Mode::Takeover {
@@ -76,6 +81,7 @@ impl App {
         }
         config.validate()?;
         let mut snapshot = TelemetrySnapshot::default();
+        sync_modem_settings(&mut snapshot, &config.modem);
         snapshot.system.boot_mode = if mode == Mode::Takeover {
             RunningMode::Custom
         } else {
@@ -141,6 +147,9 @@ impl App {
 
     pub fn status(&self) -> TelemetrySnapshot {
         self.snapshot.borrow().clone()
+    }
+    fn roaming_blocked(&self, modem: &ModemConfig) -> bool {
+        !modem.roaming && self.snapshot.borrow().modem.roaming == Some(true)
     }
     pub fn stopping(&self) -> bool {
         self.stop.borrow().is_some()
@@ -209,6 +218,7 @@ impl App {
             }
             let traffic = net::Counters::read(&Linux).map(|c| meter.update(c, start.elapsed()));
             self.snapshot.send_modify(|s| {
+                sync_modem_settings(s, &self.config.borrow().modem);
                 s.timestamp_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -301,7 +311,7 @@ impl App {
         tokio::spawn(async move {
             let mut rt = app.state.lock().await;
             ensure!(!app.stopping(), "守护进程正在退出");
-            rt.update(&app, c).await
+            rt.update(&app, c, false).await
         })
         .await?
     }
@@ -344,6 +354,8 @@ impl App {
             && matches!(
                 req,
                 IpcRequest::Redial
+                    | IpcRequest::SetDataRoaming { .. }
+                    | IpcRequest::SetApn { .. }
                     | IpcRequest::SetChargePolicy { .. }
                     | IpcRequest::SetBrightness { .. }
                     | IpcRequest::SetScreenPower { .. }
@@ -473,13 +485,45 @@ impl Runtime {
         });
         Ok(())
     }
+    async fn enforce_roaming(&mut self, app: &App, c: &ModemConfig) -> Result<bool> {
+        if !app.roaming_blocked(c) {
+            return Ok(false);
+        }
+        if self.link.is_some() {
+            // 在等待基带释放双栈会话期间先停止 WAN 转发。
+            net::clear_wan(&Linux);
+        }
+        if self.link.is_some() || app.snapshot.borrow().modem.connected {
+            self.disconnect(app).await?;
+        }
+        self.last_dial = None;
+        Ok(true)
+    }
     async fn redial(&mut self, app: &App, c: &ModemConfig) -> Result<()> {
+        // 首次拨号可能早于后台注册采样，切卡后也需要重新确认。
+        if !c.roaming && app.snapshot.borrow().modem.roaming.is_none() {
+            if let Ok(nas) = Nas::connect().await {
+                if let Ok(Some(roaming)) = nas.is_roaming().await {
+                    app.snapshot.send_modify(|s| {
+                        s.modem.roaming.get_or_insert(roaming);
+                    });
+                }
+            }
+        }
+        ensure!(
+            !self.enforce_roaming(app, c).await?,
+            "当前网络正在漫游，数据漫游已关闭"
+        );
         if self.link.is_some() {
             self.disconnect(app).await?;
             net::clear_wan(&Linux);
         }
         self.last_dial = Some(Instant::now());
         let mut link = modem::Link::dial(c).await?;
+        if app.roaming_blocked(c) {
+            link.stop().await?;
+            anyhow::bail!("拨号期间进入漫游网络，数据漫游已关闭");
+        }
         if let Err(e) =
             net::wan(&Linux, &link.settings).and_then(|_| lan::ra(&Linux, &mut self.services))
         {
@@ -556,6 +600,12 @@ impl Runtime {
         let wifi = self.wifi.status(&Linux, &c.wifi);
         self.supervise_ipacm(&Linux, wifi.enabled, Instant::now());
         app.snapshot.send_modify(|s| s.wifi = wifi);
+        self.tick_link(app, &c.modem).await
+    }
+    async fn tick_link(&mut self, app: &App, c: &ModemConfig) -> Result<()> {
+        if self.enforce_roaming(app, c).await? {
+            return Ok(());
+        }
         if let Some(link) = &mut self.link {
             let mut lost = net::ssr(&Linux) || link.lost();
             if !lost
@@ -583,7 +633,7 @@ impl Runtime {
                 .last_dial
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
         {
-            if let Err(e) = self.redial(app, &c.modem).await {
+            if let Err(e) = self.redial(app, c).await {
                 tracing::warn!("重拨失败，{e:#}")
             }
         }
@@ -611,7 +661,7 @@ impl Runtime {
         }
         Ok(())
     }
-    async fn update(&mut self, app: &App, mut next: AppConfig) -> Result<()> {
+    async fn update(&mut self, app: &App, mut next: AppConfig, force_save: bool) -> Result<()> {
         let old = app.config();
         if next.wifi.passphrase.is_none() {
             next.wifi.passphrase = old.wifi.passphrase.clone()
@@ -629,8 +679,14 @@ impl Runtime {
                     && old.modem.roaming == next.modem.roaming),
             "monitor 模式不接管网络、电源与屏幕"
         );
-        if old == next {
+        if old == next && !force_save {
             return Ok(());
+        }
+        if old.modem.apn != next.modem.apn {
+            IpcRequest::SetApn {
+                apn: next.modem.apn.clone(),
+            }
+            .validate()?;
         }
         if next.wifi.enabled && next.wifi != old.wifi {
             let f = wifi::Factory::read(&Linux, next.wifi.band);
@@ -669,6 +725,8 @@ impl Runtime {
             }
         } else {
             app.config.send_replace(next);
+            app.snapshot
+                .send_modify(|s| sync_modem_settings(s, &app.config.borrow().modem));
         }
         result
     }
@@ -684,8 +742,17 @@ impl Runtime {
             Nas::connect().await?.lock_bands(&next.modem.bands).await?;
             self.radio_changed = true;
         }
-        if old.modem.apn != next.modem.apn {
-            self.redial(app, &next.modem).await?
+        if app.takeover() && !self.enforce_roaming(app, &next.modem).await? {
+            let apn_changed = old.modem.apn != next.modem.apn;
+            let roaming_enabled = !old.modem.roaming && next.modem.roaming;
+            if apn_changed && self.link.is_some() {
+                self.redial(app, &next.modem).await?;
+            } else if self.link.is_none() && (apn_changed || roaming_enabled) {
+                // 离线时也要保存设置，拨号失败由后续 tick 重试。
+                if let Err(e) = self.redial(app, &next.modem).await {
+                    tracing::warn!("蜂窝设置已更新，等待重拨，{e:#}");
+                }
+            }
         }
         if old.screen.brightness_percent != next.screen.brightness_percent {
             self.screen(app, Some(next.screen.brightness_percent), None)?;
@@ -725,8 +792,11 @@ impl Runtime {
     async fn handle(&mut self, app: &App, id: u64, req: IpcRequest) -> Result<IpcResponse> {
         use IpcRequest::*;
         let mut c = app.config();
+        let save_modem = matches!(req, SetApn { .. } | SetDataRoaming { .. });
         match req {
             Redial => self.redial(app, &c.modem).await?,
+            SetDataRoaming { enabled } => c.modem.roaming = enabled,
+            SetApn { apn } => c.modem.apn = apn.filter(|s| !s.is_empty()),
             SetNetworkMode { mode } => {
                 if c.modem.network_mode == mode {
                     Nas::connect().await?.set_mode(mode).await?;
@@ -786,6 +856,7 @@ impl Runtime {
                     self.last_dial = None;
                 }
                 switched?;
+                app.snapshot.send_modify(|s| s.modem.roaming = None);
                 app.emit(IpcEvent::SimSlotsChanged {
                     slots: modem::slots().await?,
                 });
@@ -826,7 +897,7 @@ impl Runtime {
             | ListEsimNotifications { .. }
             | ReportEsimNotification { .. } => return modem::command(app, id, req).await,
         }
-        self.update(app, c).await?;
+        self.update(app, c, save_modem).await?;
         Ok(IpcResponse::Ok)
     }
 }
@@ -834,6 +905,35 @@ impl Runtime {
 #[cfg(test)]
 mod boot_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn roaming_stops_traffic_and_prevents_automatic_and_manual_dial() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Takeover,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        let mut c = app.config().modem;
+        for roaming in [None, Some(false), Some(true)] {
+            app.snapshot.send_modify(|s| s.modem.roaming = roaming);
+            assert_eq!(app.roaming_blocked(&c), roaming == Some(true));
+        }
+        app.snapshot.send_modify(|s| {
+            s.modem.connected = true;
+            s.modem.ipv6 = Some(std::net::Ipv6Addr::LOCALHOST);
+        });
+        let mut rt = app.state.lock().await;
+        rt.tick_link(&app, &c).await.unwrap();
+        assert!(!app.status().modem.connected);
+        assert!(app.status().modem.ipv6.is_none());
+        assert!(rt.last_dial.is_none());
+        assert!(rt.redial(&app, &c).await.is_err());
+        assert!(rt.last_dial.is_none());
+        c.roaming = true;
+        assert!(!app.roaming_blocked(&c));
+    }
 
     #[test]
     fn profile_errors_preserve_the_isdr_diagnosis() {

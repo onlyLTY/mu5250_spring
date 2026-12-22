@@ -174,6 +174,9 @@ impl Nas {
         }
         Ok(cells)
     }
+    pub async fn is_roaming(&self) -> Result<Option<bool>> {
+        Ok(roaming_indicator(&self.query(0x0024).await?))
+    }
     pub async fn serving_system(&self) -> Result<Registration> {
         let r = self.query(0x24).await?;
         let mut state = r.require(1)?;
@@ -182,6 +185,7 @@ impl Nas {
         let rats = counted(&mut state)?;
         let mut info = Registration {
             registration: Some(status),
+            roaming: roaming_indicator(&r),
             rat: rat(rats.contains(&LTE), rats.contains(&NR)),
             ..Default::default()
         };
@@ -287,6 +291,13 @@ impl Nas {
     }
 }
 
+fn roaming_indicator(r: &TlvReader) -> Option<bool> {
+    match r.get(0x10)? {
+        [0] => Some(true),
+        [1] => Some(false),
+        _ => None,
+    }
+}
 fn rat(lte: bool, nr: bool) -> Option<Rat> {
     match (lte, nr) {
         (true, true) => Some(Rat::NrNsa),
@@ -432,6 +443,7 @@ pub fn parse_bands(r: &TlvReader) -> Result<Vec<CellTelemetry>> {
 #[derive(Default, Debug, Serialize)]
 pub struct Registration {
     pub registration: Option<u8>,
+    pub roaming: Option<bool>,
     pub rat: Option<Rat>,
     pub mcc: Option<String>,
     pub mnc: Option<String>,
@@ -541,6 +553,29 @@ mod tests {
         assert_eq!(result.unwrap().as_deref(), Some("中国"));
     }
     use super::*;
+    #[tokio::test]
+    async fn serving_system_roaming_indicator() {
+        let (nas, mut io) = crate::mock::Mock::pair::<3>();
+        for (indicator, expected) in [
+            (Some(0), Some(true)),
+            (Some(1), Some(false)),
+            (Some(2), None),
+            (None, None),
+        ] {
+            let response = || match indicator {
+                Some(value) => TlvBuilder::new().put(0x10, [value]),
+                None => TlvBuilder::new(),
+            };
+            let (result, _) = tokio::join!(nas.is_roaming(), io.reply(0x24, response()));
+            assert_eq!(result.unwrap(), expected);
+            let (result, _) = tokio::join!(
+                nas.serving_system(),
+                io.reply(0x24, response().put(1, [1, 0, 0, 0, 1, LTE]))
+            );
+            assert_eq!(result.unwrap().roaming, expected);
+        }
+    }
+
     #[tokio::test]
     async fn extended_only() {
         let (nas, mut io) = crate::mock::Mock::pair::<3>();

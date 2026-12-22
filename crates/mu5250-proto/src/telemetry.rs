@@ -41,6 +41,15 @@ pub struct CellTelemetry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModemTelemetry {
     pub connected: bool,
+    /// 已配置的 APN，None 表示由基带自动选择。
+    #[serde(default)]
+    pub apn: Option<String>,
+    /// 允许在漫游网络上使用蜂窝数据。
+    #[serde(default)]
+    pub roaming_enabled: bool,
+    /// 当前网络的漫游指示，未上报时为 None。
+    #[serde(default)]
+    pub roaming: Option<bool>,
     pub primary: Option<CellTelemetry>,
     pub ca: Vec<CellTelemetry>,
     pub carrier: Option<String>,

@@ -1,37 +1,189 @@
-use crate::{MainWindow, ProfileRow};
+use crate::{MainWindow, ProfileRow, SmsRow};
 use mu5250_proto::{
     config::{ChargePolicy, ProxyMode, WifiBandwidth},
-    esim::{EsimProfile, ProfileState},
+    esim::{EsimProfile, ProfileState, SimSlot},
+    sms::{SmsDirection, SmsMessage},
     telemetry::{Rat, RunningMode, TelemetrySnapshot},
 };
-use slint::SharedString;
+use slint::{SharedString, VecModel};
+use std::{collections::HashSet, rc::Rc, sync::OnceLock};
 
-// The bitmap atlas contains printable ASCII. Keep numbers (notably SMS codes)
-// and available Latin words, with an explicit label for non-Latin-only text.
+const EMBEDDED_GLYPHS_SRC: &str = include_str!("../ui/glyphs.slint");
+const APN_PRESETS: [&str; 4] = ["3gnet", "cmnet", "ctnet", "cbnet"];
+const SHORT_TEXT_MAX_CHARS: usize = 64;
+const MULTILINE_TEXT_MAX_CHARS: usize = 512;
+
+fn embedded_glyphs() -> &'static HashSet<char> {
+    static SET: OnceLock<HashSet<char>> = OnceLock::new();
+    SET.get_or_init(|| {
+        EMBEDDED_GLYPHS_SRC
+            .chars()
+            .filter(|c| !c.is_ascii())
+            .collect()
+    })
+}
+
+#[cfg(test)]
+pub fn embedded_glyph_count() -> usize {
+    embedded_glyphs().len()
+}
+
+fn is_renderable(c: char) -> bool {
+    c.is_ascii_graphic() || embedded_glyphs().contains(&c)
+}
+
+/// Filters text to characters embedded in the bitmap font atlas (printable ASCII
+/// plus all embedded CJK/punctuation glyphs) for single-line labels.
 pub fn readable(text: &str, fallback: &str) -> SharedString {
-    let text = match text.trim() {
-        "中国移动" => "China Mobile",
-        "中国电信" => "China Telecom",
-        "中国联通" => "China Unicom",
-        "中国广电" => "China Broadnet",
-        other => other,
-    };
-    // Bound text layout even if one IPC frame contains a very long SMS.
     let mut line = String::new();
-    for c in text.chars() {
-        if c.is_ascii_graphic() {
-            line.push(if c == '`' { '\'' } else { c });
+    let mut count = 0usize;
+    for c in text.trim().chars() {
+        if is_renderable(c) {
+            line.push(c);
+            count += 1;
         } else if !line.is_empty() && !line.ends_with(' ') {
             line.push(' ');
+            count += 1;
         }
-        if line.len() >= 96 {
+        if count >= SHORT_TEXT_MAX_CHARS {
             break;
         }
     }
-    if line.is_empty() {
+    let trimmed = line.trim_end();
+    if trimmed.is_empty() {
         fallback.into()
     } else {
-        line.trim_end().into()
+        trimmed.into()
+    }
+}
+
+/// Filters text to embedded glyphs while preserving line breaks for full SMS display.
+pub fn readable_multiline(text: &str, fallback: &str) -> SharedString {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for c in normalized.chars() {
+        if count >= MULTILINE_TEXT_MAX_CHARS {
+            break;
+        }
+        if c == '\n' {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+                count += 1;
+            }
+        } else if is_renderable(c) {
+            out.push(c);
+            count += 1;
+        } else if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\n') {
+            out.push(' ');
+            count += 1;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        fallback.into()
+    } else {
+        trimmed.into()
+    }
+}
+
+pub fn set_apn(ui: &MainWindow, apn: Option<&str>) {
+    let apn = apn.map(str::trim).filter(|s| !s.is_empty());
+    let mut options: Vec<SharedString> = Vec::with_capacity(APN_PRESETS.len() + 2);
+    options.push("自动（默认）".into());
+    for preset in APN_PRESETS {
+        options.push(preset.into());
+    }
+    let (selected, label) = match apn {
+        None => (0, SharedString::from("自动")),
+        Some(value) => {
+            if let Some(pos) = APN_PRESETS
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(value))
+            {
+                ((pos + 1) as i32, SharedString::from(APN_PRESETS[pos]))
+            } else {
+                let display = readable(value, "自定义");
+                options.push(display.clone());
+                ((APN_PRESETS.len() + 1) as i32, display)
+            }
+        }
+    };
+    ui.set_apn_options(Rc::new(VecModel::from(options)).into());
+    ui.set_apn_selected(selected);
+    ui.set_apn_label(label);
+}
+
+pub fn sim_summary(slot: SimSlot, carrier: Option<&str>, iccid: Option<&str>) -> SharedString {
+    let mut parts = vec![format!("卡{}", slot as u8)];
+    if let Some(c) = carrier {
+        let c = readable(c, "");
+        if !c.is_empty() {
+            parts.push(c.to_string());
+        }
+    }
+    if let Some(id) = iccid {
+        let tail: String = id
+            .chars()
+            .skip(id.chars().count().saturating_sub(5))
+            .collect();
+        let tail = readable(&tail, "");
+        if !tail.is_empty() {
+            parts.push(tail.to_string());
+        }
+    }
+    parts.join(" · ").into()
+}
+
+pub fn format_sms_time(timestamp_ms: Option<u64>) -> SharedString {
+    let Some(ms) = timestamp_ms else {
+        return SharedString::new();
+    };
+    let secs = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: secs and tm are valid stack locals passed to localtime_r.
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if !ok {
+        return SharedString::new();
+    }
+    format!(
+        "{:02}-{:02} {:02}:{:02}",
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+    .into()
+}
+
+pub fn sms_list(ui: &MainWindow, messages: &[SmsMessage]) {
+    let rows: Vec<SmsRow> = messages
+        .iter()
+        .map(|m| {
+            let fallback = format!("短信（{} 字）", m.text.chars().count());
+            SmsRow {
+                number: readable(&m.number, "未知号码"),
+                time: format_sms_time(m.timestamp_ms),
+                preview: readable(&m.text, &fallback),
+                full: readable_multiline(&m.text, &fallback),
+                incoming: m.direction == SmsDirection::Incoming,
+            }
+        })
+        .collect();
+    ui.set_sms_list(Rc::new(VecModel::from(rows)).into());
+    if let Some(latest) = messages
+        .iter()
+        .find(|m| m.direction == SmsDirection::Incoming)
+    {
+        let fallback = format!("短信（{} 字）", latest.text.chars().count());
+        ui.set_sms_number(readable(&latest.number, "收件箱"));
+        ui.set_sms(readable(&latest.text, &fallback));
+    } else {
+        ui.set_sms_number("收件箱".into());
+        ui.set_sms("暂无短信".into());
     }
 }
 
@@ -55,13 +207,17 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
             .ipv6
             .map_or_else(|| "--".into(), |ip| ip.to_string().into()),
     );
+    ui.set_roaming_enabled(s.modem.roaming_enabled);
+    ui.set_roaming_active(s.modem.roaming == Some(true));
+    set_apn(ui, s.modem.apn.as_deref());
+
     let cell = s.modem.primary.as_ref();
     let rat = cell.and_then(|c| c.rat);
     let (badge, name, prefix) = match rat {
         Some(Rat::NrSa) => ("5G", "NR SA", "n"),
         Some(Rat::NrNsa) => ("5G", "NR NSA", "n"),
         Some(Rat::Lte) => ("4G", "LTE", "B"),
-        None => ("--", "Searching", ""),
+        None => ("--", "搜网中", ""),
     };
     ui.set_carrier(readable(
         s.modem.carrier.as_deref().unwrap_or_default(),
@@ -73,7 +229,7 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
         band.push_str(&format!(" {prefix}{n}"));
     }
     if let Some(khz) = cell.and_then(|c| c.bandwidth_khz) {
-        band.push_str(&format!("  /  {} MHz", khz as f64 / 1000.));
+        band.push_str(&format!(" · {} MHz", khz as f64 / 1000.));
     }
     ui.set_band(band.into());
     let rsrp = cell.and_then(|c| c.rsrp_dbm_x10);
@@ -110,19 +266,19 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
     ui.set_charge(bat.policy.map_or(-1, |p| p as i32));
     ui.set_charging(
         match bat.policy {
-            Some(ChargePolicy::Bypass) => "0mA Bypass",
-            _ if bat.power_mw.is_some_and(|p| p > 0) => "Charging",
-            _ if bat.power_mw.is_some_and(|p| p < 0) => "On battery",
-            Some(ChargePolicy::Limited) => "80% Limit",
-            _ if bat.level_percent == Some(100) => "Full",
-            _ => "Idle",
+            Some(ChargePolicy::Bypass) => "0mA旁路",
+            _ if bat.power_mw.is_some_and(|p| p > 0) => "充电中",
+            _ if bat.power_mw.is_some_and(|p| p < 0) => "电池供电",
+            Some(ChargePolicy::Limited) => "80%旁路",
+            _ if bat.level_percent == Some(100) => "已充满",
+            _ => "待机",
         }
         .into(),
     );
     let temp = |mc: Option<i32>| -> SharedString {
         mc.map_or_else(
-            || "-- C".into(),
-            |v| format!("{:.1} C", v as f32 / 1000.).into(),
+            || "--°C".into(),
+            |v| format!("{:.1}°C", v as f32 / 1000.).into(),
         )
     };
     ui.set_cpu(temp(s.thermal.cpu_mc));
@@ -143,33 +299,43 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
             WifiBandwidth::Eht80 => 80,
             WifiBandwidth::Eht160 => 160,
         };
-        radio.push_str(&format!("   {mhz} MHz"));
+        if !radio.is_empty() {
+            radio.push_str(" · ");
+        }
+        radio.push_str(&format!("{mhz} MHz"));
     }
     ui.set_wifi_radio(radio.into());
     ui.set_wifi_info(if s.wifi.enabled {
-        format!("Wi-Fi   /   {} clients", s.wifi.clients.len()).into()
+        format!("Wi-Fi · {} 台设备", s.wifi.clients.len()).into()
     } else {
-        "Wi-Fi off".into()
+        "Wi-Fi 已关闭".into()
     });
+    let has_proxy = s.proxy.running || s.proxy.engine.is_some() || s.proxy.mode.is_some();
+    ui.set_has_proxy(has_proxy);
     ui.set_proxy(s.proxy.mode.map_or(-1, |m| m as i32));
     ui.set_proxy_info(
         match (s.proxy.running, s.proxy.mode) {
-            (false, _) => "Proxy off",
-            (true, Some(ProxyMode::Direct)) => "Direct",
-            (true, Some(ProxyMode::Rule)) => "Rule",
-            (true, Some(ProxyMode::Global)) => "Global",
-            (true, None) => "Proxy on",
+            (false, _) => "代理已关",
+            (true, Some(ProxyMode::Direct)) => "直连",
+            (true, Some(ProxyMode::Rule)) => "规则",
+            (true, Some(ProxyMode::Global)) => "全局",
+            (true, None) => "代理已开",
         }
         .into(),
     );
-    ui.set_esim(readable(
-        s.modem.active_esim_profile.as_deref().unwrap_or_default(),
-        "--",
+    let esim_name = s.modem.active_esim_profile.as_deref().unwrap_or_default();
+    ui.set_esim(readable(esim_name, "--"));
+    ui.set_has_esim(!esim_name.trim().is_empty());
+    ui.set_sim_summary(sim_summary(
+        s.modem.sim_slot.unwrap_or_default(),
+        s.modem.carrier.as_deref(),
+        None,
     ));
+    ui.set_stock_mode(s.system.boot_mode == RunningMode::Stock);
     ui.set_boot_mode(
         match s.system.boot_mode {
-            RunningMode::Stock => "STOCK",
-            RunningMode::Custom => "CUSTOM",
+            RunningMode::Stock => "原厂",
+            RunningMode::Custom => "自研",
         }
         .into(),
     );
@@ -190,19 +356,21 @@ pub fn profiles(ui: &MainWindow, items: &[EsimProfile]) {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&item.name);
             ProfileRow {
-                label: readable(label, "eSIM profile"),
+                label: readable(label, "eSIM 配置"),
                 tail: readable(&tail, "------"),
                 enabled: item.state == ProfileState::Enabled,
             }
         })
         .collect();
-    ui.set_profiles(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    ui.set_profiles(Rc::new(VecModel::from(rows)).into());
 }
 
 pub fn sample(ui: &MainWindow) {
     use mu5250_proto::{esim::ProfileClass, telemetry::*};
     let mut s = TelemetrySnapshot::default();
-    s.modem.carrier = Some("China Mobile".into());
+    s.modem.carrier = Some("中国联通".into());
+    s.modem.apn = Some("3gnet".into());
+    s.modem.roaming_enabled = true;
     s.modem.primary = Some(CellTelemetry {
         rat: Some(Rat::NrSa),
         band: Some(78),
@@ -211,7 +379,7 @@ pub fn sample(ui: &MainWindow) {
         sinr_db_x10: Some(212),
         ..Default::default()
     });
-    s.modem.active_esim_profile = Some("Metro 5G".into());
+    s.modem.active_esim_profile = Some("漫游 5G".into());
     s.traffic.downlink_bps = 385_300_000;
     s.traffic.uplink_bps = 42_800_000;
     s.traffic.downlink_bytes = 12_582_000_000;
@@ -225,7 +393,7 @@ pub fn sample(ui: &MainWindow) {
     s.proxy.mode = Some(ProxyMode::Rule);
     s.system.boot_mode = RunningMode::Custom;
     telemetry(ui, &s);
-    let items: Vec<_> = ["Metro 5G", "Travel data", "Work SIM", "Backup"]
+    let items: Vec<_> = ["漫游 5G", "流量副卡", "工作号码", "备用配置"]
         .iter()
         .enumerate()
         .map(|(i, name)| EsimProfile {
@@ -243,8 +411,30 @@ pub fn sample(ui: &MainWindow) {
         })
         .collect();
     profiles(ui, &items);
-    ui.set_sms_number("10086".into());
-    ui.set_sms("Your plan has 38.2 GB left.".into());
+    sms_list(
+        ui,
+        &[
+            SmsMessage {
+                id: 2,
+                slot: SimSlot::Slot2,
+                direction: SmsDirection::Incoming,
+                number: "10010".into(),
+                text: "【中国联通】您的本月剩余高速流量为 38.2 GB，请放心使用。".into(),
+                timestamp_ms: Some(1_766_420_000_000),
+                read: false,
+            },
+            SmsMessage {
+                id: 1,
+                slot: SimSlot::Slot2,
+                direction: SmsDirection::Incoming,
+                number: "10690000".into(),
+                text: "验证码：839201，5分钟内有效，请勿向他人泄露。".into(),
+                timestamp_ms: Some(1_766_410_000_000),
+                read: true,
+            },
+        ],
+    );
+    ui.set_has_slot2(true);
     ui.set_online(true);
     ui.set_network(1);
     ui.set_bands(1);

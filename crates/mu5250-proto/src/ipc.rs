@@ -32,6 +32,12 @@ pub enum IpcRequest {
     },
     Unsubscribe,
     Redial,
+    SetDataRoaming {
+        enabled: bool,
+    },
+    SetApn {
+        apn: Option<String>,
+    },
     SetNetworkMode {
         mode: NetworkMode,
     },
@@ -230,6 +236,11 @@ impl IpcRequest {
         use IpcRequest::*;
         let reason = match self {
             Subscribe { interval_ms: 0 } => "订阅间隔必须大于零",
+            SetApn { apn: Some(s) }
+                if !(1..=64).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                "APN 须为 1 至 64 个可打印的非空白 ASCII 字符"
+            }
             LockBands { bands }
                 if (bands.lte.is_empty() && bands.nr.is_empty())
                     || bands.lte.contains(&0)

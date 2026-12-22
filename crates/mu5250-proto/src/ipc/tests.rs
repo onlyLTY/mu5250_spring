@@ -27,6 +27,12 @@ fn all_requests_roundtrip() {
         RegisterScreen,
         Unsubscribe,
         Redial,
+        SetDataRoaming { enabled: true },
+        SetDataRoaming { enabled: false },
+        SetApn {
+            apn: Some("cmnet".into()),
+        },
+        SetApn { apn: None },
         SetNetworkMode {
             mode: NetworkMode::LteOnly,
         },
@@ -124,6 +130,9 @@ fn snapshot() -> Box<TelemetrySnapshot> {
         timestamp_ms: 1_780_000_000_000,
         modem: ModemTelemetry {
             connected: true,
+            apn: Some("cmnet".into()),
+            roaming_enabled: true,
+            roaming: Some(false),
             primary: Some(CellTelemetry {
                 rat: Some(Rat::NrNsa),
                 band: Some(78),
@@ -194,6 +203,62 @@ fn snapshot() -> Box<TelemetrySnapshot> {
             boot_mode: RunningMode::Custom,
         },
     })
+}
+
+#[test]
+fn modem_settings_wire_format_and_validation() {
+    for (data, json) in [
+        (
+            IpcRequest::SetDataRoaming { enabled: true },
+            r#"{"op":"set_data_roaming","enabled":true}"#,
+        ),
+        (
+            IpcRequest::SetApn { apn: None },
+            r#"{"op":"set_apn","apn":null}"#,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&data).unwrap(), json);
+    }
+    let apn = |s: &str| {
+        request(IpcRequest::SetApn {
+            apn: Some(s.into()),
+        })
+    };
+    for s in ["!", "~", "abc-123.example", &"a".repeat(64)] {
+        roundtrip(apn(s));
+    }
+    for s in [
+        "",
+        "a b",
+        "中文",
+        "a\t",
+        "\n",
+        "\0",
+        "\x7f",
+        &"x".repeat(65),
+    ] {
+        let req = apn(s);
+        assert!(matches!(req.encode_line(), Err(IpcError::Invalid(_))));
+        let line = format!("{}\n", serde_json::to_string(&req).unwrap());
+        assert!(matches!(
+            IpcMessage::decode_line(line.as_bytes()),
+            Err(IpcError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn old_snapshots_default_to_automatic_apn_and_unknown_roaming() {
+    let mut value = serde_json::to_value(snapshot()).unwrap();
+    let modem = value["modem"].as_object_mut().unwrap();
+    for field in ["apn", "roaming_enabled", "roaming"] {
+        modem.remove(field);
+    }
+    let old: TelemetrySnapshot = serde_json::from_value(value).unwrap();
+    assert!(old.modem.connected);
+    assert_eq!(old.modem.apn, None);
+    assert!(!old.modem.roaming_enabled);
+    assert_eq!(old.modem.roaming, None);
 }
 
 #[test]

@@ -150,7 +150,7 @@ pub fn system(d: &dyn Device, boot_mode: RunningMode) -> SystemTelemetry {
 
 #[derive(Default)]
 pub struct Charging {
-    last: Option<(ChargePolicy, u64)>,
+    last: Option<(ChargePolicy, bool, u64)>,
     external: bool,
 }
 impl Charging {
@@ -175,16 +175,16 @@ impl Charging {
         let ui = d.number(UI).unwrap_or_default();
         let customer = d.number(CUSTOMER);
         let limit = d.number(LIMIT).unwrap_or_default();
-        // B31 在 80% 时硬截止，79% 保持上次状态。高于 80% 交给 ZTE 受限策略放电。
+        // 79% 仅延续本策略已经进入的旁路，避免从强制旁路切回时误停充。
         let cutoff = match policy {
             Bypass => true,
             Normal => false,
             Limited => {
                 external
-                    && (pct == Some(80)
+                    && (pct >= Some(80)
                         || pct == Some(79)
                             && chg == Some(1)
-                            && self.last.is_some_and(|(p, _)| p == Limited))
+                            && matches!(self.last, Some((Limited, true, _))))
             }
         };
         let off = chg == Some(1) && cur == Some(0);
@@ -192,58 +192,49 @@ impl Charging {
             || ui != 0
             || if cutoff {
                 !off
+            } else if policy == Limited {
+                chg != Some(0) || cur != Some(1000000)
             } else {
                 chg != Some(0) || cur.is_some_and(|n| n <= 0)
             }
-            || customer.is_some_and(|v| v != if policy == Limited { 2 } else { 1 });
-        if let Some((old, time)) = self.last {
+            || customer.is_some_and(|v| v != 1);
+        if let Some((old, was_cutoff, time)) = self.last {
             let elapsed = now.saturating_sub(time);
-            let renew = external && policy != Limited && elapsed >= 21600;
-            if policy == old && now >= time && !plugged && !renew && (!drift || elapsed < 5) {
+            let renew = external && elapsed >= 21600;
+            if policy == old
+                && cutoff == was_cutoff
+                && now >= time
+                && !plugged
+                && !renew
+                && (!drift || elapsed < 5)
+            {
                 return Ok(());
             }
         }
         if limit != 0 {
             d.set(LIMIT, "0")?
         }
-        let apply_limits = || -> Result<()> {
-            if cutoff {
-                if policy == Bypass || cur != Some(0) {
-                    d.set(CUR, "0")?
-                }
-                if policy == Bypass || chg != Some(1) {
-                    d.set(CHG, "1")?
-                }
-            } else {
-                if chg != Some(0) {
-                    d.set(CHG, "0")?
-                }
-                if cur.unwrap_or_default() <= 0 {
-                    d.set(CUR, "1000000")?
-                }
+        if !cutoff {
+            if chg != Some(0) {
+                d.set(CHG, "0")?
             }
-            Ok(())
-        };
-        if policy != Bypass {
-            apply_limits()?
+            if cur.unwrap_or_default() <= 0 || policy == Limited && cur != Some(1000000) {
+                d.set(CUR, "1000000")?
+            }
         }
-        if d.exists(UI) && (policy == Normal || ui != 0) {
-            if policy != Limited {
-                d.set(UI, "5")?
-            }
+        if d.exists(UI) && (!cutoff || ui != 0) {
+            d.set(UI, "5")?;
             d.set(UI, "0")?;
         }
-        if d.exists(CUSTOMER) && (policy != Limited || customer != Some(2)) {
-            for step in [
-                "2 960",
-                "1 1",
-                if policy == Limited { "2" } else { "2 35000" },
-            ] {
+        if d.exists(CUSTOMER) {
+            for step in ["2 960", "1 1", "2 35000"] {
                 d.set(CUSTOMER, step)?
             }
         }
-        if policy == Bypass {
-            apply_limits()?
+        // 先保持 USB buck 供电，再写 0 mA 限制。重刷时也要重写这两个节点。
+        if cutoff {
+            d.set(CUR, "0")?;
+            d.set(CHG, "1")?;
         }
         ensure!(
             d.number(CHG) == Some(cutoff as i64)
@@ -253,7 +244,7 @@ impl Charging {
                 && d.number(UI).unwrap_or_default() == 0,
             "充电限制回读失败"
         );
-        self.last = Some((policy, now));
+        self.last = Some((policy, cutoff, now));
         Ok(())
     }
     pub fn active(&self) -> bool {
@@ -456,26 +447,53 @@ mod tests {
         }
     }
     #[test]
-    fn limited_hysteresis() {
+    fn limited_thresholds_override_debounce_and_renew_bypass() {
         let d = initial();
         let mut c = Charging::default();
-        c.sync(&d, Limited, Some(80), true, 0).unwrap();
-        assert_eq!(
-            d.take(),
-            [
-                "charge_control_limit=0",
-                "restrict_cur=0",
-                "restrict_chg=1",
-                "ui_chg_policy_mode=0",
-                "customer_mode=2 960",
-                "customer_mode=1 1",
-                "customer_mode=2"
-            ]
-        );
-        c.sync(&d, Limited, Some(79), true, 6).unwrap();
+        d.put(CUR, "500000");
+        c.sync(&d, Limited, Some(50), true, 0).unwrap();
+        assert_eq!(d.number(CHG), Some(0));
+        assert_eq!(d.number(CUR), Some(1000000));
+        assert_eq!(d.number(UI), Some(0));
+        assert_eq!(d.take().last().unwrap(), "customer_mode=2 35000");
+        c.sync(&d, Limited, Some(79), true, 1).unwrap();
         assert!(d.take().is_empty());
-        c.sync(&d, Limited, Some(78), true, 12).unwrap();
-        assert_eq!(d.take(), ["restrict_chg=0", "restrict_cur=1000000"]);
+        let bypass = [
+            "customer_mode=2 960",
+            "customer_mode=1 1",
+            "customer_mode=2 35000",
+            "restrict_cur=0",
+            "restrict_chg=1",
+        ];
+        c.sync(&d, Limited, Some(80), true, 2).unwrap();
+        assert_eq!(d.take(), bypass);
+        d.put(CUSTOMER, "1");
+        c.sync(&d, Limited, Some(79), true, 21601).unwrap();
+        assert!(d.take().is_empty());
+        c.sync(&d, Limited, Some(79), true, 21602).unwrap();
+        assert_eq!(d.take(), bypass);
+        c.sync(&d, Limited, Some(78), true, 21603).unwrap();
+        assert_eq!(d.number(CHG), Some(0));
+        assert_eq!(d.number(CUR), Some(1000000));
+        assert_eq!(d.take().last().unwrap(), "customer_mode=2 35000");
+    }
+    #[test]
+    fn limited_above_threshold_matches_bypass_until_unplugged() {
+        let d = initial();
+        let mut c = Charging::default();
+        c.sync(&d, Limited, Some(92), true, 0).unwrap();
+        let direct = initial();
+        Charging::default()
+            .sync(&direct, Bypass, Some(92), true, 0)
+            .unwrap();
+        assert_eq!(d.take(), direct.take());
+        c.sync(&d, Limited, Some(92), false, 1).unwrap();
+        assert_eq!(d.number(CHG), Some(0));
+        assert_eq!(d.number(CUR), Some(1000000));
+        assert_eq!(d.take().last().unwrap(), "customer_mode=2 35000");
+        c.sync(&d, Bypass, Some(79), true, 2).unwrap();
+        c.sync(&d, Limited, Some(79), true, 3).unwrap();
+        assert_eq!(d.number(CHG), Some(0));
     }
     #[test]
     fn filter_and_power_sign() {

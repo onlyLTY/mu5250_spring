@@ -6,16 +6,22 @@ use mu5250_proto::{
     config::{BandSelection, ChargePolicy, NetworkMode, ProxyMode},
     esim::{EsimProfile, SimKind, SimSlot, SimSlotInfo},
     ipc::ErrorCode,
-    sms::{SmsDirection, SmsMessage},
+    sms::SmsMessage,
     IpcEvent, IpcRequest, IpcResponse,
 };
+use slint::Model;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Controller {
     slot: SimSlot,
+    slots: Vec<SimSlotInfo>,
     profiles: Vec<EsimProfile>,
+    sms_messages: Vec<SmsMessage>,
+    carrier: Option<String>,
+    active_esim_profile: Option<String>,
     refresh_pending: bool,
+    sms_refresh_pending: bool,
     sms_event_seen: bool,
     sleeping: bool,
     pub toast_expiry: Option<Instant>,
@@ -38,6 +44,10 @@ const AVOID_N1: &[u16] = &[
     2, 3, 5, 7, 8, 18, 20, 26, 28, 29, 38, 40, 41, 48, 66, 71, 75, 77, 78, 79,
 ];
 
+fn sort_sms(messages: &mut [SmsMessage]) {
+    messages.sort_by_key(|m| std::cmp::Reverse((m.timestamp_ms.unwrap_or(0), m.id)));
+}
+
 impl Controller {
     pub fn toast(&mut self, ui: &MainWindow, text: &str, failed: bool) {
         ui.set_toast(text.into());
@@ -50,14 +60,14 @@ impl Controller {
         let index = value as usize;
         if action == Action::Timeout {
             ui.set_timeout(value);
-            self.toast(ui, "Screen timeout updated", false);
+            self.toast(ui, "息屏时间已更新", false);
             return None;
         }
         if action == Action::Brightness {
             ui.set_brightness((ui.get_brightness() + value).clamp(10, 100));
         }
         if !ui.get_online() {
-            self.toast(ui, "Device service offline", true);
+            self.toast(ui, "设备服务离线", true);
             return None;
         }
         let slot = self.slot;
@@ -77,6 +87,17 @@ impl Controller {
                     },
                 },
             },
+            Action::Roaming => SetDataRoaming {
+                enabled: value != 0,
+            },
+            Action::Apn => {
+                let apn = if value <= 0 {
+                    None
+                } else {
+                    Some(ui.get_apn_options().row_data(index)?.to_string())
+                };
+                SetApn { apn }
+            }
             Action::Wifi => SetWifiEnabled {
                 enabled: value != 0,
             },
@@ -97,6 +118,10 @@ impl Controller {
                 self.refresh_pending = true;
                 ListEsimProfiles { slot }
             }
+            Action::RefreshSms => {
+                self.sms_refresh_pending = true;
+                ListSms { slot }
+            }
             Action::Enable => EnableEsimProfile {
                 slot,
                 iccid: self.profiles.get(index)?.iccid.clone(),
@@ -109,26 +134,70 @@ impl Controller {
             Action::Poweroff => Shutdown,
             Action::Timeout => unreachable!(),
         };
-        self.toast(ui, "Sending request...", false);
+        self.toast(ui, "正在发送请求...", false);
         Some(req)
+    }
+
+    fn sync_sim_state(&self, ui: &MainWindow) {
+        let has_slot2 = self.slots.iter().any(|s| {
+            s.slot == SimSlot::Slot2
+                && (s.active
+                    || s.iccid.is_some()
+                    || s.eid.is_some()
+                    || matches!(
+                        s.kind,
+                        SimKind::Uicc | SimKind::RemovableEuicc | SimKind::EmbeddedEuicc
+                    ))
+        });
+        ui.set_has_slot2(has_slot2);
+
+        let active_slot = self
+            .slots
+            .iter()
+            .find(|s| s.active)
+            .or_else(|| self.slots.iter().find(|s| s.slot == self.slot));
+        let slot_is_euicc = active_slot.is_some_and(|s| {
+            matches!(s.kind, SimKind::RemovableEuicc | SimKind::EmbeddedEuicc) || s.eid.is_some()
+        });
+        let has_esim = slot_is_euicc
+            || !self.profiles.is_empty()
+            || self
+                .active_esim_profile
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        ui.set_has_esim(has_esim);
+        if !has_esim {
+            ui.set_sim_subtab(0);
+        }
+
+        let iccid = active_slot.and_then(|s| s.iccid.as_deref());
+        ui.set_sim_summary(model::sim_summary(
+            self.slot,
+            self.carrier.as_deref(),
+            iccid,
+        ));
     }
 
     fn clear_profiles(&mut self, ui: &MainWindow) {
         self.profiles.clear();
         model::profiles(ui, &[]);
+        self.sync_sim_state(ui);
     }
 
     fn clear_slot(&mut self, ui: &MainWindow) {
         self.sms_event_seen = false;
         self.refresh_pending = false;
+        self.sms_refresh_pending = false;
+        self.sms_messages.clear();
+        ui.set_sms_open(-1);
+        model::sms_list(ui, &[]);
         self.clear_profiles(ui);
-        ui.set_sms("No messages".into());
-        ui.set_sms_number("Inbox".into());
     }
 
     fn select(&mut self, ui: &MainWindow, slot: SimSlot) -> Vec<IpcRequest> {
         ui.set_slot(slot as i32);
         if self.slot == slot {
+            self.sync_sim_state(ui);
             return vec![];
         }
         self.slot = slot;
@@ -140,15 +209,19 @@ impl Controller {
     }
 
     fn slots(&mut self, ui: &MainWindow, slots: &[SimSlotInfo]) -> Vec<IpcRequest> {
+        self.slots = slots.to_vec();
         if let Some(active) = slots.iter().find(|s| s.active) {
             let mut requests = self.select(ui, active.slot);
             if active.kind == SimKind::Uicc {
                 self.clear_profiles(ui);
                 requests.retain(|req| !matches!(req, IpcRequest::ListEsimProfiles { .. }));
+            } else {
+                self.sync_sim_state(ui);
             }
             requests
         } else {
             ui.set_slot(0);
+            self.sync_sim_state(ui);
             vec![]
         }
     }
@@ -166,12 +239,24 @@ impl Controller {
         }
     }
 
-    fn sms(&self, ui: &MainWindow, sms: &SmsMessage) {
-        ui.set_sms_number(model::readable(&sms.number, "Inbox"));
-        ui.set_sms(model::readable(
-            &sms.text,
-            &format!("Message ({} characters)", sms.text.chars().count()),
-        ));
+    fn push_live_sms(&mut self, ui: &MainWindow, sms: SmsMessage) {
+        let open_id = usize::try_from(ui.get_sms_open())
+            .ok()
+            .and_then(|i| self.sms_messages.get(i))
+            .map(|m| m.id);
+        self.sms_messages.retain(|m| m.id != sms.id);
+        self.sms_messages.insert(0, sms);
+        if self.sms_messages[0].timestamp_ms.is_some() {
+            sort_sms(&mut self.sms_messages);
+        }
+        model::sms_list(ui, &self.sms_messages);
+        if let Some(id) = open_id {
+            if let Some(pos) = self.sms_messages.iter().position(|m| m.id == id) {
+                ui.set_sms_open(pos as i32);
+            } else {
+                ui.set_sms_open(-1);
+            }
+        }
     }
 
     pub fn update(&mut self, ui: &MainWindow, update: Update) -> Vec<IpcRequest> {
@@ -182,13 +267,18 @@ impl Controller {
                 ui.set_online(online);
                 if !online {
                     ui.set_confirm(-1);
-                    self.toast(ui, "Device service disconnected", true);
+                    ui.set_apn_picker(false);
+                    self.toast(ui, "设备服务已断开", true);
                 } else {
                     self.slot = SimSlot::default();
+                    self.slots.clear();
+                    self.carrier = None;
+                    self.active_esim_profile = None;
                     self.clear_slot(ui);
                     ui.set_slot(0);
                     ui.set_bands(-1);
                     ui.set_network(-1);
+                    ui.set_has_proxy(false);
                     if self.sleeping {
                         return vec![Unsubscribe];
                     }
@@ -202,55 +292,78 @@ impl Controller {
             }
             Event(IpcEvent::Telemetry { snapshot })
             | Reply(_, IpcResponse::Status { snapshot }) => {
+                self.carrier = snapshot.modem.carrier.clone();
+                self.active_esim_profile = snapshot.modem.active_esim_profile.clone();
                 model::telemetry(ui, &snapshot);
                 if let Some(slot) = snapshot.modem.sim_slot {
-                    return self.select(ui, slot);
+                    let requests = self.select(ui, slot);
+                    self.sync_sim_state(ui);
+                    return requests;
                 }
+                self.sync_sim_state(ui);
             }
             Event(IpcEvent::SimSlotsChanged { slots })
             | Reply(_, IpcResponse::SimSlots { slots }) => return self.slots(ui, &slots),
             Event(IpcEvent::EsimProfilesChanged { slot }) if slot == self.slot => {
                 return vec![ListEsimProfiles { slot }]
             }
-            Event(IpcEvent::SmsReceived { message })
-                if message.slot == self.slot && message.direction == SmsDirection::Incoming =>
-            {
+            Event(IpcEvent::SmsReceived { message }) if message.slot == self.slot => {
                 self.sms_event_seen = true;
-                self.sms(ui, &message);
+                self.push_live_sms(ui, message);
             }
-            Event(IpcEvent::StockFallback { .. }) => self.toast(ui, "Returning to stock", false),
+            Event(IpcEvent::StockFallback { .. }) => self.toast(ui, "正在切回原厂", false),
             Reply(_, IpcResponse::EsimProfiles { slot, profiles }) if slot == self.slot => {
                 self.profiles = profiles;
                 model::profiles(ui, &self.profiles);
+                self.sync_sim_state(ui);
                 if std::mem::take(&mut self.refresh_pending) {
-                    self.toast(ui, "Profiles refreshed", false);
+                    self.toast(ui, "配置已刷新", false);
                 }
             }
-            // Only initial subscription and slot changes request the inbox.
-            // A live event can arrive before this older snapshot returns.
-            Reply(ListSms { slot }, IpcResponse::SmsList { messages })
-                if slot == self.slot && !self.sms_event_seen =>
-            {
-                if let Some(latest) = messages
-                    .iter()
-                    .filter(|m| m.slot == slot && m.direction == SmsDirection::Incoming)
-                    .max_by_key(|m| (m.timestamp_ms, m.id))
-                {
-                    self.sms(ui, latest);
+            Reply(ListSms { slot }, IpcResponse::SmsList { messages }) if slot == self.slot => {
+                let manual = std::mem::take(&mut self.sms_refresh_pending);
+                let mut incoming: Vec<SmsMessage> =
+                    messages.into_iter().filter(|m| m.slot == slot).collect();
+                if !manual && self.sms_event_seen {
+                    // Merge older snapshot with already-received live SMS without overwriting newer entries.
+                    for msg in incoming {
+                        if let Some(existing) = self.sms_messages.iter_mut().find(|m| m.id == msg.id)
+                        {
+                            if msg.timestamp_ms.unwrap_or(0) > existing.timestamp_ms.unwrap_or(0) {
+                                *existing = msg;
+                            }
+                        } else {
+                            self.sms_messages.push(msg);
+                        }
+                    }
+                    sort_sms(&mut self.sms_messages);
+                } else {
+                    sort_sms(&mut incoming);
+                    self.sms_messages = incoming;
+                    ui.set_sms_open(-1);
+                }
+                model::sms_list(ui, &self.sms_messages);
+                if manual {
+                    self.toast(ui, "短信已刷新", false);
                 }
             }
             Reply(RegisterScreen | Subscribe { .. } | Unsubscribe, IpcResponse::Ok) => {}
             Reply(req, IpcResponse::Ok) => {
-                self.toast(ui, "Done", false);
+                self.toast(ui, "操作完成", false);
                 match req {
                     SetNetworkMode { mode } => {
                         ui.set_network(NETWORKS.iter().position(|&v| v == mode).unwrap() as i32)
                     }
                     LockBands { bands } => ui.set_bands(if bands.nr == [78, 41] { 1 } else { 2 }),
                     UnlockBands => ui.set_bands(0),
+                    SetDataRoaming { enabled } => ui.set_roaming_enabled(enabled),
+                    SetApn { apn } => model::set_apn(ui, apn.as_deref()),
                     SetChargePolicy { policy } => ui.set_charge(policy as i32),
                     SetWifiEnabled { enabled } => ui.set_wifi(enabled),
-                    SetProxyMode { mode } => ui.set_proxy(mode as i32),
+                    SetProxyMode { mode } => {
+                        ui.set_has_proxy(true);
+                        ui.set_proxy(mode as i32);
+                    }
                     SwitchSimSlot { slot } => {
                         let mut requests = self.select(ui, slot);
                         requests.push(ListSimSlots);
@@ -271,14 +384,19 @@ impl Controller {
                     if code == ErrorCode::NotEuicc || (!manual && code == ErrorCode::Unsupported) {
                         self.clear_profiles(ui);
                         if manual {
-                            self.toast(ui, "Standard SIM (no eUICC)", false);
+                            self.toast(ui, "普通 SIM 卡（无 eUICC）", false);
                         }
                         return vec![];
                     }
                 }
+                if let ListSms { slot } = req {
+                    if slot == self.slot {
+                        self.sms_refresh_pending = false;
+                    }
+                }
                 self.toast(
                     ui,
-                    &model::readable(&message, &format!("Request failed ({code:?})")),
+                    &model::readable(&message, &format!("请求失败 ({code:?})")),
                     true,
                 );
             }
