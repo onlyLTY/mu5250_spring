@@ -231,8 +231,8 @@ impl Nas {
         if let Some(mut v) = r.get(0x13) {
             let mut traditional = None;
             for _ in 0..byte(&mut v)? {
-                let short = unicode_name(&mut v)?;
                 let long = unicode_name(&mut v)?;
+                let short = unicode_name(&mut v)?;
                 let name = if long.is_empty() { short } else { long };
                 let lang = le32(&mut v)?;
                 if !name.is_empty() {
@@ -530,6 +530,16 @@ pub fn china_operator(mcc: u16, mnc: u16) -> Option<&'static str> {
 }
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn localized_plmn_prefers_long_name() {
+        let (nas, mut io) = crate::mock::Mock::pair::<3>();
+        let names = [1, 2, 0x2d, 0x4e, 0xfd, 0x56, 1, 0x2d, 0x4e, 2, 0, 0, 0];
+        let (result, _) = tokio::join!(
+            nas.plmn_name(460, 0, false),
+            io.reply(0x44, TlvBuilder::new().put(0x13, names))
+        );
+        assert_eq!(result.unwrap().as_deref(), Some("中国"));
+    }
     use super::*;
     #[tokio::test]
     async fn extended_only() {

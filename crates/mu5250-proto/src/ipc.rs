@@ -25,6 +25,8 @@ pub enum IpcMessage {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
     GetStatus,
+    /// 独立于遥测的屏幕控制订阅，连接关闭时自动释放。
+    RegisterScreen,
     Subscribe {
         interval_ms: u32,
     },
@@ -177,6 +179,10 @@ pub enum DownloadStage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum IpcEvent {
+    ScreenControl {
+        brightness_percent: Option<u8>,
+        power_on: Option<bool>,
+    },
     Telemetry {
         snapshot: Box<TelemetrySnapshot>,
     },

@@ -284,12 +284,12 @@ impl Uim {
         Ok(())
     }
     pub async fn power_down(&self, slot: SimSlot) -> Result<()> {
-        self.request(0x25, TlvBuilder::new().put(1, [slot as u8]))
+        self.request(0x0030, TlvBuilder::new().put(1, [slot as u8]))
             .await?;
         Ok(())
     }
     pub async fn power_up(&self, slot: SimSlot) -> Result<()> {
-        self.request(0x26, TlvBuilder::new().put(1, [slot as u8]))
+        self.request(0x0031, TlvBuilder::new().put(1, [slot as u8]))
             .await?;
         Ok(())
     }
@@ -303,6 +303,22 @@ impl Uim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn card_power_message_ids() {
+        let (uim, mut io) = crate::mock::Mock::pair::<11>();
+        let (res, frame) = tokio::join!(
+            uim.power_down(SimSlot::Slot2),
+            io.reply(0x30, TlvBuilder::new())
+        );
+        res.unwrap();
+        assert_eq!(frame.tlvs.u8(1).unwrap(), 2);
+        let (res, frame) = tokio::join!(
+            uim.power_up(SimSlot::Slot1),
+            io.reply(0x31, TlvBuilder::new())
+        );
+        res.unwrap();
+        assert_eq!(frame.tlvs.u8(1).unwrap(), 1);
+    }
     fn status(gw: u16) -> Vec<u8> {
         let mut v = gw.to_le_bytes().to_vec();
         v.extend([255, 255, 255, 255, 255, 255, 2]);

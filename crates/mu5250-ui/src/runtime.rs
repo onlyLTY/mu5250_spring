@@ -3,7 +3,7 @@ use crate::{
     controller::Controller,
     drm::{DisplayBackend, DrmDisplay},
     input::{boottime, Devices, Input, Press},
-    ipc_client::Client,
+    ipc_client::{Client, Update},
     model,
     power::{Event, Hardware, Power, State},
     special, wait_readable, Mode, Options, Screen,
@@ -27,6 +27,43 @@ const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const STAGE: &str = "/tmp/.mu5250-boot-stage";
 const POWER_ON: &str = "/tmp/.mu5250-charger-poweron";
 const BATTERY: &str = "/sys/class/power_supply/battery";
+
+fn boot_timer(clock: libc::clockid_t) -> io::Result<File> {
+    // SAFETY: timerfd_create creates an owned file descriptor on success.
+    let fd = unsafe { libc::timerfd_create(clock, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is uniquely owned and was checked above.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn arm(timer: &File, deadline: Option<Duration>) -> io::Result<()> {
+    let t = deadline.unwrap_or_default();
+    let spec = libc::itimerspec {
+        it_interval: libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: libc::timespec {
+            tv_sec: t.as_secs() as _,
+            tv_nsec: t.subsec_nanos() as _,
+        },
+    };
+    // SAFETY: valid descriptor, fully initialized spec, no old value requested.
+    if unsafe {
+        libc::timerfd_settime(
+            timer.as_raw_fd(),
+            libc::TFD_TIMER_ABSTIME,
+            &spec,
+            std::ptr::null_mut(),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 fn signals() -> io::Result<File> {
     // SAFETY: the signal set is initialized before use. Block signals before
@@ -119,7 +156,13 @@ pub fn run(opts: Options) -> Result<()> {
     }
     let mut devices = Devices::scan()?;
     let charger = opts.mode == Mode::Charger;
-    let mut fds = vec![signals.as_raw_fd()];
+    let mut timer = boot_timer(libc::CLOCK_BOOTTIME)?;
+    // BOOTTIME 计入挂起时间。具备 CAP_WAKE_ALARM 时同时唤醒挂起中的 SoC。
+    let mut alarm = boot_timer(libc::CLOCK_BOOTTIME_ALARM).ok();
+    let mut fds = vec![signals.as_raw_fd(), timer.as_raw_fd()];
+    if let Some(fd) = &alarm {
+        fds.push(fd.as_raw_fd());
+    }
     let client = if charger {
         screen.ui.set_screen(2);
         None
@@ -151,6 +194,13 @@ pub fn run(opts: Options) -> Result<()> {
         let now = boottime();
         if let Some(client) = &client {
             for update in client.drain() {
+                if let Update::Event(mu5250_proto::IpcEvent::ScreenControl {
+                    power_on: Some(on),
+                    ..
+                }) = &update
+                {
+                    inputs.push(Input::Screen(*on));
+                }
                 for req in controller.update(&screen.ui, update) {
                     client.request(req)?;
                 }
@@ -168,6 +218,7 @@ pub fn run(opts: Options) -> Result<()> {
                     Event::Activity
                 }
                 Some(Input::Power(_)) => Event::Power,
+                Some(Input::Screen(on)) => Event::SetPower(on),
                 Some(Input::DoubleTap) => Event::DoubleTap,
                 // Ignore contacts accompanying DT2W until the restored frame is visible.
                 Some(Input::Pointer(ev)) if awake && !restore && !charger => {
@@ -178,6 +229,10 @@ pub fn run(opts: Options) -> Result<()> {
                 None => Event::Tick,
             };
             if let Some(state) = power.update(event, now) {
+                arm(&timer, power.deep_deadline())?;
+                if let Some(fd) = &alarm {
+                    arm(fd, power.deep_deadline())?;
+                }
                 hardware.enter(state, &mut display)?;
                 restore = state == State::Awake;
                 if let Some(client) = &client {
@@ -245,5 +300,29 @@ pub fn run(opts: Options) -> Result<()> {
             }
         }
         inputs = devices.wait(timeout, &fds)?;
+        for fd in std::iter::once(&mut timer).chain(alarm.iter_mut()) {
+            match fd.read(&mut [0; 8]) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn boottime_timer_wakes_poll_and_can_be_disarmed() {
+        let mut timer = boot_timer(libc::CLOCK_BOOTTIME).unwrap();
+        let fds = [timer.as_raw_fd()];
+        arm(&timer, Some(boottime() + Duration::from_millis(10))).unwrap();
+        assert!(wait_readable(&fds, Some(Duration::from_secs(1))).unwrap()[0]);
+        let mut value = [0; 8];
+        timer.read_exact(&mut value).unwrap();
+        assert_eq!(u64::from_ne_bytes(value), 1);
+        arm(&timer, None).unwrap();
+        assert!(!wait_readable(&fds, Some(Duration::ZERO)).unwrap()[0]);
     }
 }

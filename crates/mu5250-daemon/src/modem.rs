@@ -7,10 +7,8 @@ use mu5250_proto::{
 use mu5250_qmi::{
     codec::Frame,
     dms::Dms,
-    dpm::Dpm,
     euicc::{Es9Client, EuiccManager, TrustProfile},
     uim::Uim,
-    wda::Wda,
     wds::{DialOptions, PacketStatus, Settings, Wds, WdsDialer},
     wms::{pdu, Incoming, Wms},
 };
@@ -19,18 +17,13 @@ use tokio::sync::broadcast::error::TryRecvError;
 
 pub struct Link {
     dialer: WdsDialer,
-    _ports: (Dpm, Wda),
     events: [broadcast::Receiver<Frame>; 2],
     pub settings: [Settings; 2],
 }
 impl Link {
     pub async fn dial(c: &ModemConfig) -> Result<Self> {
         let (ep, rx, tx) = ipa::init_rmnet()?;
-        let dpm = Dpm::connect().await?;
-        dpm.open_port(ep, rx, tx).await?;
-        let wda = Wda::connect().await?;
-        wda.ensure_data_format(ep).await?;
-        let mut dialer = WdsDialer::new(Wds::connect().await?, Wds::connect().await?)?;
+        let mut dialer = WdsDialer::connect(ep, rx, tx).await?;
         let subscription = active().await.ok();
         let settings = dialer
             .dial(&DialOptions {
@@ -42,13 +35,22 @@ impl Link {
         let events = dialer.subscribe();
         Ok(Self {
             dialer,
-            _ports: (dpm, wda),
             events,
-            settings,
+            settings: [
+                settings.ipv4.unwrap_or_default(),
+                settings.ipv6.unwrap_or_default(),
+            ],
         })
     }
     pub fn lost(&mut self) -> bool {
-        for stream in &mut self.events {
+        let active = [
+            self.settings[0].ipv4.is_some(),
+            self.settings[1].ipv6.is_some(),
+        ];
+        for (stream, active) in self.events.iter_mut().zip(active) {
+            if !active {
+                continue;
+            }
             loop {
                 match stream.try_recv() {
                     Ok(frame) => {

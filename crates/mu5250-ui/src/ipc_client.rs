@@ -180,6 +180,7 @@ impl Session {
     ) -> anyhow::Result<()> {
         self.socket
             .set_write_timeout(Some(Duration::from_secs(2)))?;
+        self.send(IpcRequest::RegisterScreen)?;
         for request in initial_requests(SimSlot::default()) {
             self.send(request)?;
         }
@@ -255,6 +256,7 @@ mod tests {
             let slot = SimSlot::Slot1;
             use IpcRequest::*;
             for (i, req) in [
+                RegisterScreen,
                 Subscribe { interval_ms: 1000 },
                 GetStatus,
                 ListSimSlots,
@@ -287,7 +289,7 @@ mod tests {
         assert_eq!(
             IpcMessage::read_from(&mut stream).unwrap(),
             Some(IpcMessage::Request {
-                id: 6,
+                id: 7,
                 data: IpcRequest::Redial
             })
         );
@@ -296,7 +298,7 @@ mod tests {
             .get_mut()
             .write_all(
                 &IpcMessage::Response {
-                    id: 6,
+                    id: 7,
                     data: IpcResponse::Ok,
                 }
                 .encode_line()

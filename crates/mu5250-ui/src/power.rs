@@ -21,6 +21,7 @@ pub enum Event {
     Activity,
     Power,
     DoubleTap,
+    SetPower(bool),
 }
 
 pub struct Power {
@@ -38,10 +39,14 @@ impl Power {
         }
     }
 
+    pub fn deep_deadline(&self) -> Option<Duration> {
+        (self.state == State::ShallowSleep).then_some(self.since + DEEP_AFTER)
+    }
+
     pub fn remaining(&self, now: Duration) -> Option<Duration> {
         let delay = match self.state {
             State::Awake if self.timeout_secs > 0 => Duration::from_secs(self.timeout_secs.into()),
-            State::ShallowSleep => DEEP_AFTER,
+            State::ShallowSleep => return self.deep_deadline().map(|end| end.saturating_sub(now)),
             _ => return None,
         };
         Some((self.since + delay).saturating_sub(now))
@@ -52,13 +57,13 @@ impl Power {
         use State::*;
         let expired = self.remaining(now) == Some(Duration::ZERO);
         let next = match (self.state, event) {
-            (Awake, Event::Activity) => {
+            (Awake, Event::Activity | Event::SetPower(true)) => {
                 self.since = now;
                 return None;
             }
-            (Awake, Event::Power) => ShallowSleep,
+            (Awake, Event::Power | Event::SetPower(false)) => ShallowSleep,
             (Awake, Event::Tick) if expired => ShallowSleep,
-            (ShallowSleep | DeepSleep, Event::Power) => Awake,
+            (ShallowSleep | DeepSleep, Event::Power | Event::SetPower(true)) => Awake,
             (ShallowSleep, Event::DoubleTap) if !expired => Awake,
             (ShallowSleep, _) if expired => DeepSleep,
             _ => return None,
@@ -191,6 +196,18 @@ mod tests {
     use crate::drm::MemoryDisplay;
     use State::*;
 
+    #[test]
+    fn remote_power_is_idempotent_and_uses_absolute_deep_deadline() {
+        let t = Duration::from_secs;
+        let mut p = Power::new(t(0), 30);
+        assert_eq!(p.update(Event::SetPower(false), t(3)), Some(ShallowSleep));
+        assert_eq!(p.update(Event::SetPower(false), t(40)), None);
+        assert_eq!(p.deep_deadline(), Some(t(603)));
+        assert_eq!(p.update(Event::Tick, t(700)), Some(DeepSleep));
+        assert_eq!(p.deep_deadline(), None);
+        assert_eq!(p.update(Event::SetPower(true), t(701)), Some(Awake));
+        assert_eq!(p.update(Event::SetPower(true), t(702)), None);
+    }
     #[test]
     fn timeout_dt2w_and_power_only_deep_wake() {
         let t = Duration::from_secs;

@@ -194,11 +194,11 @@ impl Firewall {
         Ok(())
     }
     pub fn clear(&mut self, d: &dyn Device) {
-        let _ = d.run("nft", &["delete", "table", "inet", "mu5250"]);
         if self.routed {
             unroute(d)
         }
         self.routed = false;
+        let _ = d.run("nft", &["delete", "table", "inet", "mu5250"]);
     }
 }
 #[cfg(test)]

@@ -66,15 +66,7 @@ async fn main() -> Result<()> {
     );
     let tasks = app.background();
     let mut uds = tokio::spawn(ipc::serve(unix, app.clone()));
-    let shared = app.clone();
-    let routes = http::router(app.clone());
-    let mut web = tokio::spawn(async move {
-        axum::serve(tcp, routes)
-            .with_graceful_shutdown(async move {
-                shared.stopped().await;
-            })
-            .await
-    });
+    let mut web = tokio::spawn(http::serve(tcp, app.clone()));
     tokio::select! {
         _=term.recv()=>{},
         _=interrupt.recv()=>{},
@@ -98,6 +90,11 @@ async fn main() -> Result<()> {
     for task in tasks {
         task.abort();
         let _ = task.await;
+    }
+    if action == Action::Shutdown {
+        if let Err(e) = app.prepare_shutdown(mu5250_sys::power::Usb::read(&Linux).external()) {
+            tracing::error!("保存关机充电标志失败，{e:#}");
+        }
     }
     let result = app.cleanup(action).await;
     drop(guard);

@@ -10,8 +10,9 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use mu5250_proto::{config::BootMode, AppConfig};
 use mu5250_qmi::dms::{Dms, OperatingMode};
-use mu5250_sys::{power, Device};
+use mu5250_sys::{mount_present, net, power, Device, RAM_TARGETS};
 use std::{
+    collections::VecDeque,
     fs, io,
     os::unix::{fs::FileTypeExt, process::CommandExt},
     path::Path,
@@ -154,6 +155,18 @@ fn requested(p: &BootPaths) -> Action {
     }
 }
 
+#[derive(Default)]
+struct Unplugged(Option<Instant>);
+impl Unplugged {
+    fn confirmed(&mut self, now: Instant, external: bool) -> bool {
+        if external {
+            self.0 = None;
+            return false;
+        }
+        now.duration_since(*self.0.get_or_insert(now)) >= Duration::from_secs(3)
+    }
+}
+
 fn charger(p: &BootPaths, config: &AppConfig) -> Result<Action> {
     let offmode = p.tmp("offmode-charger");
     if !offmode.try_exists()? {
@@ -162,6 +175,7 @@ fn charger(p: &BootPaths, config: &AppConfig) -> Result<Action> {
     let mode = state::parse(&text(&offmode))?;
     let _ = power::usb_bind(p, false);
     let _ = p.set(GOVERNOR, "powersave");
+    let mut unplugged = Unplugged::default();
     let mut low_power = false;
     let mut next_rf = Instant::now();
     let mut next_ui = Instant::now();
@@ -196,6 +210,13 @@ fn charger(p: &BootPaths, config: &AppConfig) -> Result<Action> {
             ensure!(d.mode == "custom", "{}", d.reason);
             let _ = start_splash(p, false);
             return Ok(Action::Continue);
+        }
+        if unplugged.confirmed(Instant::now(), power::Usb::read(p).external()) {
+            if let Err(e) = p.reset_charging() {
+                eprintln!("复位充电限制失败，{e}");
+            }
+            run(&mut p.system("poweroff"), Duration::from_secs(5))?;
+            return Ok(Action::Exit);
         }
         if !low_power
             && Instant::now() >= next_rf
@@ -262,6 +283,37 @@ fn reap_orphans(p: &BootPaths, jobs: &mut [&mut Job]) {
 }
 
 #[derive(Debug, Default)]
+struct Crashes {
+    recent: VecDeque<Instant>,
+    retry: Option<Instant>,
+}
+impl Crashes {
+    fn record(&mut self, now: Instant) -> bool {
+        self.recent
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(300));
+        self.recent.push_back(now);
+        self.retry = Some(now + Duration::from_secs(2 << (self.recent.len() - 1).min(3)));
+        self.recent.len() >= 4
+    }
+    fn failed(&mut self, p: &BootPaths, now: Instant) -> Result<()> {
+        if self.record(now) {
+            let counted = (|| -> Result<()> {
+                let _lock = p.lock_state()?;
+                write(
+                    &p.state("boot_fail_count"),
+                    &p.failures()?.saturating_add(1).to_string(),
+                )
+            })();
+            if let Err(e) = counted {
+                eprintln!("更新启动失败计数失败，{e}");
+            }
+            bail!("daemon_crash_loop");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
 struct Supervisor {
     daemon: Job,
     ui: Job,
@@ -270,15 +322,20 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn reap(&mut self, p: &BootPaths) {
+    fn reap(&mut self, p: &BootPaths) -> bool {
         let daemon = self.daemon.pid;
         reap_orphans(p, &mut [&mut self.daemon, &mut self.ui, &mut self.ssh]);
         if let Some(group) = daemon.filter(|_| self.daemon.pid.is_none()) {
+            if let Err(e) = p.reset_charging() {
+                eprintln!("守护进程退出后复位充电失败，{e}");
+            }
             // 守护进程早退后，先清理遗留的业务子进程，再允许重新拉起。
             signal(-group, libc::SIGTERM);
             sleep(Duration::from_millis(100));
             signal(-group, libc::SIGKILL);
+            return true;
         }
+        false
     }
 
     fn ensure_ssh(&mut self, p: &BootPaths) {
@@ -339,8 +396,9 @@ impl Supervisor {
         let mut next_probe = Instant::now();
         let mut last = Health::default();
         let mut ready = false;
+        let mut crashes = Crashes::default();
         loop {
-            self.reap(p);
+            let died = self.reap(p);
             let action = requested(p);
             if action != Action::Continue {
                 return Ok(action);
@@ -351,9 +409,16 @@ impl Supervisor {
             if !ready && Instant::now() >= deadline {
                 bail!("watchdog_timeout_{}s {last:?}", config.boot.watchdog_secs);
             }
-            if self.daemon.due() {
+            if ready && died {
+                crashes.failed(p, Instant::now())?;
+            }
+            if ready
+                && self.daemon.pid.is_none()
+                && crashes.retry.is_some_and(|t| Instant::now() >= t)
+            {
                 if let Err(e) = self.daemon(p) {
                     eprintln!("重启 mu5250d 失败，{e}");
+                    crashes.failed(p, Instant::now())?;
                 }
             }
             self.ui(p);
@@ -414,6 +479,30 @@ impl Supervisor {
         }
     }
 
+    fn replay(&mut self, p: &BootPaths, limit: Duration) {
+        let skipped = p.tmp("skipped-rcd");
+        let mut seen = 0;
+        loop {
+            let lines = fs::read_to_string(&skipped).unwrap_or_default();
+            let before = seen;
+            for script in lines.lines().skip(before).map(Path::new) {
+                seen += 1;
+                if executable(script)
+                    && (script.parent() == Some(&p.path("/etc/rc.d"))
+                        || script.parent() == Some(&p.path("/etc/init.d")))
+                {
+                    if let Err(e) = replay_script(script, limit) {
+                        eprintln!("重放 {} 失败，{e}", script.display());
+                    }
+                    self.reap(p);
+                }
+            }
+            if seen == before {
+                break;
+            }
+        }
+    }
+
     fn fallback_to_stock(&mut self, p: &BootPaths, reason: &str) {
         let mut processes = format!(
             "mu5250d={:?} mu5250-ui={:?} SSH={:?}",
@@ -438,34 +527,56 @@ impl Supervisor {
             let _ = radio(p, OperatingMode::Online);
             let _ = remove(&p.tmp("offmode-charger"));
         }
-        let _ = run(
-            p.system("umount")
-                .arg("-l")
-                .arg(p.path("/etc/misc/wifi/WCNSS_qcom_cfg.ini")),
-            Duration::from_secs(3),
-        );
-        let _ = run(
-            p.system("nft").args(["delete", "table", "inet", "mu5250"]),
-            Duration::from_secs(3),
-        );
-        let _ = remove(&p.tmp("boot-decision"));
-        let _ = remove(&p.path(SWITCH));
-        let skipped = p.tmp("skipped-rcd");
-        for script in text(&skipped).lines().map(Path::new) {
-            if executable(script)
-                && (script.parent() == Some(&p.path("/etc/rc.d"))
-                    || script.parent() == Some(&p.path("/etc/init.d")))
-            {
-                let _ = Command::new(script)
-                    .arg("boot")
-                    .env("MU5250_STOCK_FALLBACK", "1")
-                    .status();
-                self.reap(p);
+        let wan_down = net::clear_wan(p);
+        for target in RAM_TARGETS {
+            for _ in 0..8 {
+                if mount_present(p, target) != Some(true) {
+                    break;
+                }
+                if let Err(e) = run(
+                    p.system("umount").arg("-l").arg(p.path(target)),
+                    Duration::from_secs(3),
+                ) {
+                    eprintln!("卸载 {target} 失败，{e}");
+                }
             }
         }
+        if wan_down {
+            let _ = p.run("nft", &["delete", "table", "inet", "mu5250"]);
+        } else {
+            eprintln!("WAN 未关闭，保留防火墙");
+        }
+        if let Err(e) = write(&p.tmp("boot-decision"), "stock") {
+            eprintln!("发布原厂启动决策失败，{e}");
+        }
+        let _ = remove(&p.path(SWITCH));
+        self.replay(p, Duration::from_secs(30));
         self.ssh.attempted = None;
         self.tried_script = false;
         self.ensure_ssh(p);
+    }
+}
+
+fn replay_script(script: &Path, limit: Duration) -> Result<()> {
+    // 原厂服务可能驻留后台，不能用管道等待所有后代关闭输出。
+    let mut child = Command::new(script)
+        .arg("boot")
+        .env("MU5250_STOCK_FALLBACK", "1")
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "退出 {status}");
+            return Ok(());
+        }
+        if start.elapsed() >= limit {
+            signal(-(child.id() as i32), libc::SIGKILL);
+            let _ = child.wait();
+            bail!("执行超时");
+        }
+        sleep(Duration::from_millis(20));
     }
 }
 
@@ -558,4 +669,93 @@ pub fn launch(p: &BootPaths) -> Result<()> {
         Ok(Action::Continue) => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    fn script(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn replay_appended_lines_once_after_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = BootPaths::under(dir.path());
+        fs::create_dir_all(p.path("/tmp")).unwrap();
+        let list = p.tmp("skipped-rcd");
+        let a = p.path("/etc/rc.d/S01");
+        let b = p.path("/etc/rc.d/S02");
+        let c = p.path("/etc/rc.d/S03");
+        let log = p.tmp("replay");
+        script(&a, "sleep 20 & wait");
+        script(
+            &b,
+            &format!(
+                "echo b >> '{}'; echo '{}' >> '{}'",
+                log.display(),
+                c.display(),
+                list.display()
+            ),
+        );
+        script(&c, &format!("echo c >> '{}'", log.display()));
+        fs::write(&list, format!("{}\n{}\n", a.display(), b.display())).unwrap();
+        let start = Instant::now();
+        Supervisor::default().replay(&p, Duration::from_secs(3));
+        assert!((Duration::from_secs(3)..Duration::from_secs(12)).contains(&start.elapsed()));
+        assert_eq!(text(log), "b\nc");
+    }
+
+    #[test]
+    fn crash_reset_and_sliding_restart_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = BootPaths::under(dir.path());
+        let cur = p.path("/sys/class/qcom-battery/restrict_cur");
+        fs::create_dir_all(cur.parent().unwrap()).unwrap();
+        fs::write(&cur, "0").unwrap();
+        let mut s = Supervisor::default();
+        s.daemon
+            .start(Command::new("/bin/sh").args(["-c", "exit 1"]))
+            .unwrap();
+        let now = Instant::now();
+        while !s.reap(&p) {
+            assert!(now.elapsed() < Duration::from_secs(5));
+            sleep(TICK);
+        }
+        assert_eq!(text(cur), "1000000");
+        let mut c = Crashes::default();
+        for (offset, delay) in [(0, 2), (2, 4), (6, 8), (307, 2), (309, 4), (313, 8)] {
+            let t = now + Duration::from_secs(offset);
+            c.failed(&p, t).unwrap();
+            assert_eq!(c.retry, Some(t + Duration::from_secs(delay)));
+        }
+        assert_eq!(
+            c.failed(&p, now + Duration::from_secs(321))
+                .unwrap_err()
+                .to_string(),
+            "daemon_crash_loop"
+        );
+        assert_eq!(p.failures().unwrap(), 1);
+    }
+
+    #[test]
+    fn usb_loss_requires_three_continuous_seconds() {
+        let now = Instant::now();
+        let mut unplugged = Unplugged::default();
+        for (ms, external, confirmed) in [
+            (0, false, false),
+            (2900, true, false),
+            (3000, false, false),
+            (5999, false, false),
+            (6000, false, true),
+        ] {
+            assert_eq!(
+                unplugged.confirmed(now + Duration::from_millis(ms), external),
+                confirmed
+            );
+        }
+    }
 }

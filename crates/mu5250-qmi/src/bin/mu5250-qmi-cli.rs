@@ -166,16 +166,16 @@ async fn dial(args: &[&str]) -> Result<()> {
             .transpose()?,
         subscription: args.get(2).map(|s| slot(s)).transpose()?,
     };
-    let mut dialer = WdsDialer::connect().await?;
+    let mut dialer = WdsDialer::connect(1, 2, 30).await?;
     let [mut v4, mut v6] = dialer.subscribe();
     let settings = dialer.dial(&opt).await?;
     let result: Result<()> = async {
-        output(settings)?;
+        output(&settings)?;
         loop {
             let frame = tokio::select! {
                 interrupted=tokio::signal::ctrl_c()=>{interrupted?;break},
-                frame=v4.recv()=>frame?,
-                frame=v6.recv()=>frame?,
+                frame=v4.recv(),if settings.ipv4.is_some()=>frame?,
+                frame=v6.recv(),if settings.ipv6.is_some()=>frame?,
             };
             if frame.msg_id == 0x22 {
                 let status = PacketStatus::parse(&frame)?;

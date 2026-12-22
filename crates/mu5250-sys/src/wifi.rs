@@ -34,7 +34,7 @@ pub fn wcnss(text: &str) -> String {
     out
 }
 pub fn prepare(d: &dyn Device, s: &mut Services) -> Result<()> {
-    if !s.mounted(INI) {
+    if !s.mounted(d, INI) {
         let base = d.read(INI).context("缺少 WCNSS 原厂配置")?;
         d.save(RAM_INI, wcnss(&base).as_bytes())?;
         s.bind(d, RAM_INI, INI)?;

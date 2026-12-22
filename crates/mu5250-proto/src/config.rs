@@ -246,8 +246,21 @@ impl WifiConfig {
 impl AppConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.wifi.validate()?;
-        if self.lan.prefix_len > 32 {
-            return Err(ConfigError::Invalid("IPv4 前缀长度超出 0 至 32"));
+        let lan = &self.lan;
+        if !(1..=30).contains(&lan.prefix_len) {
+            return Err(ConfigError::Invalid("LAN 前缀长度须为 1 至 30"));
+        }
+        let ip = lan.address;
+        let host_mask = u32::MAX >> lan.prefix_len;
+        let host = u32::from(ip) & host_mask;
+        if ip.is_loopback()
+            || ip.is_multicast()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || host == 0
+            || host == host_mask
+        {
+            return Err(ConfigError::Invalid("LAN 地址须为子网内有效单播主机地址"));
         }
         if self.screen.brightness_percent > 100 {
             return Err(ConfigError::Invalid("亮度百分比超出 0 至 100"));
@@ -295,6 +308,32 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lan_requires_usable_unicast_host() {
+        let mut c = AppConfig::default();
+        for prefix in [0, 31, 32, 33, 255] {
+            c.lan.prefix_len = prefix;
+            assert!(c.validate().is_err());
+        }
+        c.lan.prefix_len = 24;
+        for addr in [
+            "0.0.0.0",
+            "127.5.4.1",
+            "224.0.0.1",
+            "239.255.255.1",
+            "255.255.255.255",
+            "192.168.1.0",
+            "192.168.1.255",
+        ] {
+            c.lan.address = addr.parse().unwrap();
+            assert!(c.validate().is_err(), "{addr}");
+        }
+        c.lan.address = "10.0.0.1".parse().unwrap();
+        for prefix in [1, 30] {
+            c.lan.prefix_len = prefix;
+            c.validate().unwrap();
+        }
+    }
     use super::*;
 
     #[test]

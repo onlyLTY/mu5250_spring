@@ -187,6 +187,22 @@ mod linux {
     }
 }
 
+pub const RAM_TARGETS: [&str; 3] = [
+    "/etc/misc/wifi/WCNSS_qcom_cfg.ini",
+    "/etc/config/dhcp",
+    "/etc/data/ipa/IPACM_cfg.xml",
+];
+
+pub fn mount_present(dev: &dyn Device, target: &str) -> Option<bool> {
+    // 这三个固定路径都不含 mountinfo 需要转义的字符。第 5 列是挂载点。
+    let mounts = dev.read("/proc/self/mountinfo")?;
+    Some(
+        mounts
+            .lines()
+            .any(|line| line.split_ascii_whitespace().nth(4) == Some(target)),
+    )
+}
+
 #[derive(Default)]
 pub struct Services {
     jobs: std::collections::BTreeMap<&'static str, Box<dyn Process>>,
@@ -214,14 +230,21 @@ impl Services {
         Ok(())
     }
     pub fn bind(&mut self, dev: &dyn Device, source: &str, target: &'static str) -> Result<()> {
-        if !self.mounts.contains(&target) {
+        if !self.mounted(dev, target) {
             dev.run("mount", &["--bind", source, target])?;
-            self.mounts.push(target);
+            if !self.mounts.contains(&target) {
+                self.mounts.push(target);
+            }
         }
         Ok(())
     }
-    pub fn mounted(&self, target: &str) -> bool {
-        self.mounts.contains(&target)
+    pub fn mounted(&mut self, dev: &dyn Device, target: &'static str) -> bool {
+        let tracked = self.mounts.contains(&target);
+        let mounted = mount_present(dev, target).unwrap_or(tracked);
+        if mounted && !tracked {
+            self.mounts.push(target);
+        }
+        mounted
     }
     pub fn shutdown(&mut self, dev: &dyn Device) {
         for p in self.jobs.values_mut() {
@@ -250,6 +273,25 @@ pub(crate) mod mock {
         pub fn take(&self) -> Vec<String> {
             std::mem::take(&mut self.log.lock().unwrap())
         }
+    }
+    #[test]
+    fn restarted_service_adopts_existing_mount() {
+        let d = Fake::default();
+        let mut services = Services::default();
+        d.put(
+            "/proc/self/mountinfo",
+            "76 1 0:9 /src /etc/config/dhcp rw - tmpfs tmpfs rw",
+        );
+        services.bind(&d, "/tmp/dhcp", RAM_TARGETS[1]).unwrap();
+        assert!(d.take().is_empty());
+        services.shutdown(&d);
+        assert_eq!(d.take(), ["umount /etc/config/dhcp"]);
+        d.put(
+            "/proc/self/mountinfo",
+            "76 1 0:9 /src /etc/config/dhcp2 rw - tmpfs tmpfs rw",
+        );
+        services.bind(&d, "/tmp/dhcp", RAM_TARGETS[1]).unwrap();
+        assert_eq!(d.take(), ["mount --bind /tmp/dhcp /etc/config/dhcp"]);
     }
     struct Job(bool);
     impl Process for Job {

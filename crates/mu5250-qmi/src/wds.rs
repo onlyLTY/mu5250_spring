@@ -88,7 +88,7 @@ impl PacketStatus {
     }
 }
 impl Wds {
-    async fn start(&self, family: u8, opt: &DialOptions) -> Result<u32> {
+    async fn start(&self, ep: u32, family: u8, opt: &DialOptions) -> Result<u32> {
         let mut start = TlvBuilder::new().put(0x19, [family]);
         if let Some(apn) = &opt.apn {
             ensure!(
@@ -112,7 +112,7 @@ impl Wds {
         self.request(
             0xa2,
             TlvBuilder::new()
-                .put(0x10, embedded(1))
+                .put(0x10, embedded(ep))
                 .put(0x11, [1])
                 .put(0x13, 1u32.to_le_bytes()),
         )
@@ -138,7 +138,14 @@ impl Wds {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct DialSettings {
+    pub ipv4: Option<Settings>,
+    pub ipv6: Option<Settings>,
+}
+
 pub struct WdsDialer {
+    ep: u32,
     v4: Wds,
     v6: Wds,
     handles: [Option<u32>; 2],
@@ -146,44 +153,69 @@ pub struct WdsDialer {
     _ports: Option<(Dpm, Wda)>,
 }
 impl WdsDialer {
-    pub fn new(v4: Wds, v6: Wds) -> Result<Self> {
+    pub fn new(ep: u32, v4: Wds, v6: Wds) -> Result<Self> {
         ensure!(!v4.same_session(&v6), "双栈需要两个独立 WDS 端口");
         Ok(Self {
+            ep,
             v4,
             v6,
             handles: [None; 2],
             _ports: None,
         })
     }
-    pub async fn connect() -> Result<Self> {
+    pub async fn connect(ep: u32, rx: u32, tx: u32) -> Result<Self> {
         let dpm = Dpm::connect().await?;
-        dpm.open_port(1, 2, 30).await?;
+        dpm.open_port(ep, rx, tx).await?;
         let wda = Wda::connect().await?;
-        wda.ensure_data_format(1).await?;
-        let mut dialer = Self::new(Wds::connect().await?, Wds::connect().await?)?;
+        wda.ensure_data_format(ep).await?;
+        let mut dialer = Self::new(ep, Wds::connect().await?, Wds::connect().await?)?;
         dialer._ports = Some((dpm, wda));
         Ok(dialer)
     }
     pub fn subscribe(&self) -> [broadcast::Receiver<Frame>; 2] {
         [self.v4.subscribe(), self.v6.subscribe()]
     }
-    pub async fn dial(&mut self, opt: &DialOptions) -> Result<[Settings; 2]> {
-        ensure!(self.handles == [None; 2], "请先停止现有数据会话");
-        let started: Result<_> = async {
-            self.handles[0] = Some(self.v4.start(4, opt).await?);
-            let v4 = self.v4.current_settings().await?;
-            self.handles[1] = Some(self.v6.start(6, opt).await?);
-            let v6 = self.v6.current_settings().await?;
-            Ok([v4, v6])
-        }
-        .await;
-        if let Err(e) = started {
-            self.stop()
+    async fn family(&mut self, index: usize, opt: &DialOptions) -> Result<Settings> {
+        let (client, family) = if index == 0 {
+            (&self.v4, 4)
+        } else {
+            (&self.v6, 6)
+        };
+        let handle = client.start(self.ep, family, opt).await?;
+        self.handles[index] = Some(handle);
+        let settings = client.current_settings().await.and_then(|s| {
+            ensure!(
+                if family == 4 {
+                    s.ipv4.is_some()
+                } else {
+                    s.ipv6.is_some()
+                },
+                "缺少 IPv{family} 地址"
+            );
+            Ok(s)
+        });
+        if let Err(e) = settings {
+            client
+                .stop(handle)
                 .await
-                .with_context(|| format!("拨号失败 ({e:#})，释放会话失败"))?;
+                .with_context(|| format!("IPv{family} 拨号失败 ({e:#})，释放会话失败"))?;
+            self.handles[index] = None;
             return Err(e);
         }
-        started
+        settings
+    }
+
+    pub async fn dial(&mut self, opt: &DialOptions) -> Result<DialSettings> {
+        ensure!(self.handles == [None; 2], "请先停止现有数据会话");
+        let ipv4 = self.family(0, opt).await;
+        let ipv6 = self.family(1, opt).await;
+        if let (Err(v4), Err(v6)) = (&ipv4, &ipv6) {
+            anyhow::bail!("双栈拨号失败，IPv4 {v4:#}，IPv6 {v6:#}");
+        }
+        Ok(DialSettings {
+            ipv4: ipv4.ok(),
+            ipv6: ipv6.ok(),
+        })
     }
     pub async fn stop(&mut self) -> Result<()> {
         let mut result = Ok(());
@@ -226,7 +258,7 @@ mod tests {
         assert_eq!(r.tlvs.u32(1).unwrap(), 2);
         io.reply(0xb0, reply().put(0x10, 2u32.to_le_bytes())).await;
         let r = io.reply(0xa2, reply()).await;
-        assert_eq!(r.tlvs.require(0x10).unwrap(), embedded(1));
+        assert_eq!(r.tlvs.require(0x10).unwrap(), [4, 0, 0, 0, 7, 0, 0, 0]);
         assert_eq!(r.tlvs.u8(0x11).unwrap(), 1);
         assert_eq!(r.tlvs.u32(0x13).unwrap(), 1);
         let r = io.reply(0x4d, reply()).await;
@@ -286,10 +318,10 @@ mod tests {
     async fn independent_dual_stack() {
         let (a, x) = Mock::pair();
         let (b, y) = Mock::pair();
-        assert!(WdsDialer::new(a.clone(), a.clone()).is_err());
-        let mut dialer = WdsDialer::new(a, b).unwrap();
+        assert!(WdsDialer::new(7, a.clone(), a.clone()).is_err());
+        let mut dialer = WdsDialer::new(7, a, b).unwrap();
         tokio::join!(session(x, 4), session(y, 6), async {
-            let [a, b] = dialer
+            let settings = dialer
                 .dial(&DialOptions {
                     apn: Some("cmnet".into()),
                     profile: Some(3),
@@ -297,9 +329,46 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(a.ipv4.unwrap().octets(), [1, 2, 3, 4]);
-            assert_eq!(b.ipv6, Some((Ipv6Addr::LOCALHOST, 64)));
+            assert_eq!(settings.ipv4.unwrap().ipv4.unwrap().octets(), [1, 2, 3, 4]);
+            assert_eq!(settings.ipv6.unwrap().ipv6, Some((Ipv6Addr::LOCALHOST, 64)));
             dialer.stop().await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn partial_success_keeps_only_the_working_handle() {
+        async fn respond(mut io: Mock, family: u8, succeeds: bool) {
+            let r = io.reply(0xa2, TlvBuilder::new()).await;
+            assert_eq!(r.tlvs.require(0x10).unwrap(), [4, 0, 0, 0, 42, 0, 0, 0]);
+            io.reply(0x4d, TlvBuilder::new()).await;
+            io.reply(
+                0x20,
+                TlvBuilder::new().put(1, (family as u32).to_le_bytes()),
+            )
+            .await;
+            let mut settings = TlvBuilder::new();
+            if succeeds {
+                settings = settings.put(0x1e, [4, 3, 2, 1]).put(0x25, [0; 17]);
+            }
+            io.reply(0x2d, settings).await;
+            assert_eq!(
+                io.reply(0x21, TlvBuilder::new()).await.tlvs.u32(1).unwrap(),
+                family as u32
+            );
+        }
+        for (v4, v6) in [(true, false), (false, true), (false, false)] {
+            let (a, x) = Mock::pair();
+            let (b, y) = Mock::pair();
+            let mut dialer = WdsDialer::new(42, a, b).unwrap();
+            tokio::join!(respond(x, 4, v4), respond(y, 6, v6), async {
+                let result = dialer.dial(&DialOptions::default()).await;
+                assert_eq!(result.is_ok(), v4 || v6);
+                if let Ok(s) = result {
+                    assert_eq!((s.ipv4.is_some(), s.ipv6.is_some()), (v4, v6));
+                }
+                assert_eq!(dialer.handles, [v4.then_some(4), v6.then_some(6)]);
+                dialer.stop().await.unwrap();
+            });
+        }
     }
 }

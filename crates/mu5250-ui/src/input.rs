@@ -28,6 +28,8 @@ pub enum Press {
 #[derive(Debug)]
 pub enum Input {
     Power(Press),
+    #[cfg(target_os = "linux")]
+    Screen(bool),
     DoubleTap,
     Pointer(WindowEvent),
 }

@@ -61,7 +61,12 @@ mod tests {
             .put(0x12, 9u32.to_le_bytes())
             .put(0x13, 9u32.to_le_bytes())
             .put(0x1c, [1, 1]);
-        let (changed, _) = tokio::join!(wda.ensure_data_format(1), mock.reply(0x21, response));
+        let (changed, request) =
+            tokio::join!(wda.ensure_data_format(7), mock.reply(0x21, response));
+        assert_eq!(
+            request.tlvs.require(0x10).unwrap(),
+            [4, 0, 0, 0, 7, 0, 0, 0]
+        );
         assert!(!changed.unwrap());
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), mock.next())

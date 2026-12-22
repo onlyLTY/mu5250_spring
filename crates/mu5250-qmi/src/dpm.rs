@@ -2,7 +2,7 @@ use crate::{codec::TlvBuilder, Client};
 use anyhow::Result;
 pub type Dpm = Client<47>;
 pub(crate) fn embedded(ep_iface: u32) -> Vec<u8> {
-    [2, ep_iface]
+    [4u32, ep_iface]
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect()
@@ -33,7 +33,7 @@ mod tests {
         assert_eq!(frame.tlvs.iter().count(), 1);
         assert_eq!(
             frame.tlvs.require(0x11).unwrap(),
-            [1, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 30, 0, 0, 0]
+            [1, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 30, 0, 0, 0]
         );
     }
 }

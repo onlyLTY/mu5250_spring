@@ -73,6 +73,12 @@ impl BootPaths {
 }
 
 impl Device for BootPaths {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+        run(self.system(program).args(args), Duration::from_secs(3))
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.path(path).exists()
+    }
     fn read(&self, path: &str) -> Option<String> {
         fs::read_to_string(self.path(path)).ok()
     }

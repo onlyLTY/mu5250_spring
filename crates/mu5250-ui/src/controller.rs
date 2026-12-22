@@ -184,6 +184,12 @@ impl Controller {
                     }
                 }
             }
+            Event(IpcEvent::ScreenControl {
+                brightness_percent: Some(level),
+                ..
+            }) => {
+                ui.set_brightness(level.min(100).into());
+            }
             Event(IpcEvent::Telemetry { snapshot })
             | Reply(_, IpcResponse::Status { snapshot }) => {
                 model::telemetry(ui, &snapshot);
@@ -223,7 +229,7 @@ impl Controller {
                     self.sms(ui, latest);
                 }
             }
-            Reply(Subscribe { .. } | Unsubscribe, IpcResponse::Ok) => {}
+            Reply(RegisterScreen | Subscribe { .. } | Unsubscribe, IpcResponse::Ok) => {}
             Reply(req, IpcResponse::Ok) => {
                 self.toast(ui, "Done", false);
                 match req {

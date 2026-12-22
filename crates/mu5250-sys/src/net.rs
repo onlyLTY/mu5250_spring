@@ -55,7 +55,15 @@ fn route(d: &dyn Device, family: &str, gateway: Option<String>) -> Result<()> {
     d.run("ip", &args)?;
     Ok(())
 }
-pub fn clear_wan(d: &dyn Device) {
+pub fn clear_wan(d: &dyn Device) -> bool {
+    let down = d
+        .run("ip", &["link", "set", "dev", "rmnet_data0", "down"])
+        .is_ok()
+        || !d.exists("/sys/class/net/rmnet_data0");
+    flush_wan(d);
+    down
+}
+fn flush_wan(d: &dyn Device) {
     for family in ["-4", "-6"] {
         let _ = d.run(
             "ip",
@@ -92,7 +100,8 @@ pub fn wan(d: &dyn Device, [v4, v6]: &[Settings; 2]) -> Result<Option<Ipv6Addr>>
     let mtu = [v4.mtu, v6.mtu].into_iter().flatten().min().unwrap_or(1400);
     ensure!((1280..=65535).contains(&mtu), "WDS MTU 无效");
     ensure!(v4.ipv4.is_some() || v6.ipv6.is_some(), "WDS 未返回地址");
-    clear_wan(d);
+    // 刷新地址时已有活动 WDS 会话，保持刚配置好的 rmnet 链路在线。
+    flush_wan(d);
     d.run(
         "ip",
         &[
@@ -240,10 +249,12 @@ pub fn probe(d: &dyn Device, c: Counters, settings: &[Settings; 2]) -> bool {
         )
         .is_ok()
     };
-    v4.as_deref()
-        .into_iter()
-        .chain(["223.5.5.5", "119.29.29.29"])
-        .any(|a| ping("-4", a))
+    settings[0].ipv4.is_some()
+        && v4
+            .as_deref()
+            .into_iter()
+            .chain(["223.5.5.5", "119.29.29.29"])
+            .any(|a| ping("-4", a))
         || settings[1].ipv6.is_some() && ping("-6", v6.as_deref().unwrap_or("2400:3200::1"))
         || Counters::read(d).is_some_and(|p| p.rx_packets > c.rx_packets)
 }
@@ -251,6 +262,21 @@ pub fn probe(d: &dyn Device, c: Counters, settings: &[Settings; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wan_shutdown_disables_link_and_clears_both_families() {
+        let d = crate::mock::Fake::default();
+        assert!(clear_wan(&d));
+        let log = d.take();
+        assert_eq!(log[0], "ip link set dev rmnet_data0 down");
+        for family in ["-4", "-6"] {
+            assert!(log.contains(&format!(
+                "ip {family} addr flush dev rmnet_data0 scope global"
+            )));
+        }
+        d.put("/sys/class/net/rmnet_data0", "");
+        d.put("fail:ip", "");
+        assert!(!clear_wan(&d));
+    }
     #[test]
     fn passive_stall() {
         let mut st = StallDetector::default();

@@ -214,6 +214,14 @@ fn events_and_commands_follow_active_slot_and_response_ids() {
     c.action(ui, Action::Timeout, 0);
     assert_eq!(ui.get_timeout(), 0);
     assert_eq!(c.sleep(ui, true), [IpcRequest::Unsubscribe]);
+    c.update(
+        ui,
+        Update::Event(IpcEvent::ScreenControl {
+            brightness_percent: Some(39),
+            power_on: None,
+        }),
+    );
+    assert_eq!(ui.get_brightness(), 39);
     assert_eq!(c.sleep(ui, false), ipc_client::initial_requests(slot));
     c.update(ui, Update::Connected(false));
     assert!(c.action(ui, Action::Poweroff, 0).is_none());

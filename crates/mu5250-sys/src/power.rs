@@ -163,6 +163,11 @@ impl Charging {
         now: u64,
     ) -> Result<()> {
         use ChargePolicy::*;
+        let policy = if policy == Bypass && external && pct.is_some_and(|p| p <= 15) {
+            Normal
+        } else {
+            policy
+        };
         let plugged = external && !self.external;
         self.external = external;
         let chg = d.number(CHG);
@@ -261,6 +266,13 @@ pub fn reset(d: &dyn Device) -> Result<()> {
     for (path, value) in [(CHG, "0"), (CUR, "1000000"), (LIMIT, "0"), (UI, "0")] {
         if let Err(e) = d.set(path, value) {
             result = Err(e)
+        }
+    }
+    if d.exists(CUSTOMER) {
+        for value in ["2 960", "1 1", "2 35000"] {
+            if let Err(e) = d.set(CUSTOMER, value) {
+                result = Err(e);
+            }
         }
     }
     result
@@ -426,9 +438,22 @@ mod tests {
                 "restrict_chg=0",
                 "restrict_cur=1000000",
                 "charge_control_limit=0",
-                "ui_chg_policy_mode=0"
+                "ui_chg_policy_mode=0",
+                "customer_mode=2 960",
+                "customer_mode=1 1",
+                "customer_mode=2 35000"
             ]
         );
+    }
+    #[test]
+    fn low_battery_overrides_bypass_immediately() {
+        let d = initial();
+        let mut c = Charging::default();
+        for (t, pct, off) in [(0, 16, 1), (1, 15, 0), (2, 1, 0), (3, 16, 1)] {
+            c.sync(&d, Bypass, Some(pct), true, t).unwrap();
+            assert_eq!(d.number(CHG), Some(off));
+            assert_eq!(d.number(CUR) == Some(0), off == 1);
+        }
     }
     #[test]
     fn limited_hysteresis() {

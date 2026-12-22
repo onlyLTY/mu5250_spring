@@ -24,6 +24,7 @@ fn all_requests_roundtrip() {
     for data in [
         GetStatus,
         Subscribe { interval_ms: 1000 },
+        RegisterScreen,
         Unsubscribe,
         Redial,
         SetNetworkMode {
@@ -279,6 +280,10 @@ fn all_responses_and_events_roundtrip() {
         roundtrip(IpcMessage::Response { id: 17, data });
     }
     for data in [
+        IpcEvent::ScreenControl {
+            brightness_percent: Some(65),
+            power_on: Some(true),
+        },
         IpcEvent::Telemetry {
             snapshot: snapshot(),
         },

@@ -51,6 +51,8 @@ async fn client(socket: UnixStream, app: App) -> Result<()> {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     let mut subscribed = false;
+    let mut screen: Option<broadcast::Receiver<IpcEvent>> = None;
+    let mut initial_screen = false;
     let mut events = app.events.subscribe();
     let mut telemetry = time::interval(Duration::from_secs(1));
     let mut jobs = JoinSet::new();
@@ -80,6 +82,11 @@ async fn client(socket: UnixStream, app: App) -> Result<()> {
                 let reply=if let Err(e)=data.validate(){error(ErrorCode::InvalidRequest,e)}
                 else if pending.contains(&id){error(ErrorCode::Busy,"请求编号重复")}
                 else{match data{
+                    IpcRequest::RegisterScreen=>{
+                        screen=Some(app.screens.subscribe());
+                        initial_screen=true;
+                        IpcResponse::Ok
+                    }
                     IpcRequest::Subscribe{interval_ms}=>{
                         events=app.events.subscribe();
                         telemetry=time::interval(Duration::from_millis(interval_ms.into()));
@@ -90,15 +97,24 @@ async fn client(socket: UnixStream, app: App) -> Result<()> {
                     IpcRequest::Unsubscribe=>{subscribed=false;IpcResponse::Ok}
                     req=>{
                         pending.insert(id);
-                        let shared=app.clone();
-                        jobs.spawn(async move{(id,shared.dispatch(id,req).await)});
+                        let response=app.dispatch(id,req);
+                        jobs.spawn(async move{(id,response.await)});
                         continue
                     }
                 }};
                 IpcMessage::Response{id,data:reply}
             }
+            _=std::future::ready(()),if initial_screen=>{
+                initial_screen=false;
+                IpcMessage::Event{data:IpcEvent::ScreenControl{brightness_percent:Some(app.config().screen.brightness_percent),power_on:None}}
+            }
+            event=async {screen.as_mut().unwrap().recv().await},if screen.is_some()&&!initial_screen=>{
+                let Ok(data)=event else{continue};
+                IpcMessage::Event{data}
+            }
             event=events.recv(),if subscribed=>{
                 let Ok(data)=event else{continue};
+                if screen.is_some() && matches!(data,IpcEvent::ScreenControl{..}) {continue;}
                 IpcMessage::Event{data}
             }
             _=telemetry.tick(),if subscribed=>IpcMessage::Event{data:IpcEvent::Telemetry{snapshot:Box::new(app.status())}},
@@ -259,5 +275,115 @@ mod tests {
         assert!(matches!(response, IpcResponse::Status { .. }));
         app.request_exit(Action::Exit);
         handle.await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn registered_screen_survives_telemetry_unsubscribe() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Takeover,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        let (stream, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(client(server, app.clone()));
+        let mut reader = BufReader::new(stream);
+        for (id, req) in [
+            (1, IpcRequest::RegisterScreen),
+            (2, IpcRequest::Unsubscribe),
+        ] {
+            reader
+                .get_mut()
+                .write_all(&IpcMessage::Request { id, data: req }.encode_line().unwrap())
+                .await
+                .unwrap();
+        }
+        let mut read = async || {
+            let mut line = vec![];
+            time::timeout(Duration::from_secs(1), reader.read_until(b'\n', &mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            IpcMessage::decode_line(&line).unwrap()
+        };
+        let mut initial = false;
+        for _ in 0..3 {
+            if let IpcMessage::Event {
+                data:
+                    IpcEvent::ScreenControl {
+                        brightness_percent: Some(p),
+                        ..
+                    },
+            } = read().await
+            {
+                assert_eq!(p, app.config().screen.brightness_percent);
+                initial = true;
+            }
+        }
+        assert!(initial);
+        for on in [false, true] {
+            assert_eq!(
+                app.dispatch(3, IpcRequest::SetScreenPower { on }).await,
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                read().await,
+                IpcMessage::Event {
+                    data: IpcEvent::ScreenControl {
+                        brightness_percent: None,
+                        power_on: Some(on)
+                    }
+                }
+            );
+        }
+        drop(reader);
+        task.await.unwrap().unwrap();
+        assert_eq!(app.screens.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ipc_eof_does_not_cancel_an_accepted_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Takeover,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        let mut screen = app.screens.subscribe();
+        let (mut stream, server) = UnixStream::pair().unwrap();
+        let guard = app.state.lock().await;
+        let task = tokio::spawn(client(server, app.clone()));
+        let request = IpcMessage::Request {
+            id: 1,
+            data: IpcRequest::SetBrightness { percent: 38 },
+        };
+        stream
+            .write_all(&request.encode_line().unwrap())
+            .await
+            .unwrap();
+        drop(stream);
+        task.await.unwrap().unwrap();
+        drop(guard);
+        let event = time::timeout(Duration::from_secs(2), screen.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            IpcEvent::ScreenControl {
+                brightness_percent: Some(38),
+                power_on: None
+            }
+        );
+        let _guard = app.state.lock().await;
+        assert_eq!(
+            AppConfig::load(&app.path)
+                .unwrap()
+                .screen
+                .brightness_percent,
+            38
+        );
     }
 }

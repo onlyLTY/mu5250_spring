@@ -3,12 +3,12 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 pub type Dms = Client<2>;
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[repr(u8)]
 pub enum OperatingMode {
-    Online = 0,
-    LowPower = 1,
-    Offline = 3,
-    Reset = 4,
+    Online,
+    LowPower,
+    Offline,
+    Reset,
+    Unknown(u8),
 }
 #[derive(Debug, Serialize)]
 pub struct DeviceInfo {
@@ -37,11 +37,18 @@ impl Dms {
             1 => OperatingMode::LowPower,
             3 => OperatingMode::Offline,
             4 => OperatingMode::Reset,
-            v => bail!("未知 DMS 工作模式 {v}"),
+            v => OperatingMode::Unknown(v),
         })
     }
     pub async fn set_operating_mode(&self, mode: OperatingMode) -> Result<()> {
-        self.request(0x2e, TlvBuilder::new().put(1, [mode as u8]))
+        let value = match mode {
+            OperatingMode::Online => 0,
+            OperatingMode::LowPower => 1,
+            OperatingMode::Offline => 3,
+            OperatingMode::Reset => 4,
+            OperatingMode::Unknown(v) => bail!("不支持设置工作模式 {v}"),
+        };
+        self.request(0x2e, TlvBuilder::new().put(1, [value]))
             .await?;
         Ok(())
     }
@@ -61,4 +68,23 @@ impl Dms {
             mode,
         })
     }
+}
+
+#[tokio::test]
+async fn unknown_mode_preserves_device_info() {
+    let (dms, mut io) = crate::mock::Mock::pair::<2>();
+    let (info, ()) = tokio::join!(dms.info(), async {
+        for _ in 0..5 {
+            let req = io.next().await;
+            let tlvs = match req.msg_id {
+                0x2d => TlvBuilder::new().put(1, [8]),
+                0x25 => TlvBuilder::new().put(0x11, "imei"),
+                _ => TlvBuilder::new().put(1, "device"),
+            };
+            io.ok(&req, tlvs);
+        }
+    });
+    let info = info.unwrap();
+    assert_eq!(info.imei, "imei");
+    assert_eq!(info.mode, OperatingMode::Unknown(8));
 }

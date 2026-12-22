@@ -200,6 +200,8 @@ fn normalize(c: &ProxyConfig, data: &[u8]) -> Result<Vec<u8>> {
                     "external-ui",
                     "external-ui-url",
                     "tun",
+                    "iptables",
+                    "routing-mark",
                 ] {
                     obj.remove(key);
                 }
@@ -220,6 +222,7 @@ fn normalize(c: &ProxyConfig, data: &[u8]) -> Result<Vec<u8>> {
             let inbounds = cfg["inbounds"]
                 .as_array_mut()
                 .context("inbounds 配置无效")?;
+            inbounds.retain(|v| v["type"] != "tun");
             if let Some(tp) = inbounds.iter_mut().find(|v| v["type"] == "tproxy") {
                 tp["listen_port"] = json!(7895)
             } else {
@@ -314,6 +317,29 @@ pub async fn ensure_routes(d: &dyn Device, c: &ProxyConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subscription_cannot_take_over_routes() {
+        let mut c = ProxyConfig::default();
+        let v: Value = serde_yaml_ng::from_slice(
+            &normalize(&c, b"proxies: []\niptables: {}\nrouting-mark: 88\ntun: {}").unwrap(),
+        )
+        .unwrap();
+        for key in ["iptables", "routing-mark", "tun"] {
+            assert!(v.get(key).is_none());
+        }
+        c.engine = ProxyEngine::SingBox;
+        let v: Value = serde_json::from_slice(
+            &normalize(
+                &c,
+                br#"{"outbounds":[],"inbounds":[{"type":"tun"},{"type":"socks"},{"type":"tun"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["inbounds"].as_array().unwrap().len(), 2);
+        assert_eq!(v["inbounds"][0]["type"], "socks");
+        assert_eq!(v["inbounds"][1]["type"], "tproxy");
+    }
     #[test]
     fn subscription_and_route_inputs() {
         let mut c = ProxyConfig::default();

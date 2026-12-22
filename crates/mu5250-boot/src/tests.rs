@@ -468,16 +468,23 @@ fn watchdog_timeout_snapshots_then_cleans_and_replays() {
     let log = p.tmp("actions");
     script(
         p.path("/sbin/ip"),
-        "echo '3: br-lan inet 192.168.0.10/24 scope global br-lan'",
+        &format!("case \"$*\" in *rmnet_data0*) echo \"ip $*\" >> '{}' ;; *) echo '3: br-lan inet 192.168.0.10/24 scope global br-lan';; esac",log.display()),
     );
     put(
         p.path("/proc/net/tcp"),
         " 0: 00000000:0050 00000000:0016 0A",
     );
+    let mounts = p.path("/proc/self/mountinfo");
+    put(
+        &mounts,
+        &mu5250_sys::RAM_TARGETS
+            .map(|target| format!("10 1 0:1 /src {target} rw - tmpfs tmpfs rw\n").repeat(2))
+            .concat(),
+    );
     for tool in ["umount", "nft"] {
         script(
             p.path(&format!("/sbin/{tool}")),
-            &format!("echo \"{tool} $*\" >> '{}'", log.display()),
+            &format!("echo \"{tool} $*\" >> '{}'; if [ {tool} = umount ]; then sed '1d' '{}' > '{}.new'; mv '{}.new' '{}'; fi", log.display(),mounts.display(),mounts.display(),mounts.display(),mounts.display()),
         );
     }
     script(
@@ -511,7 +518,7 @@ fn watchdog_timeout_snapshots_then_cleans_and_replays() {
             && error.contains("ssh: false"),
         "{error}"
     );
-    assert!(!p.tmp("boot-decision").exists());
+    assert_eq!(text(p.tmp("boot-decision")), "stock");
     assert!(!p.state("promote_on_healthy").exists());
     let report = text(p.state("last_rollback_report.log"));
     for value in [
@@ -527,11 +534,52 @@ fn watchdog_timeout_snapshots_then_cleans_and_replays() {
     assert_eq!(text(p.state("last_fallback_reason")), error);
     wait_for(|| text(&log).lines().filter(|s| *s == "ssh").count() == 2);
     let events = text(log);
-    assert!(events.starts_with("ssh\numount -l "));
+    assert!(events.contains("ip link set dev rmnet_data0 down"));
+    assert!(events.find("ip -6 addr flush").unwrap() < events.find("nft delete").unwrap());
+    assert_eq!(events.matches("umount -l ").count(), 6);
+    for target in mu5250_sys::RAM_TARGETS {
+        assert_eq!(events.matches(target).count(), 2);
+    }
+    assert!(text(mounts).is_empty());
     assert!(
         events.ends_with(
             "nft delete table inet mu5250\nS34lan boot 1 1000000\nS89wifi boot 1 1000000\nssh"
         ),
         "{events}"
     );
+}
+
+#[test]
+fn offmode_usb_disconnect_resets_before_poweroff() {
+    let (_dir, p) = fixture();
+    put(p.tmp("boot-decision"), "custom");
+    put(p.tmp("offmode-charger"), "persistent");
+    let online = p.path("/sys/class/power_supply/usb/online");
+    put(&online, "1");
+    let restrict = p.path("/sys/class/qcom-battery/restrict_chg");
+    let current = p.path("/sys/class/qcom-battery/restrict_cur");
+    put(&restrict, "1");
+    put(&current, "0");
+    let result = p.tmp("shutdown-limit");
+    script(
+        p.path("/sbin/poweroff"),
+        &format!(
+            "cat '{}' '{}' > '{}'",
+            restrict.display(),
+            current.display(),
+            result.display()
+        ),
+    );
+    script(p.bin("mu5250-ui"), "exit 0");
+    let paths = p.clone();
+    let task = thread::spawn(move || launch(&paths));
+    wait_for(|| p.tmp("bootsplash.pid").exists());
+    finish_splash(&p);
+    let start = Instant::now();
+    put(online, "0");
+    wait_for(|| result.exists() || task.is_finished());
+    assert!(start.elapsed() >= Duration::from_secs(3));
+    task.join().unwrap().unwrap();
+    assert_eq!(text(result), "0\n1000000");
+    assert_eq!(p.failures().unwrap(), 0);
 }

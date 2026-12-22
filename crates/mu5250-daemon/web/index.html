@@ -103,9 +103,23 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
 pre.rj{margin:10px 0 0;padding:12px;border-radius:10px;background:rgba(7,13,24,.75);border:1px solid var(--ln);font:12px/1.5 var(--mn);color:var(--mu);max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-all}
 details summary{cursor:pointer;color:var(--cy);font-size:13px;font-weight:600;user-select:none}
 @media(max-width:900px){.sb-bar{display:none}.ws{margin-left:0}.mb{display:grid}.bnav{display:flex}.ctw{padding:14px 12px calc(var(--bot) + 20px + env(safe-area-inset-bottom,0px))}.tb{padding:0 12px}.c8,.c7,.c6,.c5,.c4{grid-column:span 12}.mg{grid-template-columns:1fr}.stp{grid-template-columns:repeat(2,minmax(0,1fr))}.hsm{display:none}}
+#login{width:min(390px,calc(100% - 32px));padding:26px;border:1px solid var(--ln2);border-radius:20px;background:#0f1a2c;color:var(--tx);box-shadow:0 28px 80px #03071399}
+#login::backdrop{background:radial-gradient(ellipse at top,#11314a,#070c16 80%)}
+#login .st{gap:15px}#login h1{font-size:21px;margin:0}#login .in{font-size:16px}#login .btn{padding:11px}
+#loginError{color:var(--bd);font-size:13px}#loginError:empty{display:none}
 </style>
 </head>
 <body>
+<dialog id="login" aria-labelledby="loginTitle">
+<form class="st" id="loginForm">
+<div class="rw"><span class="bm" data-i="shield"></span><span class="bn">MU5250 Spring</span></div>
+<h1 id="loginTitle">登录设备控制台</h1>
+<div class="fd"><label for="password">管理口令</label><input class="in" id="password" type="password" required maxlength="1024" autocomplete="current-password" autofocus></div>
+<div id="loginError" role="alert"></div>
+<button type="submit" class="btn pri" id="loginButton">登录</button>
+<div class="su" id="defaultTip" hidden>初始口令为 <b class="mn">mu5250</b>。登录后请在「电源与系统」中修改。</div>
+</form>
+</dialog>
 <div class="sh">
 <aside class="sb-bar" aria-label="主导航">
 <div class="br"><div class="bm" data-i="signal"></div><div><div class="bn">MU5250 Spring</div><div class="bs">5G Wi-Fi 7 控制台</div></div></div>
@@ -234,7 +248,7 @@ details summary{cursor:pointer;color:var(--cy);font-size:13px;font-weight:600;us
 
 <section class="pv" id="v-proxy"><div class="gr">
 <div class="cd c12">
-<div class="ch"><h2 class="ct" data-i="shield">透明代理状态与控制</h2><a class="btn sm" id="pxUi" target="_blank" rel="noopener noreferrer">打开控制面板 (:9090/ui)</a></div>
+<div class="ch"><h2 class="ct" data-i="shield">透明代理状态与控制</h2><span class="su">本机控制器 · 9090</span></div>
 <div class="hs" style="margin-bottom:14px">
 <div class="sb"><span class="sl">运行状态</span><span class="sv" id="pxSt">已停止</span></div>
 <div class="sb"><span class="sl">当前引擎</span><span class="sv mn" id="pxEn">—</span></div>
@@ -267,6 +281,15 @@ details summary{cursor:pointer;color:var(--cy);font-size:13px;font-weight:600;us
 </div></section>
 
 <section class="pv" id="v-system"><div class="gr">
+<form class="cd c12" id="passwordForm">
+<div class="ch"><h2 class="ct" data-i="shield">管理口令</h2><button type="button" class="btn sm" id="logout">退出登录</button></div>
+<div class="fg">
+<div class="fd"><label for="currentPassword">当前口令</label><input type="password" class="in" id="currentPassword" required maxlength="1024" autocomplete="current-password"></div>
+<div class="fd"><label for="newPassword">新口令</label><input type="password" class="in" id="newPassword" required maxlength="1024" autocomplete="new-password"></div>
+<div class="fd"><label for="confirmPassword">确认新口令</label><input type="password" class="in" id="confirmPassword" required maxlength="1024" autocomplete="new-password"></div>
+</div>
+<div class="rw" style="margin-top:14px"><button class="btn pri" type="submit">修改口令</button><span class="su" id="passwordHint">修改后所有设备都需要重新登录。</span></div>
+</form>
 <div class="cd c12"><div class="ch"><h2 class="ct" data-i="bolt">电池充电保护策略</h2><span class="su">实时同步硬件充电芯片</span></div><div class="cg" id="chGrid"></div></div>
 <div class="cd c6">
 <div class="ch"><h2 class="ct" data-i="sun">机身小屏控制</h2><span class="mn tg cy" id="brV">60%</span></div>
@@ -310,7 +333,7 @@ const mIcc=(s,r)=>!s?'—':(r||s.length<=10)?s:s.slice(0,6)+' •••• •�
 const ratL=r=>({nr_sa:'5G SA',nr_nsa:'5G NSA',lte:'4G LTE'}[r]||'未知'),bndL=c=>!c||c.band==null?'—':(c.rat==='lte'?'B':'n')+c.band;
 const kndL=k=>({empty:'空卡槽',uicc:'实体 SIM (UICC)',removable_euicc:'外插 eSIM (eUICC)',embedded_euicc:'内置 eSIM (eUICC)',unknown:'未知'}[k]||String(k||'未知'));
 const polL=p=>p===0?'常规满充':p===1?'80% 电池保护':p===2?'0mA 旁路直供':'未接管';
-const api=async(p,m='GET',b)=>{const r=await fetch('/api/'+p,{method:m,headers:b!==undefined?{'Content-Type':'application/json'}:{},body:b!==undefined?JSON.stringify(b):undefined}),t=await r.text();let d;try{d=t?JSON.parse(t):{}}catch{throw new Error(t||r.statusText)}if(!r.ok&&p!=='health')throw new Error(d.message||`请求失败 (${r.status})`);if(d&&d.result==='error')throw new Error(d.message||'设备返回错误');return d};
+const api=async(p,m='GET',b)=>{const r=await fetch('/api/'+p,{method:m,headers:b!==undefined?{'Content-Type':'application/json'}:{},body:b!==undefined?JSON.stringify(b):undefined}),t=await r.text();if(r.status===401&&p!=='auth/login')lock('请重新登录');let d;try{d=t?JSON.parse(t):{}}catch{throw new Error(t||r.statusText)}if(!r.ok&&p!=='health')throw new Error(d.message||`请求失败 (${r.status})`);if(d&&d.result==='error')throw new Error(d.message||'设备返回错误');return d};
 const post=(p,b={})=>api(p,'POST',b),ok=(m,ms)=>toast(m,'ok',ms),tg=(n,k,v)=>n.classList.toggle(k,v);
 const run=async(b,fn)=>{if(b)b.disabled=true;try{return await fn()}catch(e){toast(e.message||'操作失败','bd')}finally{if(b)b.disabled=false}};
 const setBdg=(id,t,wn)=>{const b=$('b-'+id);if(!b)return;b.textContent=t||'';b.className=t?('bdg on'+(wn?' wn':'')):'bdg'};
@@ -377,17 +400,17 @@ const drawSms=()=>{const w=$('smList');clr(w);setBdg('sms',st.sms.length?String(
 };
 const setCn=(c,t,p)=>{$('wsB').className='pl '+c;$('wsD').className='dt'+(p?' p':'');txt('wsT',t)};
 const startPoll=()=>{if(st.poll)return;st.poll=setInterval(async()=>{try{renderSnap(await api('status'));setCn('wn','轮询回退')}catch{setCn('bd','离线重连')}},2000)},stopPoll=()=>{if(st.poll){clearInterval(st.poll);st.poll=null}};
-const onEv=ev=>{if(!ev||!ev.event)return;const e=ev.event;if(e==='telemetry'&&ev.snapshot)renderSnap(ev.snapshot);else if(e==='sms_received'){toast(`收到新短信（卡槽 ${ev.message.slot}）：${ev.message.number}`,'ok',5000);if(st.smOk&&ev.message.slot===st.smSlot){st.sms.unshift(ev.message);drawSms()}}else if(e==='sim_slots_changed'){st.slots=ev.slots||[];if(st.tab==='esim')drawSlots();toast('检测到 SIM 卡槽变化')}else if(e==='esim_profiles_changed'){toast(`卡槽 ${ev.slot} Profile 已变更`);if(st.esOk&&ev.slot===st.esSlot)refEsimSlot(st.esSlot)}else if(e==='esim_notification_pending'){toast(`卡槽 ${ev.slot} 新增待上报通知 (#${ev.notification.sequence})`,'wn');if(st.esOk&&ev.slot===st.esSlot)refEsimSlot(st.esSlot)}else if(e==='esim_download_progress')setStg(ev.stage);else if(e==='stock_fallback')toast('系统触发原厂回退：'+(ev.reason||''),'wn',8000)};
-const connWs=()=>{if(st.wst){clearTimeout(st.wst);st.wst=null}let ws;try{ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/api/ws')}catch{startPoll();return}st.ws=ws;ws.onopen=()=>{st.retry=2000;stopPoll();setCn('ok','实时连接',true)};ws.onmessage=e=>{try{onEv(JSON.parse(e.data))}catch{}};ws.onerror=()=>{try{ws.close()}catch{}};ws.onclose=()=>{if(st.ws!==ws)return;st.ws=null;setCn('wn','轮询回退');startPoll();st.wst=setTimeout(connWs,st.retry);st.retry=Math.min(st.retry+1000,5000)}};
+const onEv=ev=>{if(!ev||!ev.event)return;const e=ev.event;if(e==='screen_control'&&ev.brightness_percent!=null){$('brR').value=ev.brightness_percent;txt('brV',ev.brightness_percent+'%')}else if(e==='telemetry'&&ev.snapshot)renderSnap(ev.snapshot);else if(e==='sms_received'){toast(`收到新短信（卡槽 ${ev.message.slot}）：${ev.message.number}`,'ok',5000);if(st.smOk&&ev.message.slot===st.smSlot){st.sms.unshift(ev.message);drawSms()}}else if(e==='sim_slots_changed'){st.slots=ev.slots||[];if(st.tab==='esim')drawSlots();toast('检测到 SIM 卡槽变化')}else if(e==='esim_profiles_changed'){toast(`卡槽 ${ev.slot} Profile 已变更`);if(st.esOk&&ev.slot===st.esSlot)refEsimSlot(st.esSlot)}else if(e==='esim_notification_pending'){toast(`卡槽 ${ev.slot} 新增待上报通知 (#${ev.notification.sequence})`,'wn');if(st.esOk&&ev.slot===st.esSlot)refEsimSlot(st.esSlot)}else if(e==='esim_download_progress')setStg(ev.stage);else if(e==='stock_fallback')toast('系统触发原厂回退：'+(ev.reason||''),'wn',8000)};
+const connWs=()=>{if($('login').open)return;if(st.wst){clearTimeout(st.wst);st.wst=null}let ws;try{ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/api/ws')}catch{startPoll();return}st.ws=ws;ws.onopen=()=>{st.retry=2000;stopPoll();setCn('ok','实时连接',true)};ws.onmessage=e=>{try{onEv(JSON.parse(e.data))}catch{}};ws.onerror=()=>{try{ws.close()}catch{}};ws.onclose=()=>{if(st.ws!==ws)return;st.ws=null;setCn('wn','轮询回退');startPoll();st.wst=setTimeout(connWs,st.retry);st.retry=Math.min(st.retry+1000,5000)}};
 const init=()=>{
 qa('[data-i]').forEach(n=>n.prepend(ico(n.dataset.i,n.classList.contains('bm')?20:n.classList.contains('mb')?16:0)));
 for(const[id,l,sh,ic]of NAV){$('sideNav').appendChild(el('button',{c:'nb'+(id===st.tab?' on':''),type:'button','data-t':id,onclick:()=>swTab(id)},ico(ic),el('span',null,l),el('span',{c:'bdg',id:'b-'+id})));$('botNav').appendChild(el('button',{c:'bb'+(id===st.tab?' on':''),type:'button','data-t':id,onclick:()=>swTab(id)},ico(ic),el('span',null,sh)))}
 const addC=(id,ls,at,fn)=>{const g=$(id);for(const[v,t,d]of ls)g.appendChild(el('button',{type:'button',c:'cc',[at]:v,onclick:e=>run(e.currentTarget,()=>fn(v,t))},el('b',null,t),el('span',null,d)))};
 addC('nmGrid',[['auto','Auto 自动','由基带自动驻留最佳网络'],['prefer_5g','5G + 4G 优先','优先 5G，弱网无缝回落 4G'],['5g','5G SA 仅 5G','强制锁定 5G，杜绝回落 4G'],['4g','4G Only 仅 4G','省电稳连，适合 5G 边缘区']],'data-nm',async(v,t)=>{await post('modem/mode',{mode:v});ok('已切换制式：'+t);await loadCfg()});
 addC('pxGrid',[['direct','直连 Direct','全部直连，撤销透明代理规则'],['rule','规则 Rule','国内 IP 直连，海外智能分流'],['global','全局 Global','全部流量经由代理节点转发']],'data-pm',async(v,t)=>{await post('proxy/mode',{mode:v});ok('代理模式已切换为 '+t);await loadCfg()});
-addC('chGrid',[[0,'常规满充','充至 100% 满电，适合外出追求最长续航。'],[1,'80% 电池保护','充至 80% 自动停充，有效延缓鼓包与寿命衰减。'],[2,'0mA 真旁路直供','外接供电直通主板，电池零充放电流，适合长期固定使用。']],'data-cp',async(v,t)=>{await post('power/charge-policy',{policy:v});ok('已应用充电策略：'+t);await loadCfg()});
+addC('chGrid',[[0,'常规满充','充至 100% 满电，适合外出追求最长续航。'],[1,'80% 电池保护','充至 80% 自动停充，有效延缓鼓包与寿命衰减。'],[2,'0mA 真旁路直供','电量降至 15% 或以下时，接入外部电源会自动恢复充电。']],'data-cp',async(v,t)=>{await post('power/charge-policy',{policy:v});ok('已应用充电策略：'+t);await loadCfg()});
 const addCh=(id,ls,set,cls,pre)=>{const bx=$(id);for(const b of ls)bx.appendChild(el('button',{type:'button',c:'cpb '+cls,'data-b':b,onclick:()=>{set.has(b)?set.delete(b):set.add(b);syncChips()}},pre+b))};
-addCh('nrC',NR_B,st.nr,'','n');addCh('lteC',LTE_B,st.lte,'lte','B');$('pxUi').href='http://'+(location.hostname||'192.168.0.1')+':9090/ui';
+addCh('nrC',NR_B,st.nr,'','n');addCh('lteC',LTE_B,st.lte,'lte','B');
 const rd=b=>run(b,async()=>{toast('正在触发 5G 重新拨号…','',2500);await post('modem/redial');ok('5G 重拨指令已执行')});
 $('qRedial').onclick=$('mRedial').onclick=e=>rd(e.currentTarget);
 $('oV4').onclick=()=>{if(st.snap&&st.snap.modem.ipv4)copy(st.snap.modem.ipv4,'IPv4')};$('oV6').onclick=()=>{if(st.snap&&st.snap.modem.ipv6)copy(st.snap.modem.ipv6,'IPv6')};
@@ -419,9 +442,46 @@ $('rlCfg').onclick=e=>run(e.currentTarget,async()=>{await loadCfg();toast('已�
 const syA=(id,p,t,b,o)=>{$(id).onclick=async()=>{if(!await modal({title:t,body:b,ok:o,danger:true}))return;await run($(id),async()=>{await post(p);toast(t+'指令已发送，设备即将断开连接','wn',6000)})}};
 syA('sySt','system/switch-stock','切回原厂系统重启','将保存原厂启动标记、释放接管资源并恢复中兴原厂系统，当前连接将中断。确认继续？','确认切回原厂');
 syA('syRb','system/reboot','重启设备','设备将立即重启，5G 网络与 Wi-Fi 将中断约 30–60 秒。确认重启？','确认重启');
-syA('sySd','system/shutdown','安全关机','设备将安全保存充电状态并关机，后续需手动按电源键开机。确认关机？','确认关机')
+syA('sySd','system/shutdown','安全关机','设备将恢复充电并关机。接入 USB 电源时，下次启动会进入关机充电模式。确认关机？','确认关机')
 };
-(async()=>{init();connWs();const[h,s]=await Promise.all([api('health').catch(()=>({ok:false,mode:'monitor'})),api('status').catch(()=>null),loadCfg().catch(e=>toast('读取配置失败：'+e.message,'wn'))]);if(h&&h.mode)st.hm=h.mode;if(s)renderSnap(s)})();
+const lock=message=>{
+  stopPoll();clearTimeout(st.wst);st.wst=null;
+  const ws=st.ws;st.ws=null;if(ws)ws.close();
+  $('passwordForm').reset();$('loginForm').reset();txt('loginError',message||'');
+  if(!$('login').open)$('login').showModal();
+  $('password').focus();
+};
+const start=async()=>{
+  $('login').close();connWs();const[h,s]=await Promise.all([api('health').catch(()=>({ok:false,mode:'monitor'})),api('status').catch(()=>null),loadCfg().catch(e=>toast('读取配置失败：'+e.message,'wn'))]);if(h&&h.mode)st.hm=h.mode;if(s)renderSnap(s)
+};
+const status=async()=>{
+  const a=await api('auth/status');
+  $('defaultTip').hidden=!a.default_password;
+  if(a.default_password)txt('passwordHint','当前使用初始口令，请尽快修改。');
+  if(a.authenticated)await start();
+};
+$('login').oncancel=e=>e.preventDefault();
+$('loginForm').onsubmit=async e=>{
+  e.preventDefault();$('loginButton').disabled=true;txt('loginError','');
+  try{
+    await post('auth/login',{password:$('password').value});
+    $('loginForm').reset();await start();
+    if(!$('defaultTip').hidden)toast('请在「电源与系统」中修改初始管理口令','wn',6000);
+  }catch(err){txt('loginError',err.message);$('password').select()}
+  finally{$('loginButton').disabled=false}
+};
+$('logout').onclick=e=>run(e.currentTarget,async()=>{await post('auth/logout');location.reload()});
+$('passwordForm').onsubmit=e=>{
+  e.preventDefault();
+  run(e.submitter,async()=>{
+    const next=$('newPassword').value;
+    if(next!==$('confirmPassword').value)throw new Error('两次输入的新口令不一致');
+    await post('auth/password',{current_password:$('currentPassword').value,new_password:next});
+    $('defaultTip').hidden=true;txt('passwordHint','修改后所有设备都需要重新登录。');
+    lock('管理口令已更新，请使用新口令登录');
+  });
+};
+init();lock();status().catch(e=>txt('loginError',e.message));
 })();
 </script>
 </body>

@@ -1,19 +1,28 @@
 use super::*;
+use crate::auth::{Failure, Token};
 use axum::{
-    body::Bytes,
+    body::{to_bytes, Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         OriginalUri, Path, Query, State,
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
+use hyper_util::rt::{TokioIo, TokioTimer};
 use mu5250_proto::esim::SimSlot;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+    time::timeout,
+};
+use tower::ServiceExt;
 
 const POSTS: &[(&str, &str)] = &[
     ("/api/modem/redial", "redial"),
@@ -45,10 +54,81 @@ const QUERIES: &[(&str, &str)] = &[
     ("/api/esim/profiles", "list_esim_profiles"),
     ("/api/esim/notifications", "list_esim_notifications"),
 ];
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTIONS: usize = 64;
+type Lease = Arc<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)>;
+
+pub async fn serve(tcp: TcpListener, app: App) -> std::io::Result<()> {
+    serve_limited(tcp, app, CONNECTIONS, READ_TIMEOUT).await
+}
+async fn serve_limited(
+    tcp: TcpListener,
+    app: App,
+    limit: usize,
+    deadline: Duration,
+) -> std::io::Result<()> {
+    let routes = router(app.clone());
+    let slots = Arc::new(Semaphore::new(limit));
+    // 为本机看门狗保留连接名额，升级后的 WebSocket 持有同一份许可。
+    let remote = Arc::new(Semaphore::new(limit.saturating_sub(4)));
+    let mut tasks = JoinSet::new();
+    loop {
+        let (stream, peer) = tokio::select! {
+            _=app.stopped()=>break,
+            result=tcp.accept()=>match result{
+                Ok(pair)=>pair,
+                Err(e)=>{tracing::warn!("HTTP 接受连接失败，{e}");tokio::time::sleep(Duration::from_millis(100)).await;continue;}
+            },
+            _=tasks.join_next(),if !tasks.is_empty()=>continue
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let lan = if peer.ip().is_loopback() {
+            None
+        } else {
+            let Ok(slot) = remote.clone().try_acquire_owned() else {
+                continue;
+            };
+            Some(slot)
+        };
+        let lease = Arc::new((slot, lan));
+        let routes = routes.clone();
+        let shared = app.clone();
+        tasks.spawn(async move {
+            let service = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    req.extensions_mut().insert(lease.clone());
+                    routes.clone().oneshot(req)
+                },
+            );
+            let mut http = hyper::server::conn::http1::Builder::new();
+            http.timer(TokioTimer::new()).header_read_timeout(deadline);
+            let connection = http
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades();
+            tokio::pin!(connection);
+            tokio::select! {
+                _=&mut connection=>{},
+                _=shared.stopped()=>{
+                    connection.as_mut().graceful_shutdown();
+                    let _=connection.await;
+                }
+            }
+        });
+    }
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
 pub fn router(app: App) -> Router {
     let mut routes = Router::new()
         .route("/", get(async || Html(include_str!("../web/index.html"))))
         .route("/api/health", get(health))
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/auth/password", post(password))
         .route(
             "/api/status",
             get(async |State(a): State<App>| Json(a.status())),
@@ -73,28 +153,163 @@ pub fn router(app: App) -> Router {
         routes = routes.route(path, get(query))
     }
     routes
-        .layer(axum::middleware::from_fn(same_origin))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
-async fn same_origin(
-    headers: HeaderMap,
+
+fn allowed_host(host: &str, lan: std::net::Ipv4Addr) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !host.ends_with(']') => {
+            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return false;
+            }
+            name
+        }
+        _ => host,
+    };
+    matches!(name, "127.0.0.1" | "[::1]")
+        || name.eq_ignore_ascii_case("localhost")
+        || name == lan.to_string()
+}
+fn same_origin(headers: &HeaderMap, lan: std::net::Ipv4Addr) -> bool {
+    let mut hosts = headers.get_all("host").iter();
+    let Some(host) = hosts.next().and_then(|s| s.to_str().ok()) else {
+        return false;
+    };
+    if hosts.next().is_some() || !allowed_host(host, lan) {
+        return false;
+    }
+    let mut origins = headers.get_all("origin").iter();
+    origins
+        .next()
+        .is_none_or(|o| o == &format!("http://{host}") || o == &format!("https://{host}"))
+        && origins.next().is_none()
+}
+async fn guard(
+    State(app): State<App>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if let Some(origin) = headers.get("origin") {
-        let host = headers
-            .get("host")
-            .and_then(|s| s.to_str().ok())
-            .unwrap_or("");
-        if origin != &format!("http://{host}") && origin != &format!("https://{host}") {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    let mut response = checked(&app, request, next).await;
+    for (key, value) in [
+        ("cache-control", "no-store"),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        response
+            .headers_mut()
+            .insert(key, axum::http::HeaderValue::from_static(value));
     }
-    let mut response = next.run(request).await;
     response
-        .headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    response
+}
+async fn checked(
+    app: &App,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !same_origin(request.headers(), app.config.borrow().lan.address) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let path = request.uri().path();
+    let limit = if path.starts_with("/api/auth/") {
+        8192
+    } else {
+        2 * 1024 * 1024
+    };
+    let public = matches!(
+        (request.method(), path),
+        (&Method::GET, "/" | "/api/health" | "/api/auth/status")
+            | (&Method::POST, "/api/auth/login" | "/api/auth/logout")
+    );
+    if !public {
+        let Some(token) = app.auth.identify(request.headers()) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message":"请登录管理控制台"})),
+            )
+                .into_response();
+        };
+        request.extensions_mut().insert(token);
+    }
+    let (parts, body) = request.into_parts();
+    let body = match timeout(READ_TIMEOUT, to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    next.run(axum::extract::Request::from_parts(parts, Body::from(body)))
+        .await
+}
+
+async fn auth_status(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
+    Json(
+        json!({"authenticated":app.auth.identify(&headers).is_some(),"default_password":app.auth.is_default()}),
+    )
+}
+#[derive(Deserialize)]
+struct Login {
+    password: String,
+}
+#[derive(Deserialize)]
+struct Change {
+    #[serde(alias = "old_password")]
+    current_password: String,
+    new_password: String,
+}
+fn auth_error(err: Failure) -> Response {
+    let (status, message) = match err {
+        Failure::Invalid => (StatusCode::UNAUTHORIZED, "当前口令错误"),
+        Failure::Throttled => (StatusCode::TOO_MANY_REQUESTS, "请稍后再试"),
+        Failure::Weak => (StatusCode::BAD_REQUEST, "请设置非空且不同于默认值的新口令"),
+        Failure::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "管理口令操作失败"),
+    };
+    (status, Json(json!({"message":message}))).into_response()
+}
+async fn login(State(app): State<App>, Json(input): Json<Login>) -> Response {
+    let result = tokio::spawn(async move { app.auth.login(input.password).await })
+        .await
+        .unwrap_or(Err(Failure::Internal));
+    match result {
+        Ok(token) => (
+            [(
+                "set-cookie",
+                format!("mu5250_session={token}; HttpOnly; SameSite=Strict; Path=/"),
+            )],
+            Json(json!({"token":token,"authenticated":true})),
+        )
+            .into_response(),
+        Err(e) => auth_error(e),
+    }
+}
+fn clear_cookie() -> Response {
+    (
+        [(
+            "set-cookie",
+            "mu5250_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        )],
+        Json(json!({"ok":true})),
+    )
+        .into_response()
+}
+async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
+    if let Some(token) = app.auth.identify(&headers) {
+        app.auth.logout(token);
+    }
+    clear_cookie()
+}
+async fn password(State(app): State<App>, Json(input): Json<Change>) -> Response {
+    let result = tokio::spawn(async move {
+        app.auth
+            .change(input.current_password, input.new_password)
+            .await
+    })
+    .await
+    .unwrap_or(Err(Failure::Internal));
+    match result {
+        Ok(()) => clear_cookie(),
+        Err(e) => auth_error(e),
+    }
 }
 async fn health(State(app): State<App>) -> impl IntoResponse {
     let ok = *app.ready.borrow() && !app.stopping();
@@ -213,10 +428,21 @@ async fn remove_sms(State(app): State<App>, Path((slot, id)): Path<(u8, u32)>) -
     };
     dispatch(&app, IpcRequest::DeleteSms { slot, id }).await
 }
-async fn ws(State(app): State<App>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade.on_upgrade(move |socket| events(socket, app))
+async fn ws(
+    State(app): State<App>,
+    Extension(token): Extension<Token>,
+    lease: Option<Extension<Lease>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    upgrade
+        .max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _lease = lease;
+            events(socket, app, token).await
+        })
 }
-async fn events(mut socket: WebSocket, app: App) {
+async fn events(mut socket: WebSocket, app: App, token: Token) {
     let mut rx = app.events.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -227,10 +453,16 @@ async fn events(mut socket: WebSocket, app: App) {
             event=rx.recv()=>match event{Ok(e)=>e,Err(broadcast::error::RecvError::Lagged(_))=>continue,Err(_)=>return},
             incoming=socket.recv()=>match incoming{Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>continue},
         };
+        if !app.auth.valid(token) {
+            return;
+        }
         let Ok(text) = serde_json::to_string(&data) else {
             return;
         };
-        if socket.send(Message::Text(text.into())).await.is_err() {
+        if !matches!(
+            timeout(READ_TIMEOUT, socket.send(Message::Text(text.into()))).await,
+            Ok(Ok(()))
+        ) {
             return;
         }
     }
@@ -239,8 +471,10 @@ async fn events(mut socket: WebSocket, app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WireMessage};
 
     #[tokio::test]
     async fn http_and_websocket() {
@@ -254,9 +488,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shared = app.clone();
-        let server =
-            tokio::spawn(async move { axum::serve(listener, router(shared)).await.unwrap() });
-        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let server = tokio::spawn(serve(listener, shared));
+        let token = app.auth.login("mu5250".into()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let c = reqwest::Client::builder()
+            .no_proxy()
+            .default_headers(headers)
+            .build()
+            .unwrap();
         let url = |path: &str| format!("http://{addr}{path}");
         for route in [
             "/",
@@ -333,9 +573,14 @@ mod tests {
                 "{route}"
             );
         }
-        let (mut sock, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws"))
-            .await
-            .unwrap();
+        let unauthenticated = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws")).await;
+        assert!(
+            matches!(unauthenticated, Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==401)
+        );
+        let mut req = format!("ws://{addr}/api/ws").into_client_request().unwrap();
+        req.headers_mut()
+            .insert("cookie", format!("mu5250_session={token}").parse().unwrap());
+        let (mut sock, _) = tokio_tungstenite::connect_async(req).await.unwrap();
         let event = |m: tokio_tungstenite::tungstenite::Message| {
             serde_json::from_slice::<IpcEvent>(&m.into_data()).unwrap()
         };
@@ -348,6 +593,232 @@ mod tests {
         };
         app.emit(change.clone());
         assert_eq!(event(sock.next().await.unwrap().unwrap()), change);
+        sock.send(WireMessage::Binary(vec![0; 65537].into()))
+            .await
+            .unwrap();
+        let result = timeout(Duration::from_secs(2), sock.next()).await.unwrap();
+        assert!(matches!(
+            result,
+            None | Some(Err(_)) | Some(Ok(WireMessage::Close(_)))
+        ));
         server.abort()
+    }
+
+    fn test_app(dir: &tempfile::TempDir) -> App {
+        App::new(
+            Mode::Monitor,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap()
+    }
+    #[tokio::test]
+    async fn strict_host_origin_public_routes_and_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(&dir);
+        app.config
+            .send_modify(|c| c.lan.address = [10, 7, 1, 1].into());
+        let routes = router(app);
+        let check = |host: &str, path: &str, method: &str, expect: u16| {
+            let routes = routes.clone();
+            let mut req = axum::extract::Request::builder().method(method).uri(path);
+            if !host.is_empty() {
+                req = req.header("host", host);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            async move {
+                let r = routes.oneshot(req).await.unwrap();
+                assert_eq!(r.status(), expect);
+                assert_eq!(r.headers()["x-frame-options"], "DENY");
+                assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+                assert_eq!(r.headers()["referrer-policy"], "no-referrer");
+            }
+        };
+        for host in [
+            "localhost",
+            "127.0.0.1:80",
+            "[::1]",
+            "[::1]:8080",
+            "10.7.1.1",
+        ] {
+            for p in ["/", "/api/health", "/api/auth/status"] {
+                check(host, p, "GET", 200).await;
+            }
+        }
+        for bad in [
+            "",
+            "localhost.",
+            "localhost:",
+            "localhost:65536",
+            "::1",
+            "192.168.0.1",
+            "localhost.invalid",
+            "127.0.0.2",
+            "user@localhost",
+            "[::1]:80:80",
+        ] {
+            check(bad, "/", "GET", 403).await;
+        }
+        let mut headers = HeaderMap::new();
+        headers.append("host", "localhost".parse().unwrap());
+        headers.append("host", "localhost".parse().unwrap());
+        assert!(!same_origin(&headers, [10, 7, 1, 1].into()));
+        check("localhost", "/api/auth/logout", "POST", 200).await;
+        for (p, m) in [
+            ("/api/config", "PUT"),
+            ("/api/status", "GET"),
+            ("/api/ws", "GET"),
+            ("/api/auth/password", "POST"),
+            ("/api/health", "POST"),
+            ("/api/future", "GET"),
+        ] {
+            check("localhost", p, m, 401).await;
+        }
+    }
+    #[tokio::test]
+    async fn session_cookie_bearer_logout_password_rotation_and_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(&dir);
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = tokio::spawn(serve(tcp, app));
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = |p: &str| format!("http://{addr}/api/{p}");
+        let state = c
+            .get(url("auth/status"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            state,
+            json!({"authenticated":false,"default_password":true})
+        );
+        let login = |pw: &str| {
+            c.post(url("auth/login"))
+                .json(&json!({"password":pw}))
+                .send()
+        };
+        assert_eq!(login("bad").await.unwrap().status(), 401);
+        assert_eq!(login("bad").await.unwrap().status(), 429);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let r = login("mu5250").await.unwrap();
+        let cookie = r.headers()["set-cookie"].to_str().unwrap().to_owned();
+        assert!(cookie.ends_with("; HttpOnly; SameSite=Strict; Path=/"));
+        let cookie = cookie.split(';').next().unwrap();
+        let token = r.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(cookie, format!("mu5250_session={token}"));
+        let status = || c.get(url("status")).bearer_auth(&token).send();
+        assert_eq!(status().await.unwrap().status(), 200);
+        assert_eq!(
+            c.get(url("status"))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            c.post(url("auth/logout"))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(status().await.unwrap().status(), 401);
+        let token = login("mu5250")
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let change = |pw: &str| {
+            c.post(url("auth/password"))
+                .bearer_auth(&token)
+                .json(&json!({"current_password":pw,"new_password":"changed-secret"}))
+                .send()
+        };
+        assert_eq!(change("bad").await.unwrap().status(), 401);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert_eq!(change("mu5250").await.unwrap().status(), 200);
+        assert_eq!(
+            c.get(url("status"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            c.get(url("auth/status"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()["default_password"],
+            false
+        );
+        let saved = std::fs::read_to_string(dir.path().join("state/admin_password")).unwrap();
+        assert!(!saved.contains("changed-secret"));
+        let reloaded = test_app(&dir);
+        assert!(!reloaded.auth.is_default());
+        reloaded.auth.login("changed-secret".into()).await.unwrap();
+        assert!(reloaded.auth.login("mu5250".into()).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_limit_and_partial_header_deadline() {
+        use tokio::net::TcpStream;
+        let dir = tempfile::tempdir().unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = tokio::spawn(serve_limited(
+            tcp,
+            test_app(&dir),
+            1,
+            Duration::from_millis(500),
+        ));
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\nHost: ").await.unwrap();
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(1), extra.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(2), slow.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let r = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/api/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        server.abort();
     }
 }

@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::sync::{broadcast, watch, Mutex};
 
+mod auth;
 pub mod http;
 pub mod ipc;
 mod modem;
@@ -35,9 +36,11 @@ pub struct App(Arc<Inner>);
 pub struct Inner {
     mode: Mode,
     path: PathBuf,
+    auth: auth::Auth,
     config: watch::Sender<AppConfig>,
     snapshot: watch::Sender<TelemetrySnapshot>,
     events: broadcast::Sender<IpcEvent>,
+    screens: broadcast::Sender<IpcEvent>,
     stop: watch::Sender<Option<Action>>,
     ready: watch::Sender<bool>,
     state: Mutex<Runtime>,
@@ -79,10 +82,12 @@ impl App {
         };
         Ok(Self(Arc::new(Inner {
             mode,
+            auth: auth::Auth::load(path.with_file_name("state").join("admin_password"))?,
             path,
             config: watch::channel(config).0,
             snapshot: watch::channel(snapshot).0,
             events: broadcast::channel(128).0,
+            screens: broadcast::channel(32).0,
             stop: watch::channel(None).0,
             ready: watch::channel(mode == Mode::Monitor).0,
             state: Mutex::new(Runtime::default()),
@@ -109,6 +114,30 @@ impl App {
             Err(e) => Err(e.into()),
         }
     }
+    fn save_stock(&self, mut config: AppConfig) -> Result<()> {
+        let _lock = self.lock_boot_state()?;
+        if self.path.try_exists()? {
+            config.boot = AppConfig::load(&self.path)?.boot;
+        }
+        config.boot.mode = BootMode::Stock;
+        config.save(&self.path)?;
+        Ok(())
+    }
+
+    pub fn prepare_shutdown(&self, external: bool) -> Result<()> {
+        let dir = self.path.with_file_name("state");
+        std::fs::create_dir_all(&dir)?;
+        let _lock = self.lock_boot_state()?;
+        let once = dir.join("poweroff_charger_once");
+        if external {
+            save_private(&once, b"1\n")?;
+        } else if once.try_exists()? {
+            std::fs::remove_file(once)?;
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     pub fn status(&self) -> TelemetrySnapshot {
         self.snapshot.borrow().clone()
     }
@@ -217,16 +246,18 @@ impl App {
                         && rt.healthy(&self.config())
                         && (!self.config().wifi.enabled || self.snapshot.borrow().wifi.enabled),
                 );
+                // 可选代理可能等待外部订阅或控制器。先公布核心服务的健康状态。
+                if outcome.is_ok() && !self.stopping() {
+                    if let Err(e) = rt.supervise_proxy(&self, &self.config().proxy).await {
+                        tracing::warn!("代理暂不可用，{e:#}");
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
     pub async fn cleanup(&self, action: Action) -> Result<()> {
         let mut rt = self.state.lock().await;
-        if self.takeover() {
-            rt.firewall.clear(&Linux);
-            rt.services.stop("proxy");
-        }
         let power_result =
             if self.takeover() || self.charging.lock().await.active() || action != Action::Exit {
                 power::reset_charging_for_shutdown()
@@ -235,9 +266,9 @@ impl App {
             };
         if self.takeover() {
             let _ = tokio::time::timeout(Duration::from_secs(5), rt.disconnect(self)).await;
+            let wan_down = net::clear_wan(&Linux);
             rt.services.shutdown(&Linux);
             self.tuning.lock().await.restore(&Linux);
-            net::clear_wan(&Linux);
             Linux.remove("/tmp/mu5250/ipacm.pid");
             if rt.radio_changed {
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -245,20 +276,44 @@ impl App {
                 })
                 .await;
             }
+            if wan_down {
+                rt.firewall.clear(&Linux);
+            } else {
+                tracing::error!("WAN 未关闭，保留防火墙");
+            }
         }
         power_result
     }
     pub async fn configure(&self, c: AppConfig) -> Result<()> {
-        let mut rt = self.state.lock().await;
-        ensure!(!self.stopping(), "守护进程正在退出");
-        rt.update(self, c).await
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut rt = app.state.lock().await;
+            ensure!(!app.stopping(), "守护进程正在退出");
+            rt.update(&app, c).await
+        })
+        .await?
     }
     pub async fn subscribe_proxy(&self, url: &str) -> Result<()> {
-        ensure!(self.takeover() && !self.stopping(), "订阅更新需要接管模式");
-        let _guard = self.state.lock().await;
-        proxy::subscription(&Linux, &self.config().proxy, url).await
+        let app = self.clone();
+        let url = url.to_owned();
+        tokio::spawn(async move {
+            let _guard = app.state.lock().await;
+            ensure!(app.takeover() && !app.stopping(), "订阅更新需要接管模式");
+            proxy::subscription(&Linux, &app.config().proxy, &url).await
+        })
+        .await?
     }
-    pub async fn dispatch(&self, id: u64, req: IpcRequest) -> IpcResponse {
+    // IPC 收到完整命令即移交独立任务。断线只丢弃等待结果的 future。
+    pub fn dispatch(
+        &self,
+        id: u64,
+        req: IpcRequest,
+    ) -> impl std::future::Future<Output = IpcResponse> + Send + 'static {
+        let app = self.clone();
+        let task = tokio::spawn(async move { app.execute(id, req).await });
+        async move { task.await.unwrap_or_else(|e| error(ErrorCode::Device, e)) }
+    }
+    async fn execute(&self, id: u64, req: IpcRequest) -> IpcResponse {
         if let Err(e) = req.validate() {
             return error(ErrorCode::InvalidRequest, e);
         }
@@ -267,7 +322,10 @@ impl App {
                 snapshot: Box::new(self.status()),
             };
         }
-        if matches!(req, IpcRequest::Subscribe { .. } | IpcRequest::Unsubscribe) {
+        if matches!(
+            req,
+            IpcRequest::Subscribe { .. } | IpcRequest::Unsubscribe | IpcRequest::RegisterScreen
+        ) {
             return error(ErrorCode::InvalidRequest, "请通过 IPC 连接订阅");
         }
         if !self.takeover()
@@ -295,6 +353,18 @@ impl App {
             .unwrap_or_else(|e| error(ErrorCode::Device, format!("{e:#}")))
     }
 }
+fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().context("缺少状态目录")?;
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 fn error(code: ErrorCode, e: impl ToString) -> IpcResponse {
     IpcResponse::Error {
         code,
@@ -313,12 +383,39 @@ fn sync_charge(charging: &mut power::Charging, policy: ChargePolicy) -> Result<(
 }
 impl Runtime {
     fn healthy(&mut self, c: &AppConfig) -> bool {
-        self.started
-            && ["ipacm", "dnsmasq", "odhcpd"]
-                .iter()
-                .all(|k| self.services.running(k))
-            && (!c.wifi.enabled || self.services.running("hostapd"))
-            && (!c.proxy.enabled || self.services.running("proxy"))
+        self.started && Self::required_services(c).all(|k| self.services.running(k))
+    }
+    fn required_services(c: &AppConfig) -> impl Iterator<Item = &'static str> {
+        ["ipacm", "dnsmasq", "odhcpd"]
+            .into_iter()
+            .chain(c.wifi.enabled.then_some("hostapd"))
+    }
+    fn screen(
+        &self,
+        app: &App,
+        brightness_percent: Option<u8>,
+        power_on: Option<bool>,
+    ) -> Result<()> {
+        let event = IpcEvent::ScreenControl {
+            brightness_percent,
+            power_on,
+        };
+        if app.screens.send(event.clone()).is_err() {
+            if let Some(on) = power_on {
+                power::brightness(
+                    &Linux,
+                    if on {
+                        app.config().screen.brightness_percent
+                    } else {
+                        0
+                    },
+                )?;
+            } else if let Some(level) = brightness_percent.filter(|_| !self.screen_off) {
+                power::brightness(&Linux, level)?;
+            }
+        }
+        app.emit(event);
+        Ok(())
     }
     async fn disconnect(&mut self, app: &App) -> Result<()> {
         if let Some(link) = self.link.as_mut() {
@@ -425,11 +522,6 @@ impl Runtime {
         }
         let wifi = self.wifi.status(&Linux, &c.wifi);
         app.snapshot.send_modify(|s| s.wifi = wifi);
-        if c.proxy.enabled && !self.services.running("proxy") {
-            self.firewall.apply(&Linux, &ProxyConfig::default())?;
-            app.snapshot
-                .send_modify(|s| s.proxy = ProxyTelemetry::default());
-        }
         if let Some(link) = &mut self.link {
             let mut lost = net::ssr(&Linux) || link.lost();
             if !lost
@@ -461,15 +553,18 @@ impl Runtime {
                 tracing::warn!("重拨失败，{e:#}")
             }
         }
-        if c.proxy.enabled {
+        Ok(())
+    }
+    async fn supervise_proxy(&mut self, app: &App, c: &ProxyConfig) -> Result<()> {
+        if c.enabled {
             if !self.services.running("proxy") {
-                self.proxy(app, &c.proxy, true).await?
+                self.proxy(app, c, true).await?
             }
-            let status = proxy::Controller::new()?.status(c.proxy.engine).await;
+            let status = proxy::Controller::new()?.status(c.engine).await;
             match status {
                 Ok(status) => {
-                    if status.mode != Some(c.proxy.mode) {
-                        proxy::Controller::new()?.set_mode(c.proxy.mode).await?;
+                    if status.mode != Some(c.mode) {
+                        proxy::Controller::new()?.set_mode(c.mode).await?;
                     }
                     app.snapshot.send_modify(|s| s.proxy = status);
                 }
@@ -558,8 +653,8 @@ impl Runtime {
         if old.modem.apn != next.modem.apn {
             self.redial(app, &next.modem).await?
         }
-        if old.screen.brightness_percent != next.screen.brightness_percent && !self.screen_off {
-            power::brightness(&Linux, next.screen.brightness_percent)?
+        if old.screen.brightness_percent != next.screen.brightness_percent {
+            self.screen(app, Some(next.screen.brightness_percent), None)?;
         }
         if old.lan != next.lan {
             net::bridge(&Linux, &next.lan)?;
@@ -628,13 +723,13 @@ impl Runtime {
                 c.power.policy = policy
             }
             SetBrightness { percent } => {
-                if percent == c.screen.brightness_percent && !self.screen_off {
-                    power::brightness(&Linux, percent)?
+                if percent == c.screen.brightness_percent {
+                    self.screen(app, Some(percent), None)?;
                 }
                 c.screen.brightness_percent = percent
             }
             SetScreenPower { on } => {
-                power::brightness(&Linux, if on { c.screen.brightness_percent } else { 0 })?;
+                self.screen(app, None, Some(on))?;
                 self.screen_off = !on
             }
             StartProxy { engine } => {
@@ -668,9 +763,7 @@ impl Runtime {
                 ensure!(cfg!(target_os = "linux"), "系统操作需要 Linux");
                 let action = match req {
                     SwitchToStock => {
-                        let _boot_lock = app.lock_boot_state()?;
-                        c.boot.mode = BootMode::Stock;
-                        c.save(&app.path)?;
+                        app.save_stock(c)?;
                         Linux.mkdir("/tmp/mu5250")?;
                         Linux.save("/tmp/mu5250/switch-stock", b"1\n")?;
                         app.emit(IpcEvent::StockFallback {
@@ -684,7 +777,7 @@ impl Runtime {
                 app.request_exit(action);
                 return Ok(IpcResponse::Ok);
             }
-            GetStatus | Subscribe { .. } | Unsubscribe => unreachable!(),
+            GetStatus | RegisterScreen | Subscribe { .. } | Unsubscribe => unreachable!(),
             ListSms { .. }
             | SendSms { .. }
             | DeleteSms { .. }
@@ -725,5 +818,77 @@ mod boot_tests {
         assert_eq!(saved.screen.timeout_secs, 90);
         assert_eq!(saved.boot.mode, BootMode::Custom);
         assert_eq!(app.config().boot, saved.boot);
+    }
+
+    #[test]
+    fn stock_preserves_new_boot_limits_and_shutdown_tracks_usb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let app = App::new(Mode::Monitor, path.clone(), AppConfig::default()).unwrap();
+        let mut config = app.config();
+        config.boot.mode = BootMode::Custom;
+        config.boot.watchdog_secs = 120;
+        config.boot.strike_limit = 7;
+        config.save(&path).unwrap();
+        app.save_stock(app.config()).unwrap();
+        config.boot.mode = BootMode::Stock;
+        assert_eq!(AppConfig::load(&path).unwrap().boot, config.boot);
+        app.prepare_shutdown(true).unwrap();
+        let marker = dir.path().join("state/poweroff_charger_once");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "1\n");
+        app.prepare_shutdown(false).unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn optional_proxy_never_blocks_ready() {
+        let mut c = AppConfig::default();
+        c.proxy.enabled = true;
+        c.wifi.enabled = true;
+        assert_eq!(
+            Runtime::required_services(&c).collect::<Vec<_>>(),
+            ["ipacm", "dnsmasq", "odhcpd", "hostapd"]
+        );
+        c.wifi.enabled = false;
+        assert_eq!(
+            Runtime::required_services(&c).collect::<Vec<_>>(),
+            ["ipacm", "dnsmasq", "odhcpd"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_finish_dispatch_and_configure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let app = App::new(Mode::Takeover, path.clone(), AppConfig::default()).unwrap();
+        let mut screen = app.screens.subscribe();
+        let guard = app.state.lock().await;
+        drop(app.dispatch(1, IpcRequest::SetBrightness { percent: 42 }));
+        drop(guard);
+        let event = tokio::time::timeout(Duration::from_secs(2), screen.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            IpcEvent::ScreenControl {
+                brightness_percent: Some(42),
+                power_on: None
+            }
+        );
+        let guard = app.state.lock().await;
+        let mut c = app.config();
+        c.screen.timeout_secs = 197;
+        let mut changed = app.config.subscribe();
+        let mut waiter = Box::pin(app.configure(c));
+        tokio::select! {biased; _=&mut waiter=>panic!(), _=tokio::task::yield_now()=>{}}
+        drop(waiter);
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), changed.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = AppConfig::load(path).unwrap().screen;
+        assert_eq!((saved.brightness_percent, saved.timeout_secs), (42, 197));
     }
 }

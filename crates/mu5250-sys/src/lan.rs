@@ -124,7 +124,7 @@ pub fn dns(d: &dyn Device, s: &mut Services, lan: &LanConfig) -> Result<()> {
 }
 pub fn ra(d: &dyn Device, s: &mut Services) -> Result<()> {
     // B31 的 odhcpd 默认读取 UCI dhcp 包，保留原件，用 RAM 文件临时覆盖。
-    if !s.mounted("/etc/config/dhcp") {
+    if !s.mounted(d, "/etc/config/dhcp") {
         d.save(RA, odhcpd().as_bytes())?;
         s.bind(d, RA, "/etc/config/dhcp")?;
     }
@@ -141,7 +141,7 @@ pub fn ipacm(d: &dyn Device, s: &mut Services) -> Result<()> {
     ] {
         d.mkdir(directory)?
     }
-    if !s.mounted("/etc/data/ipa/IPACM_cfg.xml") {
+    if !s.mounted(d, "/etc/data/ipa/IPACM_cfg.xml") {
         d.save(XML, ipacm_xml().as_bytes())?;
         s.bind(d, XML, "/etc/data/ipa/IPACM_cfg.xml")?;
     }
