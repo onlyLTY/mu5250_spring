@@ -2562,7 +2562,14 @@ dependencies = [
 name = "mu5250-boot"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "libc",
  "mu5250-proto",
+ "mu5250-qmi",
+ "mu5250-sys",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

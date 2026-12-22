@@ -96,6 +96,19 @@ impl App {
     pub fn config(&self) -> AppConfig {
         self.config.borrow().clone()
     }
+    // 启动管理器在试跑健康后才提升 boot.mode。保存业务设置时须与该提升串行，
+    // 并保留磁盘上的最新启动意图，避免用守护进程启动时的 stock 覆盖它。
+    fn lock_boot_state(&self) -> Result<Option<std::fs::File>> {
+        let path = self.path.with_file_name("state").join(".lock");
+        match std::fs::File::options().append(true).open(path) {
+            Ok(lock) => {
+                lock.lock()?;
+                Ok(Some(lock))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
     pub fn status(&self) -> TelemetrySnapshot {
         self.snapshot.borrow().clone()
     }
@@ -508,6 +521,12 @@ impl Runtime {
             if let Some(guard) = charge.as_mut() {
                 sync_charge(guard, next.power.policy)?
             }
+            let _boot_lock = app.lock_boot_state()?;
+            if app.path.try_exists()? {
+                next.boot = AppConfig::load(&app.path)
+                    .map_err(|_| anyhow::anyhow!("无法读取最新启动配置"))?
+                    .boot;
+            }
             next.save(&app.path)?;
             Ok(())
         });
@@ -649,6 +668,7 @@ impl Runtime {
                 ensure!(cfg!(target_os = "linux"), "系统操作需要 Linux");
                 let action = match req {
                     SwitchToStock => {
+                        let _boot_lock = app.lock_boot_state()?;
                         c.boot.mode = BootMode::Stock;
                         c.save(&app.path)?;
                         Linux.mkdir("/tmp/mu5250")?;
@@ -681,5 +701,29 @@ impl Runtime {
         }
         self.update(app, c).await?;
         Ok(IpcResponse::Ok)
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saving_screen_settings_preserves_promoted_boot_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut disk = AppConfig::default();
+        let app = App::new(Mode::Monitor, path.clone(), disk.clone()).unwrap();
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        std::fs::File::create(dir.path().join("state/.lock")).unwrap();
+        disk.boot.mode = BootMode::Custom;
+        disk.save(&path).unwrap();
+        let mut edited = app.config();
+        edited.screen.timeout_secs = 90;
+        app.configure(edited).await.unwrap();
+        let saved = AppConfig::load(path).unwrap();
+        assert_eq!(saved.screen.timeout_secs, 90);
+        assert_eq!(saved.boot.mode, BootMode::Custom);
+        assert_eq!(app.config().boot, saved.boot);
     }
 }
