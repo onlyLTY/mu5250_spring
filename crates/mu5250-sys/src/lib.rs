@@ -187,14 +187,13 @@ mod linux {
     }
 }
 
-pub const RAM_TARGETS: [&str; 3] = [
+pub const RAM_TARGETS: [&str; 2] = [
     "/etc/misc/wifi/WCNSS_qcom_cfg.ini",
-    "/etc/config/dhcp",
     "/etc/data/ipa/IPACM_cfg.xml",
 ];
 
 pub fn mount_present(dev: &dyn Device, target: &str) -> Option<bool> {
-    // 这三个固定路径都不含 mountinfo 需要转义的字符。第 5 列是挂载点。
+    // 固定路径都不含 mountinfo 需要转义的字符。第 5 列是挂载点。
     let mounts = dev.read("/proc/self/mountinfo")?;
     Some(
         mounts
@@ -280,18 +279,21 @@ pub(crate) mod mock {
         let mut services = Services::default();
         d.put(
             "/proc/self/mountinfo",
-            "76 1 0:9 /src /etc/config/dhcp rw - tmpfs tmpfs rw",
+            "76 1 0:9 /src /etc/data/ipa/IPACM_cfg.xml rw - tmpfs tmpfs rw",
         );
-        services.bind(&d, "/tmp/dhcp", RAM_TARGETS[1]).unwrap();
+        services.bind(&d, "/tmp/ipa", RAM_TARGETS[1]).unwrap();
         assert!(d.take().is_empty());
         services.shutdown(&d);
-        assert_eq!(d.take(), ["umount /etc/config/dhcp"]);
+        assert_eq!(d.take(), ["umount /etc/data/ipa/IPACM_cfg.xml"]);
         d.put(
             "/proc/self/mountinfo",
-            "76 1 0:9 /src /etc/config/dhcp2 rw - tmpfs tmpfs rw",
+            "76 1 0:9 /src /etc/data/ipa/IPACM_cfg.xml2 rw - tmpfs tmpfs rw",
         );
-        services.bind(&d, "/tmp/dhcp", RAM_TARGETS[1]).unwrap();
-        assert_eq!(d.take(), ["mount --bind /tmp/dhcp /etc/config/dhcp"]);
+        services.bind(&d, "/tmp/ipa", RAM_TARGETS[1]).unwrap();
+        assert_eq!(
+            d.take(),
+            ["mount --bind /tmp/ipa /etc/data/ipa/IPACM_cfg.xml"]
+        );
     }
     struct Job(bool);
     impl Process for Job {
@@ -335,16 +337,18 @@ pub(crate) mod mock {
             Ok(())
         }
         fn run(&self, p: &str, args: &[&str]) -> Result<String> {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("{} {}", p, args.join(" ")));
-            if self.exists(&format!("fail:{p}")) {
+            let command = format!("{} {}", p, args.join(" "));
+            self.log.lock().unwrap().push(command.clone());
+            if self.exists(&format!("fail:{p}")) || self.exists(&format!("fail:{command}")) {
                 bail!("simulated {p} failure")
             }
-            Ok(self
-                .read(&format!("{} {}", p, args.join(" ")))
-                .unwrap_or_default())
+            if let Some(path) = self.read(&format!("create:{p}")) {
+                self.put(&path, "");
+            }
+            Ok(self.read(&command).unwrap_or_default())
+        }
+        fn delay(&self, duration: Duration) {
+            self.log.lock().unwrap().push(format!("delay {duration:?}"));
         }
         fn list(&self, path: &str) -> Vec<String> {
             self.files

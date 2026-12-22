@@ -63,6 +63,7 @@ struct Runtime {
     stall: net::StallDetector,
     last_probe: Option<Instant>,
     last_dial: Option<Instant>,
+    last_ipacm_start: Option<Instant>,
     screen_off: bool,
     radio_changed: bool,
     started: bool,
@@ -255,8 +256,7 @@ impl App {
                 }
                 self.ready.send_replace(
                     outcome.is_ok()
-                        && rt.healthy(&self.config())
-                        && (!self.config().wifi.enabled || self.snapshot.borrow().wifi.enabled),
+                        && rt.healthy(&self.config(), self.snapshot.borrow().wifi.enabled),
                 );
                 // 可选代理可能等待外部订阅或控制器。先公布核心服务的健康状态。
                 if outcome.is_ok() && !self.stopping() {
@@ -394,13 +394,26 @@ fn sync_charge(charging: &mut power::Charging, policy: ChargePolicy) -> Result<(
     )
 }
 impl Runtime {
-    fn healthy(&mut self, c: &AppConfig) -> bool {
-        self.started && Self::required_services(c).all(|k| self.services.running(k))
+    fn healthy(&mut self, c: &AppConfig, ap_enabled: bool) -> bool {
+        self.started
+            && self.services.running("dnsmasq")
+            && (!c.wifi.enabled || (ap_enabled && self.services.running("hostapd")))
     }
-    fn required_services(c: &AppConfig) -> impl Iterator<Item = &'static str> {
-        ["ipacm", "dnsmasq", "odhcpd"]
-            .into_iter()
-            .chain(c.wifi.enabled.then_some("hostapd"))
+
+    fn supervise_ipacm(&mut self, d: &dyn Device, ap_enabled: bool, now: Instant) {
+        if self.services.running("ipacm") || !ap_enabled || !self.services.running("hostapd") {
+            return;
+        }
+        if let Some(last) = self.last_ipacm_start {
+            if now.duration_since(last) < Duration::from_secs(15) {
+                return;
+            }
+            tracing::warn!("ipacm 未运行，尝试恢复硬件加速");
+        }
+        self.last_ipacm_start = Some(now);
+        if let Err(e) = lan::ipacm(d, &mut self.services) {
+            tracing::warn!("ipacm 启动失败，继续使用内核转发，{e:#}");
+        }
     }
     fn screen(
         &self,
@@ -504,9 +517,6 @@ impl Runtime {
             self.firewall.apply(&Linux, &ProxyConfig::default())?;
             net::bridge(&Linux, &c.lan)?;
             app.tuning.lock().await.prepare(&Linux);
-            if c.wifi.enabled {
-                wifi::prepare(&Linux, &mut self.services)?
-            }
             if c.modem.network_mode != NetworkMode::Auto
                 || c.modem.bands != BandSelection::default()
             {
@@ -520,12 +530,6 @@ impl Runtime {
         if !self.services.running("dnsmasq") {
             lan::dns(&Linux, &mut self.services, &c.lan)?
         }
-        if !self.services.running("odhcpd") {
-            lan::ra(&Linux, &mut self.services)?
-        }
-        if !self.services.running("ipacm") {
-            lan::ipacm(&Linux, &mut self.services)?
-        }
         if c.wifi.enabled && !self.services.running("hostapd") {
             self.wifi = wifi::AccessPoint::default();
             if let Err(e) = wifi::start(&Linux, &mut self.services, &c.wifi) {
@@ -533,6 +537,7 @@ impl Runtime {
             }
         }
         let wifi = self.wifi.status(&Linux, &c.wifi);
+        self.supervise_ipacm(&Linux, wifi.enabled, Instant::now());
         app.snapshot.send_modify(|s| s.wifi = wifi);
         if let Some(link) = &mut self.link {
             let mut lost = net::ssr(&Linux) || link.lost();
@@ -903,20 +908,98 @@ mod boot_tests {
         assert!(!marker.exists());
     }
 
+    struct TestDevice {
+        shim: bool,
+    }
+    impl Device for TestDevice {
+        fn read(&self, path: &str) -> Option<String> {
+            match path {
+                "/proc/self/mountinfo" => {
+                    Some("76 1 0:9 /src /etc/data/ipa/IPACM_cfg.xml rw - tmpfs tmpfs rw".into())
+                }
+                "/data/mu5250_spring/lib/libmu5250_ipacm_shim.so" if self.shim => {
+                    Some(String::new())
+                }
+                _ => None,
+            }
+        }
+        fn mkdir(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn spawn(
+            &self,
+            _: &str,
+            _: &[&str],
+            _: &[(&str, &str)],
+        ) -> Result<Box<dyn mu5250_sys::Process>> {
+            struct Running;
+            impl mu5250_sys::Process for Running {
+                fn running(&mut self) -> bool {
+                    true
+                }
+                fn stop(&mut self) {}
+            }
+            Ok(Box::new(Running))
+        }
+    }
+
     #[test]
-    fn optional_proxy_never_blocks_ready() {
+    fn readiness_requires_dns_and_configured_ap_but_not_accelerators() {
+        let d = TestDevice { shim: false };
         let mut c = AppConfig::default();
         c.proxy.enabled = true;
-        c.wifi.enabled = true;
-        assert_eq!(
-            Runtime::required_services(&c).collect::<Vec<_>>(),
-            ["ipacm", "dnsmasq", "odhcpd", "hostapd"]
-        );
+        let mut rt = Runtime::default();
         c.wifi.enabled = false;
-        assert_eq!(
-            Runtime::required_services(&c).collect::<Vec<_>>(),
-            ["ipacm", "dnsmasq", "odhcpd"]
-        );
+        rt.services
+            .start(&d, "dnsmasq", "dnsmasq", &[], &[])
+            .unwrap();
+        assert!(!rt.healthy(&c, false));
+        rt.started = true;
+        assert!(rt.healthy(&c, false));
+        c.wifi.enabled = true;
+        assert!(!rt.healthy(&c, true));
+        rt.services
+            .start(&d, "hostapd", "hostapd", &[], &[])
+            .unwrap();
+        assert!(!rt.healthy(&c, false));
+        assert!(rt.healthy(&c, true));
+        rt.services.stop("dnsmasq");
+        assert!(!rt.healthy(&c, true));
+    }
+
+    #[test]
+    fn ipacm_waits_for_ap_and_backs_off_after_failure_or_exit() {
+        let d = TestDevice { shim: true };
+        let start = Instant::now();
+        let mut rt = Runtime {
+            started: true,
+            ..Runtime::default()
+        };
+        rt.services
+            .start(&d, "dnsmasq", "dnsmasq", &[], &[])
+            .unwrap();
+        rt.supervise_ipacm(&d, true, start);
+        rt.services
+            .start(&d, "hostapd", "hostapd", &[], &[])
+            .unwrap();
+        rt.supervise_ipacm(&d, false, start);
+        assert!(rt.last_ipacm_start.is_none());
+
+        let c = AppConfig::default();
+        rt.supervise_ipacm(&TestDevice { shim: false }, true, start);
+        assert!(rt.healthy(&c, true));
+        rt.supervise_ipacm(&d, true, start + Duration::from_secs(14));
+        assert!(!rt.services.running("ipacm"));
+        rt.supervise_ipacm(&d, true, start + Duration::from_secs(15));
+        assert!(rt.services.running("ipacm"));
+        rt.services.stop("ipacm");
+        assert!(rt.healthy(&c, true));
+        rt.supervise_ipacm(&d, true, start + Duration::from_secs(29));
+        assert!(!rt.services.running("ipacm"));
+        rt.supervise_ipacm(&d, true, start + Duration::from_secs(30));
+        assert!(rt.services.running("ipacm"));
+        rt.supervise_ipacm(&d, true, start + Duration::from_secs(50));
+        assert_eq!(rt.last_ipacm_start, Some(start + Duration::from_secs(30)));
     }
 
     #[tokio::test]

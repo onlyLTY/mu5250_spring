@@ -10,10 +10,13 @@ mu5250-ctl --help
 ```
 
 - `monitor` 读取 QMI、流量与电源，允许显式制式、频段、SIM、eSIM 和短信操作。禁止重拨、改动热点、LAN、代理、充电与屏幕硬件。
-- `takeover` 由启动管理端完成原厂服务分流后启动。需预先安装 `/data/mu5250_spring/lib/libmu5250_ipacm_shim.so`，保留原厂 `ipacm`、`hostapd`、`hostapd_cli`、`dnsmasq`、`odhcpd`、`ip`、`iw` 和 `nft`。Wi-Fi 凭据缺失时，需通过配置指定口令。
+- `takeover` 由启动管理端完成原厂服务分流后启动。保留原厂 `hostapd`、`dnsmasq`、`ip`、`iw`、`insmod` 和 `nft`。`dnsmasq` 同时负责 DNS、IPv4 DHCP 和 IPv6 SLAAC 通告。Wi-Fi 凭据缺失时，需通过配置指定口令。缺少 `hostapd_cli` 时，守护进程通过网卡状态和 `iw` 读取热点信息。
+- 热点就绪后，守护进程使用 `/data/mu5250_spring/lib/libmu5250_ipacm_shim.so` 启动原厂 `ipacm`。硬件加速不可用时继续使用内核转发，启动尝试至少间隔 15 秒。
 - `switch-stock` 保存 `boot.mode = "stock"`，写入 `/tmp/mu5250/switch-stock`，释放接管资源并退出。启动管理端负责消费该标记并恢复被分流的服务。
 
 ## HTTP 契约
+
+接管初始化完成且 `dnsmasq` 正常运行后，若配置启用了 Wi-Fi，健康检查还会确认 `hostapd` 正在运行且热点已启用。`ipacm` 和代理状态不影响健康检查。
 
 `GET /api/health` 返回 `{"ok":true,"mode":"monitor"}` 或对应接管状态，未就绪时为 HTTP 503。`GET /api/status` 直接返回 `TelemetrySnapshot`，`GET /api/proxy/status` 直接返回其中的 `proxy`。`GET /api/ws` 每秒推送一个 JSON 文本帧，直接编码 [IpcEvent](../mu5250-proto/src/ipc.rs)。遥测帧的结构为 `{"event":"telemetry","snapshot":{…}}`，卡槽、短信和 Profile 事件可穿插到达。
 

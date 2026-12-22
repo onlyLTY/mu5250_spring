@@ -562,7 +562,10 @@ fn watchdog_timeout_snapshots_then_cleans_and_replays() {
     let events = text(log);
     assert!(events.contains("ip link set dev rmnet_data0 down"));
     assert!(events.find("ip -6 addr flush").unwrap() < events.find("nft delete").unwrap());
-    assert_eq!(events.matches("umount -l ").count(), 6);
+    assert_eq!(
+        events.matches("umount -l ").count(),
+        mu5250_sys::RAM_TARGETS.len() * 2
+    );
     for target in mu5250_sys::RAM_TARGETS {
         assert_eq!(events.matches(target).count(), 2);
     }

@@ -11,6 +11,12 @@ const INI: &str = "/etc/misc/wifi/WCNSS_qcom_cfg.ini";
 const RAM_INI: &str = "/tmp/mu5250/WCNSS_qcom_cfg.ini";
 const CONF: &str = "/tmp/mu5250/hostapd.conf";
 const CONTROL: &str = "/tmp/mu5250/hostapd";
+const WLAN0: &str = "/sys/class/net/wlan0";
+const WLAN_MODULES: [&str; 3] = [
+    "/lib/modules/5.15-perf/extra/wlan.ko",
+    "/lib/modules/5.15.194-perf/extra/wlan.ko",
+    "/lib/modules/wlan.ko",
+];
 
 pub fn wcnss(text: &str) -> String {
     let mut out = String::new();
@@ -281,6 +287,69 @@ pub fn hostapd(cfg: &WifiConfig, cc: &str) -> Result<String> {
     Ok(out)
 }
 
+fn wait_for(d: &dyn Device, path: &str, attempts: u32, interval: Duration) -> bool {
+    for _ in 0..attempts {
+        if d.exists(path) {
+            return true;
+        }
+        d.delay(interval);
+    }
+    d.exists(path)
+}
+
+/// B31 的 S10wlan-cnss.init 只加载 cnss2。返回本次是否已通过模块参数设置国家码。
+fn load_driver(d: &dyn Device, cc: &str) -> Result<bool> {
+    if d.exists(WLAN0) || d.exists("/sys/module/wlan") {
+        return Ok(false);
+    }
+    if !wait_for(d, "/sys/module/cnss2", 20, Duration::from_millis(500)) {
+        tracing::warn!("等待 cnss2 超时，尝试直接加载 wlan.ko");
+    }
+    let ko = WLAN_MODULES
+        .into_iter()
+        .find(|path| d.exists(path))
+        .context("找不到 wlan.ko")?;
+    d.run("insmod", &[ko, &format!("country_code={cc}")])
+        .with_context(|| format!("加载 {ko} 失败"))?;
+    ensure!(
+        wait_for(d, WLAN0, 40, Duration::from_millis(250)),
+        "加载 {ko} 后等待 wlan0 超时"
+    );
+    Ok(true)
+}
+
+fn set_country(d: &dyn Device, cc: &str, set_by_module: bool) {
+    let run = |cmd: &str, args: &[&str]| {
+        if let Err(e) = d.run(cmd, args) {
+            tracing::warn!("设置国家码 {cc} 时 {cmd} {args:?} 失败，{e:#}");
+        }
+    };
+    run("iw", &["reg", "set", cc]);
+    if set_by_module {
+        return;
+    }
+    let reg = d.run("iw", &["reg", "get"]).unwrap_or_default();
+    if reg
+        .split("phy#")
+        .skip(1)
+        .any(|s| s.contains(&format!("country {cc}:")))
+    {
+        return;
+    }
+    // 私有 COUNTRY ioctl 需要 managed 模式。即便推送失败也要恢复 AP 模式。
+    for action in ["down", "nomaster"] {
+        run("ip", &["link", "set", "dev", "wlan0", action]);
+    }
+    run("iw", &["dev", "wlan0", "set", "type", "managed"]);
+    run("ip", &["link", "set", "dev", "wlan0", "up"]);
+    if let Err(e) = d.country("wlan0", cc) {
+        tracing::warn!("wlan0 COUNTRY {cc} 失败，{e:#}");
+    }
+    d.delay(Duration::from_secs(1));
+    run("ip", &["link", "set", "dev", "wlan0", "down"]);
+    run("iw", &["dev", "wlan0", "set", "type", "__ap"]);
+}
+
 pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
     if !cfg.enabled {
         s.stop("hostapd");
@@ -290,35 +359,17 @@ pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
     let cc = factory.country.as_deref().unwrap_or("CN");
     let conf = hostapd(cfg, cc)?;
     prepare(d, s)?;
+    let set_by_module = load_driver(d, cc)?;
     d.mkdir(CONTROL)?;
     d.save(CONF, conf.as_bytes())?;
     let iface = interface(cfg.band);
     s.stop("hostapd");
-    let _ = d.run("iw", &["reg", "set", cc]);
+    set_country(d, cc, set_by_module);
     let phy = d
         .list("/sys/class/ieee80211")
         .into_iter()
         .next()
         .unwrap_or_else(|| "phy0".into());
-    let reg = d.run("iw", &["reg", "get"]).unwrap_or_default();
-    if !reg
-        .split("phy#")
-        .skip(1)
-        .any(|s| s.contains(&format!("country {cc}:")))
-    {
-        for action in ["down", "nomaster"] {
-            let _ = d.run("ip", &["link", "set", "dev", "wlan0", action]);
-        }
-        d.run("iw", &["dev", "wlan0", "set", "type", "managed"])?;
-        d.run("ip", &["link", "set", "dev", "wlan0", "up"])?;
-        let result = d.country("wlan0", cc);
-        d.delay(Duration::from_secs(1));
-        d.run("ip", &["link", "set", "dev", "wlan0", "down"])?;
-        d.run("iw", &["dev", "wlan0", "set", "type", "__ap"])?;
-        if let Err(e) = result {
-            tracing::warn!("COUNTRY: {e}")
-        }
-    }
     if !d.exists(&format!("/sys/class/net/{iface}")) {
         d.run(
             "iw",
@@ -408,14 +459,28 @@ pub fn clients(stations: &str, leases: &str, arp: &str) -> Vec<WifiClient> {
 pub struct AccessPoint {
     powered: bool,
 }
+
+fn kernel_ap_enabled(d: &dyn Device, iface: &str) -> bool {
+    let state = d.read(&format!("/sys/class/net/{iface}/operstate"));
+    match state.as_deref().map(str::trim) {
+        Some("up") => true,
+        Some("unknown") | None => d
+            .run("iw", &["dev", iface, "info"])
+            .is_ok_and(|info| info.lines().any(|line| line.trim() == "type AP")),
+        _ => false,
+    }
+}
+
 impl AccessPoint {
     pub fn status(&mut self, d: &dyn Device, cfg: &WifiConfig) -> WifiTelemetry {
         let iface = interface(cfg.band);
-        let cli = |cmd: &str| {
-            d.run("hostapd_cli", &["-p", CONTROL, "-i", iface, cmd])
-                .unwrap_or_default()
-        };
-        let enabled = cfg.enabled && cli("status").lines().any(|s| s == "state=ENABLED");
+        let cli = |cmd: &str| d.run("hostapd_cli", &["-p", CONTROL, "-i", iface, cmd]);
+        let status = cfg.enabled.then(|| cli("status").unwrap_or_default());
+        let state = status
+            .as_deref()
+            .and_then(|s| s.lines().find_map(|line| line.strip_prefix("state=")));
+        let enabled =
+            cfg.enabled && state.map_or_else(|| kernel_ap_enabled(d, iface), |s| s == "ENABLED");
         if !enabled {
             self.powered = false;
             return WifiTelemetry::default();
@@ -428,8 +493,12 @@ impl AccessPoint {
                 .is_ok();
             d.offloads();
         }
+        let stations = state
+            .and_then(|_| cli("all_sta").ok())
+            .or_else(|| d.run("iw", &["dev", iface, "station", "dump"]).ok())
+            .unwrap_or_default();
         let clients = clients(
-            &cli("all_sta"),
+            &stations,
             &d.read("/tmp/mu5250/dnsmasq.leases").unwrap_or_default(),
             &d.read("/proc/net/arp").unwrap_or_default(),
         );
@@ -536,11 +605,108 @@ mod tests {
         )
     }
     #[test]
+    fn cold_boot_mounts_config_before_insmod_and_creates_ap_afterwards() {
+        let d = crate::mock::Fake::default();
+        let mut s = Services::default();
+        d.put(INI, "END\n");
+        d.put("/etc/config/wireless", "option country 'JP'");
+        d.put("/sys/module/cnss2", "");
+        for ko in WLAN_MODULES {
+            d.put(ko, "");
+        }
+        d.put("create:insmod", WLAN0);
+        let cfg = WifiConfig {
+            passphrase: Some("wifi-test".into()),
+            ..Default::default()
+        };
+        start(&d, &mut s, &cfg).unwrap();
+        let log = d.take();
+        assert_eq!(log[0], format!("mount --bind {RAM_INI} {INI}"));
+        assert_eq!(
+            log[1],
+            format!("insmod {} country_code=JP", WLAN_MODULES[0])
+        );
+        assert!(!log.iter().any(|cmd| cmd.starts_with("delay ")));
+        assert!(log[2..]
+            .iter()
+            .any(|cmd| cmd == "iw phy phy0 interface add wlan2 type __ap"));
+        assert!(log.last().unwrap().starts_with("spawn hostapd "));
+        assert!(s.running("hostapd"));
+    }
+    #[test]
+    fn driver_waits_are_bounded_and_missing_wlan0_stops_ap_setup() {
+        let d = crate::mock::Fake::default();
+        let mut s = Services::default();
+        d.put(INI, "END\n");
+        d.put(WLAN_MODULES[2], "");
+        let cfg = WifiConfig {
+            passphrase: Some("wifi-test".into()),
+            ..Default::default()
+        };
+        let err = start(&d, &mut s, &cfg).unwrap_err();
+        assert!(err.to_string().contains("wlan0"));
+        let log = d.take();
+        assert_eq!(log.iter().filter(|cmd| *cmd == "delay 500ms").count(), 20);
+        assert_eq!(log[21], "insmod /lib/modules/wlan.ko country_code=CN");
+        assert_eq!(log.iter().filter(|cmd| *cmd == "delay 250ms").count(), 40);
+        assert!(!log.iter().any(|cmd| cmd.starts_with("iw ")));
+        assert!(!s.running("hostapd"));
+    }
+    #[test]
+    fn country_failures_do_not_block_an_existing_driver() {
+        let d = crate::mock::Fake::default();
+        let mut s = Services::default();
+        d.put(INI, "END\n");
+        d.put("/sys/module/wlan", "");
+        d.put("fail:ip", "");
+        d.put("fail:iw dev wlan0 set type managed", "");
+        d.put("fail:iw dev wlan0 set type __ap", "");
+        let cfg = WifiConfig {
+            passphrase: Some("wifi-test".into()),
+            ..Default::default()
+        };
+        start(&d, &mut s, &cfg).unwrap();
+        let log = d.take();
+        assert!(!log.iter().any(|cmd| cmd.starts_with("insmod ")));
+        assert!(log.iter().any(|cmd| cmd == "iw dev wlan0 set type __ap"));
+        assert!(s.running("hostapd"));
+    }
+    #[test]
+    fn status_falls_back_to_kernel_only_when_cli_is_unavailable() {
+        let d = crate::mock::Fake::default();
+        let mut ap = AccessPoint::default();
+        let cfg = WifiConfig::default();
+        d.put("/sys/class/net/wlan2/operstate", "up\n");
+        assert!(ap.status(&d, &cfg).enabled);
+        d.put(
+            "hostapd_cli -p /tmp/mu5250/hostapd -i wlan2 status",
+            "state=DISABLED\n",
+        );
+        assert!(!ap.status(&d, &cfg).enabled);
+        d.put("fail:hostapd_cli", "");
+        d.put(
+            "iw dev wlan2 station dump",
+            "Station 00:11:22:aa:bb:cc (on wlan2)\n\tsignal: -58 dBm\n",
+        );
+        let wifi = ap.status(&d, &cfg);
+        assert!(wifi.enabled);
+        assert_eq!(wifi.clients[0].rssi_dbm, Some(-58));
+        d.put("/sys/class/net/wlan2/operstate", "unknown\n");
+        d.put(
+            "iw dev wlan2 info",
+            "Interface wlan2\n\ttype AP\n\tssid MU5250\n",
+        );
+        assert!(ap.status(&d, &cfg).enabled);
+        d.put("iw dev wlan2 info", "type managed");
+        assert!(!ap.status(&d, &cfg).enabled);
+    }
+    #[test]
     fn radio_mount_and_txpower_wait_for_enabled() {
         let d = crate::mock::Fake::default();
         let mut s = Services::default();
         let mut ap = AccessPoint::default();
         d.put(INI, "TSOEnable=1\nEND\n");
+        d.put(WLAN0, "");
         d.put("iw reg get", "phy#0\ncountry CN:");
         d.put("/usr/sbin/hostapd", "");
         let cfg = WifiConfig {

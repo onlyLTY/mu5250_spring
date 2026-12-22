@@ -181,7 +181,7 @@ cat /tmp/.mu5250-boot-decision
 cat /sys/module/qcom_dload_mode/parameters/download_mode
 
 # 检查核心进程与内存释放效果
-ps | grep -E 'mu5250|hostapd|ipacm|dnsmasq|odhcpd|dropbear|adbd' | grep -v grep
+ps | grep -E 'mu5250|hostapd|ipacm|dnsmasq|dropbear|adbd' | grep -v grep
 ps | wc -l
 free -m
 
@@ -198,7 +198,7 @@ netstat -lntp 2>/dev/null || ss -lntp 2>/dev/null || cat /proc/net/tcp
   - `boot_fail_count=0`
 - [ ] `state/last_boot_status` 以 `HEALTHY ` 开头，且未生成错误回退报告。
 - [ ] `download_mode` 为 `0`（Sahara RAMDUMP 已关闭）。
-- [ ] 进程树精简，仅运行 `mu5250-boot`、`mu5250d`、`mu5250-ui`、`hostapd`、`ipacm`、`dnsmasq`、`odhcpd` 及保底 SSH，可用内存较原厂显著增加。
+- [ ] `mu5250-boot`、`mu5250d`、`mu5250-ui`、`dnsmasq` 和 SSH 运行正常。启用 Wi-Fi 时确认 `hostapd` 正在运行且热点已启用。`ipacm` 单独在 5.3 节验收。
 - [ ] `http://127.0.0.1/api/health` 返回 `{"mode":"takeover","ok":true}`。
 - [ ] **立即修改 Web 管理口令**：浏览器打开 `http://192.168.0.1/`，用初始口令 `mu5250` 登录后，进入 **「电源与系统」→「管理口令」** 修改为自定义强口令，验证旧会话被踢出且新口令可正常登录、`/data/mu5250_spring/state/admin_password` 权限为 `0600`。
 
@@ -214,6 +214,7 @@ ip -4 addr show dev rmnet_data0
 ip -6 addr show dev rmnet_data0
 ip -4 addr show dev br-lan
 ip -6 addr show dev br-lan
+grep -E '^enable-ra$|^dhcp-range=::|^dhcp-option=option6:' /tmp/mu5250/dnsmasq.conf
 ip -4 route show default
 ip -6 route show default
 
@@ -237,16 +238,22 @@ mu5250-ctl redial
 
 ```sh
 # [设备端] 检查 RAM bind mount 与 Wi-Fi 状态
-mount | grep -E 'WCNSS_qcom_cfg.ini|IPACM_cfg.xml|/etc/config/dhcp'
+mount | grep -E 'WCNSS_qcom_cfg.ini|IPACM_cfg.xml'
 grep -E 'gIPAConfig|TSOEnable' /etc/misc/wifi/WCNSS_qcom_cfg.ini
+ls -d /sys/module/cnss2 /sys/module/wlan /sys/class/net/wlan0
+cat /sys/class/net/wlan2/operstate
 iw dev wlan2 info
-hostapd_cli -p /tmp/mu5250/hostapd -i wlan2 status | grep -E 'state=|ssid|channel|ieee80211be'
+if command -v hostapd_cli >/dev/null; then
+  hostapd_cli -p /tmp/mu5250/hostapd -i wlan2 status | grep -E 'state=|ssid|channel|ieee80211be'
+fi
 ```
 
 - [ ] `WCNSS_qcom_cfg.ini` 已通过 RAM bind mount 生效，内容含 `gIPAConfig=0x6d` 与 `TSOEnable=0`。
 - [ ] `wlan2` 工作在 5 GHz（默认信道 149、EHT80），手机/电脑连接正常，Web UI「Wi-Fi 7 与终端」可实时看到在线客户端 IP、MAC 与信号强度。
 
 ### 5.3 IPAv5.5 硬件卸载（含 `libmu5250_ipacm_shim.so`）
+
+热点启用后检查硬件卸载。`ipacm` 退出时由内核继续转发，守护进程两次启动尝试至少间隔 15 秒，健康检查仍以核心服务为准。
 
 ```sh
 # [设备端] 确认 ipacm 已加载 shim 且核心 conntrack 参数到位
@@ -339,7 +346,7 @@ mu5250-ctl screen on
 # [设备端]
 /data/mu5250_spring/bin/mu5250-bootctl status
 head -n 30 /data/mu5250_spring/state/last_rollback_report.log
-mount | grep -E 'WCNSS_qcom_cfg.ini|IPACM_cfg.xml|/etc/config/dhcp' || echo "RAM mounts cleared"
+mount | grep -E 'WCNSS_qcom_cfg.ini|IPACM_cfg.xml' || echo "RAM mounts cleared"
 nft list table inet mu5250 2>/dev/null || echo "nft table mu5250 cleared"
 ```
 
