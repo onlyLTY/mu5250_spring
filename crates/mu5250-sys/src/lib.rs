@@ -2,3 +2,320 @@
 
 pub const DRM_DEVICE: &str = "/dev/dri/card0";
 pub const BACKLIGHT: &str = "/sys/class/leds/led:lcd/brightness";
+
+pub mod firewall;
+pub mod ipa;
+pub mod lan;
+pub mod net;
+pub mod power;
+pub mod proxy;
+pub mod wifi;
+
+use anyhow::{bail, Result};
+use std::time::Duration;
+
+/// 设备访问和子进程生命周期。测试替身可以只实现所需操作。
+pub trait Device: Send + Sync {
+    fn read(&self, _path: &str) -> Option<String> {
+        None
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.read(path).is_some()
+    }
+    fn list(&self, _path: &str) -> Vec<String> {
+        vec![]
+    }
+    fn write(&self, path: &str, _value: &str) -> Result<()> {
+        bail!("无法写入 {path}")
+    }
+    fn mkdir(&self, path: &str) -> Result<()> {
+        bail!("无法创建 {path}")
+    }
+    fn save(&self, path: &str, _data: &[u8]) -> Result<()> {
+        bail!("无法保存 {path}")
+    }
+    fn remove(&self, _path: &str) {}
+    fn run(&self, program: &str, _args: &[&str]) -> Result<String> {
+        bail!("无法运行 {program}")
+    }
+    fn spawn(
+        &self,
+        program: &str,
+        _args: &[&str],
+        _env: &[(&str, &str)],
+    ) -> Result<Box<dyn Process>> {
+        bail!("无法启动 {program}")
+    }
+    fn delay(&self, _duration: Duration) {}
+    fn country(&self, _iface: &str, _cc: &str) -> Result<()> {
+        bail!("驱动不支持国家码")
+    }
+    fn offloads(&self) {}
+    fn set(&self, path: &str, value: &str) -> Result<()> {
+        self.write(path, &format!("{value}\n"))
+    }
+    fn number(&self, path: &str) -> Option<i64> {
+        self.read(path)?.trim().parse().ok()
+    }
+}
+pub trait Process: Send {
+    fn running(&mut self) -> bool;
+    fn stop(&mut self);
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Linux;
+#[cfg(not(target_os = "linux"))]
+impl Device for Linux {}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use anyhow::{ensure, Context};
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::DirBuilderExt,
+        path::Path,
+        process::{Child, Command, Stdio},
+    };
+    struct Service(Child);
+    impl Process for Service {
+        fn running(&mut self) -> bool {
+            matches!(self.0.try_wait(), Ok(None))
+        }
+        fn stop(&mut self) {
+            if !self.running() {
+                return;
+            }
+            // The live, unreaped child owns this PID.
+            unsafe {
+                libc::kill(self.0.id() as i32, libc::SIGTERM);
+            }
+            for _ in 0..40 {
+                if !self.running() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    impl Drop for Service {
+        fn drop(&mut self) {
+            self.stop()
+        }
+    }
+    impl Device for Linux {
+        fn country(&self, iface: &str, cc: &str) -> Result<()> {
+            ipa::push_wifi_country_code(iface, cc)
+        }
+        fn offloads(&self) {
+            ipa::apply_offloads()
+        }
+        fn read(&self, path: &str) -> Option<String> {
+            fs::read_to_string(path).ok()
+        }
+        fn exists(&self, path: &str) -> bool {
+            Path::new(path).exists()
+        }
+        fn list(&self, path: &str) -> Vec<String> {
+            fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        }
+        fn write(&self, path: &str, value: &str) -> Result<()> {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .write_all(value.as_bytes())
+                .with_context(|| path.to_owned())
+        }
+        fn mkdir(&self, path: &str) -> Result<()> {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+            Ok(())
+        }
+        fn save(&self, path: &str, data: &[u8]) -> Result<()> {
+            let dir = Path::new(path).parent().context("缺少配置目录")?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(data)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(path)?;
+            Ok(())
+        }
+        fn remove(&self, path: &str) {
+            let _ = fs::remove_file(path);
+        }
+        fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+            let output = Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .with_context(|| program.to_string())?;
+            ensure!(
+                output.status.success(),
+                "{program} 执行失败 ({})，{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        fn spawn(
+            &self,
+            program: &str,
+            args: &[&str],
+            env: &[(&str, &str)],
+        ) -> Result<Box<dyn Process>> {
+            let child = Command::new(program)
+                .args(args)
+                .envs(env.iter().copied())
+                .stdin(Stdio::null())
+                .spawn()
+                .with_context(|| program.to_string())?;
+            Ok(Box::new(Service(child)))
+        }
+        fn delay(&self, duration: Duration) {
+            std::thread::sleep(duration)
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Services {
+    jobs: std::collections::BTreeMap<&'static str, Box<dyn Process>>,
+    mounts: Vec<&'static str>,
+}
+impl Services {
+    pub fn running(&mut self, name: &str) -> bool {
+        self.jobs.get_mut(name).is_some_and(|p| p.running())
+    }
+    pub fn stop(&mut self, name: &str) {
+        if let Some(mut p) = self.jobs.remove(name) {
+            p.stop()
+        }
+    }
+    pub fn start(
+        &mut self,
+        dev: &dyn Device,
+        name: &'static str,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<()> {
+        self.stop(name);
+        self.jobs.insert(name, dev.spawn(program, args, env)?);
+        Ok(())
+    }
+    pub fn bind(&mut self, dev: &dyn Device, source: &str, target: &'static str) -> Result<()> {
+        if !self.mounts.contains(&target) {
+            dev.run("mount", &["--bind", source, target])?;
+            self.mounts.push(target);
+        }
+        Ok(())
+    }
+    pub fn mounted(&self, target: &str) -> bool {
+        self.mounts.contains(&target)
+    }
+    pub fn shutdown(&mut self, dev: &dyn Device) {
+        for p in self.jobs.values_mut() {
+            p.stop()
+        }
+        self.jobs.clear();
+        for mount in self.mounts.drain(..).rev() {
+            let _ = dev.run("umount", &[mount]);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mock {
+    use super::*;
+    use std::{collections::HashMap, sync::Mutex};
+    #[derive(Default)]
+    pub struct Fake {
+        pub files: Mutex<HashMap<String, String>>,
+        pub log: Mutex<Vec<String>>,
+    }
+    impl Fake {
+        pub fn put(&self, path: &str, value: &str) {
+            self.files.lock().unwrap().insert(path.into(), value.into());
+        }
+        pub fn take(&self) -> Vec<String> {
+            std::mem::take(&mut self.log.lock().unwrap())
+        }
+    }
+    struct Job(bool);
+    impl Process for Job {
+        fn running(&mut self) -> bool {
+            self.0
+        }
+        fn stop(&mut self) {
+            self.0 = false;
+        }
+    }
+    impl Device for Fake {
+        fn mkdir(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn save(&self, path: &str, data: &[u8]) -> Result<()> {
+            self.put(path, std::str::from_utf8(data)?);
+            Ok(())
+        }
+        fn spawn(
+            &self,
+            program: &str,
+            args: &[&str],
+            env: &[(&str, &str)],
+        ) -> Result<Box<dyn Process>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("spawn {program} {args:?} {env:?}"));
+            Ok(Box::new(Job(true)))
+        }
+        fn read(&self, path: &str) -> Option<String> {
+            self.files.lock().unwrap().get(path).cloned()
+        }
+        fn write(&self, path: &str, value: &str) -> Result<()> {
+            self.log.lock().unwrap().push(format!(
+                "{}={}",
+                path.rsplit('/').next().unwrap(),
+                value.trim()
+            ));
+            self.put(path, value);
+            Ok(())
+        }
+        fn run(&self, p: &str, args: &[&str]) -> Result<String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", p, args.join(" ")));
+            if self.exists(&format!("fail:{p}")) {
+                bail!("simulated {p} failure")
+            }
+            Ok(self
+                .read(&format!("{} {}", p, args.join(" ")))
+                .unwrap_or_default())
+        }
+        fn list(&self, path: &str) -> Vec<String> {
+            self.files
+                .lock()
+                .unwrap()
+                .keys()
+                .filter_map(|p| {
+                    p.strip_prefix(&format!("{path}/"))?
+                        .split('/')
+                        .next()
+                        .map(str::to_owned)
+                })
+                .collect()
+        }
+    }
+}

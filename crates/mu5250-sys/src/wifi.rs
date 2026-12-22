@@ -1,0 +1,437 @@
+use crate::{Device, Services};
+use anyhow::{ensure, Context, Result};
+use mu5250_proto::{
+    config::{WifiBand, WifiBandwidth, WifiConfig},
+    telemetry::{WifiClient, WifiTelemetry},
+    SecretString,
+};
+use std::{fmt::Write, time::Duration};
+
+const INI: &str = "/etc/misc/wifi/WCNSS_qcom_cfg.ini";
+const RAM_INI: &str = "/tmp/mu5250/WCNSS_qcom_cfg.ini";
+const CONF: &str = "/tmp/mu5250/hostapd.conf";
+const CONTROL: &str = "/tmp/mu5250/hostapd";
+
+pub fn wcnss(text: &str) -> String {
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in text.lines() {
+        if matches!(
+            line.split('=').next().map(str::trim),
+            Some("gIPAConfig" | "TSOEnable")
+        ) {
+            continue;
+        }
+        if !inserted && line.trim() == "END" {
+            out.push_str("gIPAConfig=0x6d\nTSOEnable=0\n");
+            inserted = true
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    if !inserted {
+        out.push_str("gIPAConfig=0x6d\nTSOEnable=0\n")
+    }
+    out
+}
+pub fn prepare(d: &dyn Device, s: &mut Services) -> Result<()> {
+    if !s.mounted(INI) {
+        let base = d.read(INI).context("缺少 WCNSS 原厂配置")?;
+        d.save(RAM_INI, wcnss(&base).as_bytes())?;
+        s.bind(d, RAM_INI, INI)?;
+    }
+    Ok(())
+}
+
+fn interface(band: WifiBand) -> &'static str {
+    match band {
+        WifiBand::Ghz5 => "wlan2",
+        WifiBand::Ghz2_4 => "wlan0",
+    }
+}
+fn valid_mac(m: &str) -> bool {
+    m.len() == 17
+        && m.split(':')
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        && m != "00:00:00:00:00:00"
+}
+#[derive(Default, Debug)]
+pub struct Factory {
+    pub ssid: Option<String>,
+    pub key: Option<SecretString>,
+    pub mac: Option<String>,
+    pub country: Option<String>,
+}
+fn unquote(s: &str) -> &str {
+    s.trim().trim_matches(['\'', '"'])
+}
+impl Factory {
+    pub fn read(d: &dyn Device, band: WifiBand) -> Self {
+        let name = interface(band);
+        let mut f = Self::default();
+        let uci = d.read("/etc/config/wireless").unwrap_or_default();
+        let mut matching = false;
+        for line in uci.lines().map(str::trim) {
+            if let Some(section) = line.strip_prefix("config ") {
+                let iface = section.starts_with("wifi-iface ");
+                matching = iface
+                    && if band == WifiBand::Ghz5 {
+                        section.contains("main_5g")
+                    } else {
+                        section.contains("main_2g") || section.contains("main_2.4g")
+                    };
+            }
+            if let Some((k, v)) = line
+                .strip_prefix("option ")
+                .and_then(|s| s.split_once(char::is_whitespace))
+            {
+                let v = unquote(v);
+                if k == "country" && v.len() == 2 && v.bytes().all(|b| b.is_ascii_uppercase()) {
+                    f.country = Some(v.into())
+                }
+                if !matching {
+                    continue;
+                }
+                match k {
+                    "ssid" => f.ssid = Some(v.into()),
+                    "key" | "wpa_passphrase" if (8..=63).contains(&v.len()) => {
+                        f.key = Some(v.into())
+                    }
+                    "macaddr" if valid_mac(v) => f.mac = Some(v.into()),
+                    _ => {}
+                }
+            }
+        }
+        let vendor = d
+            .read(&format!("/data/vendor/wifi/hostapd-{name}.conf"))
+            .unwrap_or_default();
+        for (k, v) in vendor
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+        {
+            match k {
+                "ssid" if f.ssid.is_none() => f.ssid = Some(v.into()),
+                "wpa_passphrase" if f.key.is_none() => f.key = Some(v.into()),
+                "bssid" if f.mac.is_none() && valid_mac(v) => f.mac = Some(v.into()),
+                "country_code"
+                    if f.country.is_none()
+                        && v.len() == 2
+                        && v.bytes().all(|b| b.is_ascii_uppercase()) =>
+                {
+                    f.country = Some(v.into())
+                }
+                _ => {}
+            }
+        }
+        if f.mac.is_none() {
+            f.mac = d
+                .read(&format!("/sys/class/net/{name}/address"))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| valid_mac(s))
+        }
+        f
+    }
+    pub fn migrate(&self, cfg: &mut WifiConfig) {
+        if cfg.passphrase.is_none() {
+            if cfg.ssid == WifiConfig::default().ssid {
+                if let Some(s) = &self.ssid {
+                    cfg.ssid.clone_from(s)
+                }
+            }
+            cfg.passphrase = self.key.clone();
+        }
+    }
+}
+
+pub fn hostapd(cfg: &WifiConfig, cc: &str) -> Result<String> {
+    use WifiBandwidth::*;
+    cfg.validate()?;
+    ensure!(
+        cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_uppercase()),
+        "无效监管域"
+    );
+    let password = cfg
+        .passphrase
+        .as_ref()
+        .context("缺少 Wi-Fi 口令，请先设置或迁移原厂凭据")?
+        .expose();
+    let ch = cfg.channel;
+    let mut out=format!("interface={}\ndriver=nl80211\nbridge=br-lan\nctrl_interface={CONTROL}\nssid={}\nutf8_ssid=1\ncountry_code={cc}\nieee80211d=1\nchannel={ch}\nwmm_enabled=1\nauth_algs=1\ndtim_period=1\nsend_probe_response=0\nieee80211n=1\nieee80211ac=1\nieee80211ax=1\nieee80211be=1\n",interface(cfg.band),cfg.ssid);
+    let plus = if cfg.band == WifiBand::Ghz2_4 {
+        ensure!(ch <= if cc == "US" { 11 } else { 13 }, "信道超出监管域");
+        out.push_str("hw_mode=g\n");
+        ch < 7
+    } else {
+        let base = match ch {
+            36..=64 => 36,
+            100..=144 => 100,
+            149..=165 => 149,
+            _ => anyhow::bail!("无效的 5 GHz 信道"),
+        };
+        ensure!(
+            (ch - base).is_multiple_of(4) && (ch != 165 || cfg.bandwidth == Eht20),
+            "无效的 5 GHz 信道与带宽组合"
+        );
+        let (width, center) = match cfg.bandwidth {
+            Eht20 => (0, ch),
+            Eht40 => (0, base + ((ch - base) / 8) * 8 + 2),
+            Eht80 => (1, base + ((ch - base) / 16) * 16 + 6),
+            Eht160 => {
+                ensure!(
+                    matches!(ch,36..=64|100..=128),
+                    "EHT160 需要信道 36–64 或 100–128"
+                );
+                out.push_str("vht_capab=[VHT160][SHORT-GI-80][SHORT-GI-160]\n");
+                (2, base + 14)
+            }
+        };
+        out.push_str("hw_mode=a\nieee80211h=1\n");
+        for p in ["vht", "he", "eht"] {
+            writeln!(
+                out,
+                "{p}_oper_chwidth={width}\n{p}_oper_centr_freq_seg0_idx={center}"
+            )?;
+        }
+        (ch - base).is_multiple_of(8)
+    };
+    if cfg.bandwidth == Eht20 {
+        out.push_str("ht_capab=[SHORT-GI-20]\n")
+    } else {
+        writeln!(
+            out,
+            "ht_capab=[HT40{}][SHORT-GI-20][SHORT-GI-40]",
+            if plus { "+" } else { "-" }
+        )?
+    }
+    writeln!(out,"wpa=2\nwpa_key_mgmt=WPA-PSK SAE\nwpa_pairwise=CCMP\nrsn_pairwise=CCMP\nieee80211w=1\nsae_require_mfp=1\nsae_pwe=2\nbeacon_prot=0\nwps_cred_add_sae=1\nwpa_passphrase={password}")?;
+    Ok(out)
+}
+
+pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
+    if !cfg.enabled {
+        s.stop("hostapd");
+        return Ok(());
+    }
+    let factory = Factory::read(d, cfg.band);
+    let cc = factory.country.as_deref().unwrap_or("CN");
+    let conf = hostapd(cfg, cc)?;
+    prepare(d, s)?;
+    d.mkdir(CONTROL)?;
+    d.save(CONF, conf.as_bytes())?;
+    let iface = interface(cfg.band);
+    s.stop("hostapd");
+    let _ = d.run("iw", &["reg", "set", cc]);
+    let phy = d
+        .list("/sys/class/ieee80211")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "phy0".into());
+    let reg = d.run("iw", &["reg", "get"]).unwrap_or_default();
+    if !reg
+        .split("phy#")
+        .skip(1)
+        .any(|s| s.contains(&format!("country {cc}:")))
+    {
+        for action in ["down", "nomaster"] {
+            let _ = d.run("ip", &["link", "set", "dev", "wlan0", action]);
+        }
+        d.run("iw", &["dev", "wlan0", "set", "type", "managed"])?;
+        d.run("ip", &["link", "set", "dev", "wlan0", "up"])?;
+        let result = d.country("wlan0", cc);
+        d.delay(Duration::from_secs(1));
+        d.run("ip", &["link", "set", "dev", "wlan0", "down"])?;
+        d.run("iw", &["dev", "wlan0", "set", "type", "__ap"])?;
+        if let Err(e) = result {
+            tracing::warn!("COUNTRY: {e}")
+        }
+    }
+    if !d.exists(&format!("/sys/class/net/{iface}")) {
+        d.run(
+            "iw",
+            &["phy", &phy, "interface", "add", iface, "type", "__ap"],
+        )?;
+    }
+    for action in ["down", "nomaster"] {
+        let _ = d.run("ip", &["link", "set", "dev", iface, action]);
+    }
+    if let Some(mac) = factory.mac {
+        d.run("ip", &["link", "set", "dev", iface, "address", &mac])?;
+    }
+    d.run("iw", &["dev", iface, "set", "type", "__ap"])?;
+    d.remove(&format!("{CONTROL}/{iface}"));
+    let exe = if d.exists("/usr/sbin/hostapd") {
+        "/usr/sbin/hostapd"
+    } else {
+        "hostapd"
+    };
+    s.start(d, "hostapd", exe, &[CONF], &[])
+}
+pub fn clients(stations: &str, leases: &str, arp: &str) -> Vec<WifiClient> {
+    let mut result: Vec<WifiClient> = vec![];
+    for line in stations.lines().map(str::trim) {
+        if valid_mac(line) {
+            let mac = line.to_lowercase();
+            let lease = leases
+                .lines()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>())
+                .find(|f| f.len() >= 4 && f[1].eq_ignore_ascii_case(&mac));
+            let hostname = lease
+                .as_ref()
+                .map(|f| f[3])
+                .filter(|s| *s != "*")
+                .map(str::to_owned);
+            let ipv4 = arp
+                .lines()
+                .find_map(|s| {
+                    let a = s.split_whitespace().collect::<Vec<_>>();
+                    if a.len() >= 6
+                        && a[5] == "br-lan"
+                        && a[2] == "0x2"
+                        && a[3].eq_ignore_ascii_case(&mac)
+                    {
+                        a[0].parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| lease.as_ref()?.get(2)?.parse().ok());
+            result.push(WifiClient {
+                mac,
+                hostname,
+                ipv4,
+                rssi_dbm: None,
+                connected_secs: None,
+            });
+        } else if let Some(c) = result.last_mut() {
+            if let Some(s) = line.strip_prefix("signal=") {
+                c.rssi_dbm = s.parse().ok()
+            }
+            if let Some(s) = line.strip_prefix("connected_time=") {
+                c.connected_secs = s.parse().ok()
+            }
+        }
+    }
+    result
+}
+#[derive(Default)]
+pub struct AccessPoint {
+    powered: bool,
+}
+impl AccessPoint {
+    pub fn status(&mut self, d: &dyn Device, cfg: &WifiConfig) -> WifiTelemetry {
+        let iface = interface(cfg.band);
+        let cli = |cmd: &str| {
+            d.run("hostapd_cli", &["-p", CONTROL, "-i", iface, cmd])
+                .unwrap_or_default()
+        };
+        let enabled = cfg.enabled && cli("status").lines().any(|s| s == "state=ENABLED");
+        if !enabled {
+            self.powered = false;
+            return WifiTelemetry::default();
+        }
+        if !self.powered {
+            let _ = d.run("ip", &["link", "set", "dev", iface, "master", "br-lan"]);
+            self.powered = d
+                .run("iw", &["dev", iface, "set", "txpower", "fixed", "3000"])
+                .or_else(|_| d.run("iw", &["dev", iface, "set", "txpower", "limit", "3000"]))
+                .is_ok();
+            d.offloads();
+        }
+        let clients = clients(
+            &cli("all_sta"),
+            &d.read("/tmp/mu5250/dnsmasq.leases").unwrap_or_default(),
+            &d.read("/proc/net/arp").unwrap_or_default(),
+        );
+        WifiTelemetry {
+            enabled,
+            ssid: Some(cfg.ssid.clone()),
+            band: Some(cfg.band),
+            channel: Some(cfg.channel),
+            bandwidth: Some(cfg.bandwidth),
+            clients,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn factory_and_radio() {
+        let d = crate::mock::Fake::default();
+        d.put("/etc/config/wireless","config wifi-iface 'main_5g'\n option ssid '设备 5G'\n option macaddr 'ab:cd:ef:12:34:56'");
+        d.put(
+            "/data/vendor/wifi/hostapd-wlan2.conf",
+            "wpa_passphrase=wifi-test",
+        );
+        let mut c = WifiConfig::default();
+        let f = Factory::read(&d, c.band);
+        f.migrate(&mut c);
+        assert_eq!(f.mac.as_deref(), Some("ab:cd:ef:12:34:56"));
+        let text = hostapd(&c, "CN").unwrap();
+        for v in [
+            "ssid=设备 5G",
+            "bridge=br-lan",
+            "interface=wlan2",
+            "eht_oper_centr_freq_seg0_idx=155",
+            "wpa_key_mgmt=WPA-PSK SAE",
+            "beacon_prot=0",
+            "sae_require_mfp=1",
+        ] {
+            assert!(text.contains(v))
+        }
+        c.bandwidth = WifiBandwidth::Eht160;
+        assert!(hostapd(&c, "CN").is_err());
+        c.channel = 36;
+        assert!(hostapd(&c, "CN")
+            .unwrap()
+            .contains("eht_oper_centr_freq_seg0_idx=50"));
+        c.band = WifiBand::Ghz2_4;
+        c.channel = 11;
+        c.bandwidth = WifiBandwidth::Eht40;
+        assert!(hostapd(&c, "CN").unwrap().contains("HT40-"));
+        assert_eq!(
+            wcnss("x=1\ngIPAConfig=0\nTSOEnable=1\nEND\n"),
+            "x=1\ngIPAConfig=0x6d\nTSOEnable=0\nEND\n"
+        )
+    }
+    #[test]
+    fn radio_mount_and_txpower_wait_for_enabled() {
+        let d = crate::mock::Fake::default();
+        let mut s = Services::default();
+        let mut ap = AccessPoint::default();
+        d.put(INI, "TSOEnable=1\nEND\n");
+        d.put("iw reg get", "phy#0\ncountry CN:");
+        d.put("/usr/sbin/hostapd", "");
+        let cfg = WifiConfig {
+            passphrase: Some("wifi-test".into()),
+            ..Default::default()
+        };
+        start(&d, &mut s, &cfg).unwrap();
+        assert_eq!(d.read(INI).unwrap(), "TSOEnable=1\nEND\n");
+        assert!(d.read(RAM_INI).unwrap().contains("TSOEnable=0"));
+        assert!(!ap.status(&d, &cfg).enabled);
+        let before = d.take().join("\n");
+        assert!(before.contains("mount --bind") && before.contains("spawn /usr/sbin/hostapd"));
+        assert!(!before.contains("txpower"));
+        d.put(
+            "hostapd_cli -p /tmp/mu5250/hostapd -i wlan2 status",
+            "state=ENABLED\n",
+        );
+        assert!(ap.status(&d, &cfg).enabled);
+        assert!(d.take().join("\n").contains("set txpower fixed 3000"));
+        s.shutdown(&d);
+        assert_eq!(d.take(), [format!("umount {INI}")]);
+    }
+    #[test]
+    fn stations_are_authoritative() {
+        let list = clients(
+            "00:11:22:aa:bb:cc\nsignal=-49\nconnected_time=45",
+            "2 00:11:22:AA:BB:CC 10.0.0.1 test *",
+            "10.0.0.2 0x1 0x2 00:11:22:aa:bb:cc * br-lan",
+        );
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].rssi_dbm, Some(-49));
+        assert_eq!(list[0].hostname.as_deref(), Some("test"));
+        assert_eq!(list[0].ipv4.unwrap().to_string(), "10.0.0.2")
+    }
+}

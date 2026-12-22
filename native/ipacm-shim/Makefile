@@ -7,7 +7,7 @@ all: $(LIB)
 
 $(LIB): shim.c Makefile
 	mkdir -p "$(OUT_DIR)"
-	$(ZIG) cc -target aarch64-linux-musl -shared -fPIC -Oz -Wall -Wextra -Wl,-soname,$(@F) -o "$@" "$<"
+	$(ZIG) cc -target aarch64-linux-musl -shared -fPIC -Oz -Wall -Wextra -Werror -Wl,-soname,$(@F) -o "$@" "$<"
 
 clean:
 	rm -f "$(LIB)"

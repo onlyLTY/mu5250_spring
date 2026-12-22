@@ -1,0 +1,494 @@
+//! B31 电池策略、温区及插电响应调优。策略定时按系统运行时间计算，含休眠。
+use crate::{Device, Linux, BACKLIGHT};
+use anyhow::{ensure, Result};
+use mu5250_proto::{
+    config::ChargePolicy,
+    telemetry::{BatteryTelemetry, RunningMode, SystemTelemetry, ThermalTelemetry},
+};
+
+const LIMIT: &str = "/sys/class/power_supply/battery/charge_control_limit";
+const CHG: &str = "/sys/class/qcom-battery/restrict_chg";
+const CUR: &str = "/sys/class/qcom-battery/restrict_cur";
+const UI: &str = "/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode";
+const CUSTOMER: &str = "/sys/class/power/zte_power/battery_zte/customer_mode";
+const UDC: &str = "/sys/kernel/config/usb_gadget/g1/UDC";
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Usb {
+    pub online: bool,
+    pub otg: bool,
+    pub voltage_mv: Option<i64>,
+    pub current_ma: Option<i64>,
+}
+impl Usb {
+    pub fn read(d: &dyn Device) -> Self {
+        let voltage_mv = d
+            .number("/sys/class/power_supply/usb/voltage_now")
+            .map(|v| v / 1000);
+        let current_ma = d
+            .number("/sys/class/power_supply/usb/current_now")
+            .map(|v| (v / 1000).abs());
+        let active = |p: &str| d.number(p).is_some_and(|v| v > 0);
+        let online = voltage_mv >= Some(4000)
+            || active("/sys/class/power_supply/usb/online")
+            || active("/sys/class/power/zte_power/event_charger_connected")
+            || active("/sys/class/power/zte_power/charger_zte/present_mbb");
+        let otg = active("/sys/class/power/zte_power/event_otg_power_bank_status")
+            || active("/sys/class/power/zte_power/event_power_bank_status")
+            || d.read("/sys/class/typec/port0/power_role")
+                .is_some_and(|s| s.contains("[source]"))
+            || d.read("/sys/class/power_supply/usb/uevent")
+                .is_some_and(|s| s.contains("USB_OTG_MBB=1"));
+        Self {
+            online,
+            otg,
+            voltage_mv,
+            current_ma,
+        }
+    }
+    pub fn external(self) -> bool {
+        self.online && !self.otg
+    }
+}
+
+pub fn battery(d: &dyn Device, policy: Option<ChargePolicy>) -> BatteryTelemetry {
+    let num = |key: &str| d.number(&format!("/sys/class/power_supply/battery/{key}"));
+    let voltage_mv = num("voltage_now").and_then(|v| u32::try_from(v / 1000).ok());
+    let current_ma = num("current_now").and_then(|v| i32::try_from(v / 1000).ok());
+    let soh = d
+        .number("/sys/class/qcom-battery/soh")
+        .filter(|s| (1..=100).contains(s))
+        .or_else(|| {
+            let total = num("charge_full_design")?;
+            let now = num("charge_full")?;
+            (total > 0 && now > 0).then(|| (now * 100 / total).clamp(1, 100))
+        });
+    BatteryTelemetry {
+        level_percent: num("capacity")
+            .filter(|v| (0..=100).contains(v))
+            .map(|n| n as u8),
+        voltage_mv,
+        current_ma,
+        power_mw: voltage_mv
+            .zip(current_ma)
+            .map(|(v, i)| (v as i64 * i as i64 / 1000) as i32),
+        temperature_mc: num("temp").filter(|v| *v >= -400).map(|v| (v * 100) as i32),
+        soh_percent: soh.map(|n| n as u8),
+        policy: policy.or_else(|| {
+            Some(if d.number(CHG)? == 1 && d.number(CUR) == Some(0) {
+                ChargePolicy::Bypass
+            } else if d.number(CUSTOMER) == Some(2) {
+                ChargePolicy::Limited
+            } else {
+                ChargePolicy::Normal
+            })
+        }),
+    }
+}
+pub fn thermal(d: &dyn Device) -> ThermalTelemetry {
+    let mut t = ThermalTelemetry::default();
+    for zone in d.list("/sys/class/thermal") {
+        let Some(index) = zone
+            .strip_prefix("thermal_zone")
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let root = format!("/sys/class/thermal/{zone}");
+        let Some(v) = d.number(&format!("{root}/temp")).filter(|&v| v >= -40000) else {
+            continue;
+        };
+        let name = d
+            .read(&format!("{root}/type"))
+            .unwrap_or_default()
+            .to_lowercase();
+        let entry = if name.contains("cpuss") || (16..=19).contains(&index) {
+            &mut t.cpu_mc
+        } else if name.contains("mdmss") || name.contains("mdmq6") || matches!(index, 22 | 24..=26)
+        {
+            &mut t.modem_mc
+        } else if name.contains("batt") {
+            &mut t.battery_mc
+        } else if name.contains("pmic") || name.starts_with("pm") {
+            &mut t.pmic_mc
+        } else {
+            continue;
+        };
+        *entry = (*entry).max(Some(v as i32));
+    }
+    t
+}
+pub fn system(d: &dyn Device, boot_mode: RunningMode) -> SystemTelemetry {
+    let mem = d.read("/proc/meminfo").unwrap_or_default();
+    let kb = |name: &str| {
+        mem.lines().find_map(|l| {
+            l.strip_prefix(name)?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        })
+    };
+    let uptime_secs = d
+        .read("/proc/uptime")
+        .and_then(|s| s.split(['.', ' ']).next()?.parse().ok())
+        .unwrap_or_default();
+    let load_avg_x1000 = d.read("/proc/loadavg").and_then(|s| {
+        let mut f = s.split_whitespace();
+        let mut load = || Some((f.next()?.parse::<f64>().ok()? * 1000.).round() as u32);
+        Some([load()?, load()?, load()?])
+    });
+    SystemTelemetry {
+        boot_mode,
+        memory_total_bytes: kb("MemTotal:"),
+        memory_available_bytes: kb("MemAvailable:"),
+        uptime_secs,
+        load_avg_x1000,
+    }
+}
+
+#[derive(Default)]
+pub struct Charging {
+    last: Option<(ChargePolicy, u64)>,
+    external: bool,
+}
+impl Charging {
+    pub fn sync(
+        &mut self,
+        d: &dyn Device,
+        policy: ChargePolicy,
+        pct: Option<u8>,
+        external: bool,
+        now: u64,
+    ) -> Result<()> {
+        use ChargePolicy::*;
+        let plugged = external && !self.external;
+        self.external = external;
+        let chg = d.number(CHG);
+        let cur = d.number(CUR);
+        let ui = d.number(UI).unwrap_or_default();
+        let customer = d.number(CUSTOMER);
+        let limit = d.number(LIMIT).unwrap_or_default();
+        // B31 在 80% 时硬截止，79% 保持上次状态。高于 80% 交给 ZTE 受限策略放电。
+        let cutoff = match policy {
+            Bypass => true,
+            Normal => false,
+            Limited => {
+                external
+                    && (pct == Some(80)
+                        || pct == Some(79)
+                            && chg == Some(1)
+                            && self.last.is_some_and(|(p, _)| p == Limited))
+            }
+        };
+        let off = chg == Some(1) && cur == Some(0);
+        let drift = limit != 0
+            || ui != 0
+            || if cutoff {
+                !off
+            } else {
+                chg != Some(0) || cur.is_some_and(|n| n <= 0)
+            }
+            || customer.is_some_and(|v| v != if policy == Limited { 2 } else { 1 });
+        if let Some((old, time)) = self.last {
+            let elapsed = now.saturating_sub(time);
+            let renew = external && policy != Limited && elapsed >= 21600;
+            if policy == old && now >= time && !plugged && !renew && (!drift || elapsed < 5) {
+                return Ok(());
+            }
+        }
+        if limit != 0 {
+            d.set(LIMIT, "0")?
+        }
+        let apply_limits = || -> Result<()> {
+            if cutoff {
+                if policy == Bypass || cur != Some(0) {
+                    d.set(CUR, "0")?
+                }
+                if policy == Bypass || chg != Some(1) {
+                    d.set(CHG, "1")?
+                }
+            } else {
+                if chg != Some(0) {
+                    d.set(CHG, "0")?
+                }
+                if cur.unwrap_or_default() <= 0 {
+                    d.set(CUR, "1000000")?
+                }
+            }
+            Ok(())
+        };
+        if policy != Bypass {
+            apply_limits()?
+        }
+        if d.exists(UI) && (policy == Normal || ui != 0) {
+            if policy != Limited {
+                d.set(UI, "5")?
+            }
+            d.set(UI, "0")?;
+        }
+        if d.exists(CUSTOMER) && (policy != Limited || customer != Some(2)) {
+            for step in [
+                "2 960",
+                "1 1",
+                if policy == Limited { "2" } else { "2 35000" },
+            ] {
+                d.set(CUSTOMER, step)?
+            }
+        }
+        if policy == Bypass {
+            apply_limits()?
+        }
+        ensure!(
+            d.number(CHG) == Some(cutoff as i64)
+                && d.number(CUR)
+                    .is_some_and(|v| if cutoff { v == 0 } else { v > 0 })
+                && d.number(LIMIT).unwrap_or_default() == 0
+                && d.number(UI).unwrap_or_default() == 0,
+            "充电限制回读失败"
+        );
+        self.last = Some((policy, now));
+        Ok(())
+    }
+    pub fn active(&self) -> bool {
+        self.last.is_some()
+    }
+}
+/// 即使中间一个节点写入失败，也要尝试剩下所有复位操作。
+pub fn reset(d: &dyn Device) -> Result<()> {
+    let mut result = Ok(());
+    for (path, value) in [(CHG, "0"), (CUR, "1000000"), (LIMIT, "0"), (UI, "0")] {
+        if let Err(e) = d.set(path, value) {
+            result = Err(e)
+        }
+    }
+    result
+}
+pub fn reset_charging_for_shutdown() -> Result<()> {
+    reset(&Linux)
+}
+
+#[derive(Default)]
+pub struct Tuning {
+    fast: Option<bool>,
+    saved: Vec<(String, String)>,
+}
+impl Tuning {
+    fn change(&mut self, d: &dyn Device, path: &str, value: &str) {
+        if let Some(orig) = d.read(path) {
+            if !self.saved.iter().any(|(k, _)| k == path) {
+                self.saved.push((path.into(), orig))
+            }
+            let _ = d.set(path, value);
+        }
+    }
+    pub fn prepare(&mut self, d: &dyn Device) {
+        let _ = d.set("/sys/power/wake_unlock", "dummy_vote_for_reboot");
+        for line in d.read("/proc/interrupts").unwrap_or_default().lines() {
+            let Some((id, info)) = line.split_once(':') else {
+                continue;
+            };
+            let Ok(id) = id.trim().parse::<u32>() else {
+                continue;
+            };
+            let mask = if info.contains("gic_msm_pci_msi") {
+                "1"
+            } else {
+                match info.split_whitespace().last() {
+                    Some("gsi" | "ipa") => "4",
+                    Some("dwc3") => "2",
+                    _ => continue,
+                }
+            };
+            self.change(d, &format!("/proc/irq/{id}/smp_affinity"), mask);
+        }
+    }
+    pub fn sync(&mut self, d: &dyn Device, usb: Usb, cpu: Option<i32>) {
+        let fast = usb.external() && cpu.is_some_and(|v| v < 68000);
+        if self.fast == Some(fast) {
+            return;
+        }
+        self.fast = Some(fast);
+        self.change(
+            d,
+            "/proc/sys/kernel/sched_util_clamp_min_rt_default",
+            if fast { "1024" } else { "0" },
+        );
+        for core in 0..4 {
+            for state in 1..=2 {
+                self.change(
+                    d,
+                    &format!("/sys/devices/system/cpu/cpu{core}/cpuidle/state{state}/disable"),
+                    if fast { "1" } else { "0" },
+                );
+            }
+        }
+        self.change(
+            d,
+            "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
+            if fast { "1324800" } else { "691200" },
+        );
+    }
+    pub fn restore(&mut self, d: &dyn Device) {
+        for (p, v) in self.saved.drain(..).rev() {
+            let _ = d.write(&p, &v);
+        }
+        self.fast = None;
+    }
+}
+pub fn usb_bind(d: &dyn Device, enabled: bool) -> Result<()> {
+    if !enabled {
+        return d.set(UDC, "");
+    }
+    ensure!(!Usb::read(d).otg, "OTG 已开启");
+    if d.read(UDC).is_some_and(|s| !s.trim().is_empty()) {
+        return Ok(());
+    }
+    let controller = d
+        .list("/sys/class/udc")
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("未找到 USB 控制器"))?;
+    d.set(
+        "/sys/kernel/config/usb_gadget/g1/max_speed",
+        "super-speed-plus",
+    )?;
+    d.set("/sys/kernel/config/usb_gadget/g1/bcdUSB", "0x0210")?;
+    d.set(UDC, &controller)
+}
+pub fn brightness(d: &dyn Device, percent: u8) -> Result<()> {
+    ensure!(percent <= 100, "亮度超出范围");
+    let max = d
+        .number("/sys/class/leds/led:lcd/max_brightness")
+        .unwrap_or(255);
+    d.set(BACKLIGHT, &((max * percent as i64 + 50) / 100).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::Fake;
+    use ChargePolicy::*;
+    fn initial() -> Fake {
+        let d = Fake::default();
+        for (k, v) in [
+            (CHG, "0"),
+            (CUR, "1000000"),
+            (LIMIT, "1"),
+            (UI, "1"),
+            (CUSTOMER, "1"),
+        ] {
+            d.put(k, v)
+        }
+        d
+    }
+    #[test]
+    fn bypass_renewal_and_normal_shutdown() {
+        let d = initial();
+        let mut c = Charging::default();
+        c.sync(&d, Bypass, Some(61), true, 10).unwrap();
+        assert_eq!(
+            d.take(),
+            [
+                "charge_control_limit=0",
+                "ui_chg_policy_mode=5",
+                "ui_chg_policy_mode=0",
+                "customer_mode=2 960",
+                "customer_mode=1 1",
+                "customer_mode=2 35000",
+                "restrict_cur=0",
+                "restrict_chg=1"
+            ]
+        );
+        d.put(CUSTOMER, "1");
+        c.sync(&d, Bypass, None, true, 21609).unwrap();
+        assert!(d.take().is_empty());
+        c.sync(&d, Bypass, None, true, 21610).unwrap();
+        assert_eq!(d.take().len(), 5);
+        c.sync(&d, Normal, None, true, 21611).unwrap();
+        assert_eq!(
+            d.take(),
+            [
+                "restrict_chg=0",
+                "restrict_cur=1000000",
+                "ui_chg_policy_mode=5",
+                "ui_chg_policy_mode=0",
+                "customer_mode=2 960",
+                "customer_mode=1 1",
+                "customer_mode=2 35000"
+            ]
+        );
+        reset(&d).unwrap();
+        assert_eq!(
+            d.take(),
+            [
+                "restrict_chg=0",
+                "restrict_cur=1000000",
+                "charge_control_limit=0",
+                "ui_chg_policy_mode=0"
+            ]
+        );
+    }
+    #[test]
+    fn limited_hysteresis() {
+        let d = initial();
+        let mut c = Charging::default();
+        c.sync(&d, Limited, Some(80), true, 0).unwrap();
+        assert_eq!(
+            d.take(),
+            [
+                "charge_control_limit=0",
+                "restrict_cur=0",
+                "restrict_chg=1",
+                "ui_chg_policy_mode=0",
+                "customer_mode=2 960",
+                "customer_mode=1 1",
+                "customer_mode=2"
+            ]
+        );
+        c.sync(&d, Limited, Some(79), true, 6).unwrap();
+        assert!(d.take().is_empty());
+        c.sync(&d, Limited, Some(78), true, 12).unwrap();
+        assert_eq!(d.take(), ["restrict_chg=0", "restrict_cur=1000000"]);
+    }
+    #[test]
+    fn filter_and_power_sign() {
+        let d = Fake::default();
+        for (i, temp) in [
+            (16, "-40001"),
+            (17, "-40000"),
+            (22, "-99999"),
+            (24, "42123"),
+            (25, "48000"),
+        ] {
+            d.put(&format!("/sys/class/thermal/thermal_zone{i}/temp"), temp);
+        }
+        let t = thermal(&d);
+        assert_eq!(
+            (t.cpu_mc, t.modem_mc, t.pmic_mc),
+            (Some(-40000), Some(48000), None)
+        );
+        d.put("/sys/class/power_supply/battery/current_now", "-1200000");
+        d.put("/sys/class/power_supply/battery/voltage_now", "4110000");
+        assert_eq!(battery(&d, None).power_mw, Some(-4932));
+    }
+    #[test]
+    fn otg_and_hot_cpu_restore() {
+        let d = Fake::default();
+        let p = "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq";
+        d.put(p, "691200");
+        let mut t = Tuning::default();
+        let mut usb = Usb {
+            online: true,
+            ..Default::default()
+        };
+        t.sync(&d, usb, Some(67999));
+        assert_eq!(d.number(p), Some(1324800));
+        t.sync(&d, usb, Some(68000));
+        assert_eq!(d.number(p), Some(691200));
+        usb.otg = true;
+        t.sync(&d, usb, Some(50000));
+        assert_eq!(d.number(p), Some(691200));
+    }
+}

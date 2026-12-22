@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>MU5250 Spring · 5G 控制台</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b1220'/%3E%3Cpath d='M16 44V34M26 44V26M36 44V18M46 44V12' stroke='%2322d3ee' stroke-width='6' stroke-linecap='round'/%3E%3Ccircle cx='46' cy='12' r='4' fill='%2310b981'/%3E%3C/svg%3E">
+<link rel="manifest" href="data:application/manifest+json,%7B%22name%22%3A%22MU5250%20Spring%22%2C%22short_name%22%3A%22MU5250%22%2C%22start_url%22%3A%22/%22%2C%22display%22%3A%22standalone%22%2C%22background_color%22%3A%22%230b1220%22%2C%22theme_color%22%3A%22%230b1220%22%7D">
+<style>
+:root{--bg:#0b1220;--c:rgba(15,26,44,.82);--s:rgba(7,13,24,.58);--ln:rgba(148,163,184,.16);--ln2:rgba(148,163,184,.36);--tx:#f1f5f9;--mu:#94a3b8;--dm:#64748b;--cy:#22d3ee;--cyb:rgba(34,211,238,.14);--ok:#10b981;--okb:rgba(16,185,129,.15);--wn:#f59e0b;--wnb:rgba(245,158,11,.15);--bd:#ef4444;--bdb:rgba(239,68,68,.15);--nav:228px;--top:56px;--bot:64px;--mn:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--tx);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Noto Sans SC",sans-serif;color-scheme:dark}
+body{background-image:radial-gradient(60% 45% at 12% 0%,rgba(34,211,238,.11),transparent 65%),radial-gradient(50% 40% at 92% 8%,rgba(16,185,129,.08),transparent 60%),linear-gradient(180deg,#0b1220,#070c16);background-attachment:fixed}
+button,input,select,textarea{font:inherit;color:var(--tx);outline:none}
+.mn{font-family:var(--mn);font-variant-numeric:tabular-nums}.su{font-size:12px;color:var(--mu)}.st{display:flex;flex-direction:column;gap:9px}.ptr{cursor:pointer}.m6{margin-bottom:6px}.m1{margin-bottom:12px}
+.sb-bar,.tb,.cd,.ts,.bnav{backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
+.sb,.mt,.ca,.sk,.cw,.cc,.sc,.pc,.sm-i,.si{background:var(--s);border:1px solid var(--ln);border-radius:12px}
+.sh{display:flex;min-height:100vh}
+.sb-bar{position:fixed;inset:0 auto 0 0;width:var(--nav);z-index:30;background:rgba(8,14,26,.9);border-right:1px solid var(--ln);display:flex;flex-direction:column;padding:16px 12px 14px}
+.br{display:flex;align-items:center;gap:10px;padding:4px 8px 14px;border-bottom:1px solid var(--ln);margin-bottom:10px}
+.bm,.mb{border-radius:10px;flex-shrink:0;display:grid;place-items:center;background:linear-gradient(135deg,rgba(34,211,238,.25),rgba(16,185,129,.18));border:1px solid rgba(34,211,238,.4);color:var(--cy)}
+.bm{width:34px;height:34px}.mb{display:none;width:28px;height:28px;border-radius:8px}
+.bn{font-weight:700;font-size:15px;line-height:1.15}.bs{font-size:11px;color:var(--mu)}
+.nl{display:flex;flex-direction:column;gap:4px;flex:1;overflow-y:auto}
+.nb{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;border-radius:11px;border:1px solid transparent;background:none;color:var(--mu);cursor:pointer;transition:.15s;text-align:left;font-weight:500}
+.nb svg,.bb svg,.ct svg,.btn svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.nb svg{width:18px;height:18px}.nb:hover{color:var(--tx);background:rgba(148,163,184,.08)}.nb.on{color:var(--cy);background:var(--cyb);border-color:rgba(34,211,238,.32)}
+.bdg{margin-left:auto;font:600 11px var(--mn);padding:1px 7px;border-radius:99px;background:rgba(148,163,184,.16);display:none}.bdg.on{display:inline-block}.bdg.wn{background:var(--wnb);color:var(--wn)}
+.sf{margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(15,26,44,.75);border:1px solid var(--ln);font-size:12px;color:var(--mu);display:flex;flex-direction:column;gap:4px}
+.sf>div,.rw.bw{display:flex;justify-content:space-between;align-items:center;gap:6px}
+.ws{flex:1;margin-left:var(--nav);display:flex;flex-direction:column;min-width:0}
+.tb{position:sticky;top:0;z-index:25;height:var(--top);padding:0 18px;background:rgba(11,18,32,.8);border-bottom:1px solid var(--ln);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.tl,.tr,.rw{display:flex;align-items:center;gap:8px}.tl{min-width:0}.tr{flex-shrink:0}.rw{flex-wrap:wrap}
+.pt{font-size:16px;font-weight:700;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pl,.tg{display:inline-flex;align-items:center;gap:5px;font-weight:600;border:1px solid transparent;white-space:nowrap}
+.pl{padding:5px 10px;border-radius:99px;font-size:12px;border-color:var(--ln);background:rgba(15,26,44,.85)}.tg{padding:2px 8px;border-radius:7px;font-size:11px;background:rgba(148,163,184,.14)}
+.ok{color:var(--ok);background:var(--okb);border-color:rgba(16,185,129,.35)}.wn{color:var(--wn);background:var(--wnb);border-color:rgba(245,158,11,.35)}
+.bd{color:var(--bd);background:var(--bdb);border-color:rgba(239,68,68,.35)}.cy{color:var(--cy);background:var(--cyb);border-color:rgba(34,211,238,.35)}
+.dt{width:7px;height:7px;border-radius:50%;background:currentColor;flex-shrink:0}.dt.p{animation:pu 2s infinite}
+@keyframes pu{0%{box-shadow:0 0 0 0 rgba(16,185,129,.6)}70%{box-shadow:0 0 0 7px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
+.ctw{padding:18px 20px 32px;max-width:1280px;width:100%;margin:0 auto}.pv{display:none;flex-direction:column;gap:14px}.pv.on{display:flex}
+.gr{display:grid;gap:14px;grid-template-columns:repeat(12,minmax(0,1fr))}
+.c12{grid-column:span 12}.c8{grid-column:span 8}.c7{grid-column:span 7}.c6{grid-column:span 6}.c5{grid-column:span 5}.c4{grid-column:span 4}
+.cd{background:var(--c);border:1px solid var(--ln);border-radius:16px;padding:16px 18px;min-width:0;box-shadow:0 8px 30px rgba(0,0,0,.22)}
+.ch{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:13px;flex-wrap:wrap}
+.ct{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:700;margin:0}.ct svg{width:17px;height:17px;color:var(--cy)}
+.hs{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.sb{padding:11px 12px;min-width:0}.sl{font-size:11px;color:var(--mu);display:block;margin-bottom:3px}
+.sv{font-size:16px;font-weight:700;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sv.lg{font-size:25px;line-height:1.15}
+.ss{font-size:11px;color:var(--dm);margin-top:2px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}.mt{padding:10px 12px}
+.bt{height:6px;border-radius:99px;background:rgba(148,163,184,.16);overflow:hidden}
+.bf{height:100%;border-radius:99px;transition:width .35s,background .35s;background:var(--cy)}.bf.ok{background:var(--ok)}.bf.wn{background:var(--wn)}.bf.bd{background:var(--bd)}
+.ca{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:9px 12px;font-size:12px}
+.sp{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:10px}.sk{padding:11px 14px}.sk.dl{border-left:3px solid var(--cy)}.sk.ul{border-left:3px solid var(--ok)}
+.cw{position:relative;height:146px;overflow:hidden;padding:8px}.cw svg{width:100%;height:100%;display:block}
+.cp{position:absolute;top:7px;right:10px;font:11px var(--mn);color:var(--dm);pointer-events:none}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 14px;border-radius:10px;border:1px solid var(--ln);background:rgba(30,41,59,.72);color:var(--tx);font-weight:600;font-size:13px;cursor:pointer;transition:.15s;white-space:nowrap;text-decoration:none}
+.btn svg{width:15px;height:15px}.btn:hover:not(:disabled){border-color:var(--ln2);background:rgba(51,65,85,.78)}.btn:active:not(:disabled){transform:scale(.98)}.btn:disabled{opacity:.48;cursor:not-allowed}
+.btn.sm{padding:5px 10px;font-size:12px;border-radius:8px}.btn.xs{padding:3px 8px;font-size:11px;border-radius:7px}
+.btn.pri{background:linear-gradient(135deg,#06b6d4,#22d3ee);color:#04131c;border-color:transparent}.btn.pri:hover:not(:disabled){filter:brightness(1.08)}
+.btn.gh{background:none;border-color:transparent;color:var(--mu)}.btn.gh:hover:not(:disabled){background:rgba(148,163,184,.1);color:var(--tx)}
+.fd{display:flex;flex-direction:column;gap:5px;min-width:0}.fd label{font-size:12px;color:var(--mu);font-weight:500}
+.in,.se,.ta{width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--ln);background:rgba(7,13,24,.78);transition:border-color .15s;min-width:0}
+.in:focus,.se:focus,.ta:focus{border-color:var(--cy);box-shadow:0 0 0 3px rgba(34,211,238,.12)}.ta{resize:vertical;min-height:70px}
+.fg{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.ig{display:flex;gap:6px}.ig .in{flex:1}
+.sw{position:relative;width:44px;height:24px;border-radius:99px;background:rgba(148,163,184,.28);border:1px solid var(--ln);transition:.2s;flex-shrink:0;cursor:pointer}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .2s;box-shadow:0 2px 5px rgba(0,0,0,.35)}
+.sw.on{background:var(--ok);border-color:var(--ok)}.sw.on::after{transform:translateX(20px)}
+.cg{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
+.cc{display:flex;flex-direction:column;gap:4px;padding:12px 14px;text-align:left;cursor:pointer;transition:.15s}
+.cc:hover{border-color:var(--ln2);background:rgba(15,26,44,.9)}.cc.on{border-color:var(--cy);background:var(--cyb);box-shadow:inset 0 0 0 1px rgba(34,211,238,.25)}
+.cc b{font-size:14px}.cc span{font-size:12px;color:var(--mu);line-height:1.4}
+.cps{display:flex;flex-wrap:wrap;gap:7px;margin-top:4px}
+.cpb{padding:6px 11px;border-radius:9px;border:1px solid var(--ln);background:var(--s);color:var(--mu);font:600 12px var(--mn);cursor:pointer;transition:.13s}
+.cpb:hover{color:var(--tx);border-color:var(--ln2)}.cpb.on{color:#04131c;background:var(--cy);border-color:var(--cy)}.cpb.lte.on{background:var(--ok);border-color:var(--ok);color:#031b12}
+.sg{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.sc{padding:14px 16px;display:flex;flex-direction:column;gap:10px}.sc.on{border-color:rgba(16,185,129,.55);background:linear-gradient(180deg,rgba(16,185,129,.08),rgba(7,13,24,.62))}.sc.vw{box-shadow:0 0 0 1px var(--cy)}
+.pc{padding:14px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}.pc.on{border-color:rgba(16,185,129,.55);background:linear-gradient(90deg,rgba(16,185,129,.12),rgba(7,13,24,.58))}
+.eid{font:14px var(--mn);letter-spacing:.7px;padding:10px 12px;border-radius:10px;background:rgba(7,13,24,.7);border:1px solid var(--ln);word-break:break-all}
+.stp{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin-top:8px}.si{padding:7px 5px;border-radius:9px;text-align:center;font-size:11px;color:var(--dm)}
+.si.dn{color:var(--ok);border-color:rgba(16,185,129,.45);background:var(--okb)}.si.on{color:var(--cy);border-color:var(--cy);background:var(--cyb);font-weight:700}
+.tw{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:10px;text-align:left;border-bottom:1px solid var(--ln);white-space:nowrap}th{font-size:11px;color:var(--mu);font-weight:600}tr:last-child td{border-bottom:none}
+.em{padding:22px 14px;text-align:center;color:var(--dm);font-size:13px;border:1px dashed var(--ln);border-radius:12px}
+.sm-i{padding:12px 14px;display:flex;flex-direction:column;gap:6px}.sm-t{font-size:13px;white-space:pre-wrap;word-break:break-word;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:8px;border-radius:99px;background:rgba(148,163,184,.22);cursor:pointer}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:var(--cy);border:2px solid #04131c;box-shadow:0 0 10px rgba(34,211,238,.55)}
+.seg{display:inline-flex;padding:3px;border-radius:11px;background:rgba(7,13,24,.7);border:1px solid var(--ln);gap:3px}
+.seg button{padding:6px 12px;border:none;border-radius:8px;background:none;color:var(--mu);font-size:12px;font-weight:600;cursor:pointer}.seg button.on{background:var(--cyb);color:var(--cy)}
+.tsw{position:fixed;top:64px;right:14px;z-index:60;display:flex;flex-direction:column;gap:8px;max-width:min(380px,calc(100vw - 28px));pointer-events:none}
+.ts{pointer-events:auto;padding:10px 13px;border-radius:12px;background:rgba(15,26,44,.95);border:1px solid var(--ln);box-shadow:0 12px 30px rgba(0,0,0,.45);display:flex;align-items:flex-start;gap:8px;font-size:13px;animation:fi .18s}
+.ts.ok{border-color:rgba(16,185,129,.55)}.ts.bd{border-color:rgba(239,68,68,.55)}.ts.wn{border-color:rgba(245,158,11,.55)}
+@keyframes fi{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+.mm{position:fixed;inset:0;z-index:70;background:rgba(4,9,18,.74);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px}.mm.on{display:flex}
+.md{width:100%;max-width:440px;background:#101c30;border:1px solid rgba(148,163,184,.24);border-radius:18px;padding:20px;box-shadow:0 24px 60px rgba(0,0,0,.6);display:flex;flex-direction:column;gap:14px}
+.mbd{font-size:13px;color:var(--mu);white-space:pre-wrap;word-break:break-word;max-height:55vh;overflow-y:auto}
+.bnav{display:none;position:fixed;inset:auto 0 0 0;z-index:35;height:calc(var(--bot) + env(safe-area-inset-bottom,0px));padding:4px 4px env(safe-area-inset-bottom,0px);background:rgba(8,14,26,.93);border-top:1px solid var(--ln);overflow-x:auto;scrollbar-width:none}.bnav::-webkit-scrollbar{display:none}
+.bb{flex:1 0 52px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;border:none;background:none;color:var(--dm);font-size:10px;font-weight:600;cursor:pointer;padding:4px 2px;position:relative}
+.bb svg{width:20px;height:20px}.bb.on{color:var(--cy)}.bb.on::before{content:"";position:absolute;top:0;width:24px;height:2.5px;border-radius:99px;background:var(--cy)}
+pre.rj{margin:10px 0 0;padding:12px;border-radius:10px;background:rgba(7,13,24,.75);border:1px solid var(--ln);font:12px/1.5 var(--mn);color:var(--mu);max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+details summary{cursor:pointer;color:var(--cy);font-size:13px;font-weight:600;user-select:none}
+@media(max-width:900px){.sb-bar{display:none}.ws{margin-left:0}.mb{display:grid}.bnav{display:flex}.ctw{padding:14px 12px calc(var(--bot) + 20px + env(safe-area-inset-bottom,0px))}.tb{padding:0 12px}.c8,.c7,.c6,.c5,.c4{grid-column:span 12}.mg{grid-template-columns:1fr}.stp{grid-template-columns:repeat(2,minmax(0,1fr))}.hsm{display:none}}
+</style>
+</head>
+<body>
+<div class="sh">
+<aside class="sb-bar" aria-label="主导航">
+<div class="br"><div class="bm" data-i="signal"></div><div><div class="bn">MU5250 Spring</div><div class="bs">5G Wi-Fi 7 控制台</div></div></div>
+<nav class="nl" id="sideNav"></nav>
+<div class="sf">
+<div><span>在线时长</span><span class="mn" id="sUp">—</span></div>
+<div><span>核心温度</span><span class="mn" id="sTmp">—</span></div>
+<div><span>当前电量</span><span class="mn" id="sBat">—</span></div>
+</div>
+</aside>
+<div class="ws">
+<header class="tb">
+<div class="tl"><div class="mb" data-i="signal"></div><h1 class="pt" id="pTitle">概览仪表盘</h1></div>
+<div class="tr">
+<span class="pl" id="wsB"><span class="dt" id="wsD"></span><span id="wsT">连接中</span></span>
+<span class="pl cy" id="mdB">Stock</span>
+<button class="btn pri sm" id="qRedial" type="button" data-i="redial"><span><span class="hsm">一键</span>重拨 5G</span></button>
+</div>
+</header>
+<main class="ctw">
+<section class="pv on" id="v-overview"><div class="gr">
+<div class="cd c7">
+<div class="ch"><h2 class="ct" data-i="signal">蜂窝信号与载波聚合</h2><div class="rw"><span class="tg cy" id="oRat">离线</span><span class="tg" id="oSlot">卡槽 —</span></div></div>
+<div class="hs">
+<div class="sb"><span class="sl">运营商 / 状态</span><span class="sv" id="oCar">未连接</span><span class="ss" id="oProf">无激活 Profile</span></div>
+<div class="sb"><span class="sl">主载波频段 / 带宽</span><span class="sv mn" id="oBnd">—</span><span class="ss mn" id="oPci">PCI — · ARFCN —</span></div>
+<div class="sb"><span class="sl">WAN IP（点击复制）</span><span class="sv mn ptr" id="oV4" style="font-size:14px">—</span><span class="ss mn ptr" id="oV6">IPv6 —</span></div>
+</div>
+<div class="mg">
+<div class="mt"><div class="rw bw m6"><span class="su">RSRP</span><strong class="mn" id="oRsrp">—</strong></div><div class="bt"><div class="bf" id="oRsrpB"></div></div></div>
+<div class="mt"><div class="rw bw m6"><span class="su">RSRQ</span><strong class="mn" id="oRsrq">—</strong></div><div class="bt"><div class="bf" id="oRsrqB"></div></div></div>
+<div class="mt"><div class="rw bw m6"><span class="su">SINR</span><strong class="mn" id="oSinr">—</strong></div><div class="bt"><div class="bf" id="oSinrB"></div></div></div>
+</div>
+<div class="st" id="oCa" style="margin-top:12px"></div>
+</div>
+<div class="cd c5">
+<div class="ch"><h2 class="ct" data-i="speed">实时速率（60s）</h2><span class="su mn" id="oTot">累计 ↓0B ↑0B</span></div>
+<div class="sp">
+<div class="sk dl"><span class="sl">下行速率</span><span class="sv lg mn" id="oDl">0.00</span><span class="ss mn" id="oDlU">Mbps</span></div>
+<div class="sk ul"><span class="sl">上行速率</span><span class="sv lg mn" id="oUl">0.00</span><span class="ss mn" id="oUlU">Mbps</span></div>
+</div>
+<div class="cw"><span class="cp" id="cPeak">量程 1 Mbps</span><svg viewBox="0 0 360 120" preserveAspectRatio="none" aria-label="60秒速率曲线"><defs><linearGradient id="gD" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22d3ee" stop-opacity=".35"/><stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/></linearGradient><linearGradient id="gU" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#10b981" stop-opacity=".28"/><stop offset="100%" stop-color="#10b981" stop-opacity="0"/></linearGradient></defs><g stroke="rgba(148,163,184,.12)" stroke-width="1"><line x1="0" y1="30" x2="360" y2="30"/><line x1="0" y1="60" x2="360" y2="60"/><line x1="0" y1="90" x2="360" y2="90"/></g><path id="dlA" fill="url(#gD)"/><path id="dlL" fill="none" stroke="#22d3ee" stroke-width="2"/><path id="ulA" fill="url(#gU)"/><path id="ulL" fill="none" stroke="#10b981" stroke-width="1.8"/></svg></div>
+</div>
+<div class="cd c4">
+<div class="ch"><h2 class="ct" data-i="bat">电池与电源</h2><span class="tg ok" id="oPol">—</span></div>
+<div class="rw bw" style="margin-bottom:8px"><strong class="sv lg mn" id="oBat">—</strong><span class="tg" id="oFlw">—</span></div>
+<div class="bt" style="height:8px;margin-bottom:12px"><div class="bf ok" id="oBatB"></div></div>
+<div class="hs g2">
+<div class="sb"><span class="sl">电压</span><span class="sv mn" id="oVlt">—</span></div>
+<div class="sb"><span class="sl">电流</span><span class="sv mn" id="oCur">—</span></div>
+<div class="sb"><span class="sl">功率</span><span class="sv mn" id="oPwr">—</span></div>
+<div class="sb"><span class="sl">健康度 SOH</span><span class="sv mn" id="oSoh">—</span></div>
+</div>
+</div>
+<div class="cd c4"><div class="ch"><h2 class="ct" data-i="therm">温区监控</h2><span class="su">最高采样</span></div><div class="st" id="oThm"></div></div>
+<div class="cd c4">
+<div class="ch"><h2 class="ct" data-i="cpu">系统状态</h2><span class="tg" id="oSysM">—</span></div>
+<div class="st">
+<div class="sb"><div class="rw bw"><span class="sl">内存占用</span><span class="mn su" id="oMem">—</span></div><div class="bt" style="margin-top:6px"><div class="bf" id="oMemB"></div></div></div>
+<div class="sb"><span class="sl">系统负载（1m / 5m / 15m）</span><span class="sv mn" id="oLd" style="font-size:15px">—</span></div>
+<div class="sb"><span class="sl">持续运行时长</span><span class="sv mn" id="oUp" style="font-size:15px">—</span></div>
+</div>
+</div>
+</div></section>
+
+<section class="pv" id="v-modem"><div class="gr">
+<div class="cd c12"><div class="ch"><h2 class="ct" data-i="bolt">5G 断流急救与制式切换</h2><button class="btn pri" id="mRedial" type="button">一键重拨 5G</button></div><div class="cg" id="nmGrid"></div></div>
+<div class="cd c8">
+<div class="ch"><h2 class="ct" data-i="lock">地铁高频预设与基带锁频</h2><span class="su mn" id="lockInf">未锁定（全频段）</span></div>
+<div class="rw" style="margin-bottom:12px"><button class="btn ok sm" id="pUnlk" type="button">全部解锁</button><button class="btn sm" id="pFast" type="button">仅 n78 + n41 高速</button><button class="btn sm" id="pNoN1" type="button">避开 n1 窄带</button></div>
+<div class="st">
+<div class="fd"><label>5G NR 频段（点击多选）</label><div class="cps" id="nrC"></div></div>
+<div class="fd"><label>4G LTE 频段（点击多选）</label><div class="cps" id="lteC"></div></div>
+<div class="fg"><div class="fd"><label for="exNr">其他 NR（逗号分隔）</label><input class="in mn" id="exNr" placeholder="如 7,258"></div><div class="fd"><label for="exLte">其他 LTE（逗号分隔）</label><input class="in mn" id="exLte" placeholder="如 2,12"></div></div>
+<div class="rw"><button class="btn pri" id="apBnd" type="button">应用所选锁频</button><button class="btn" id="clBnd" type="button">解除全部锁频</button></div>
+</div>
+</div>
+<div class="cd c4">
+<div class="ch"><h2 class="ct" data-i="globe">APN 与漫游</h2><span class="su">经配置保存</span></div>
+<form id="apnF" class="st">
+<div class="fd"><label for="apnI">自定义 APN（留空自动协商）</label><input class="in mn" id="apnI" maxlength="64" placeholder="cmnet / 3gnet / ctnet"></div>
+<div class="rw bw"><div><div style="font-weight:600;font-size:13px">允许数据漫游</div><div class="su">跨境或异网漫游时开启</div></div><button type="button" class="sw" id="roamSw" role="switch" aria-checked="false" aria-label="数据漫游"></button></div>
+<button class="btn pri" type="submit">保存 APN 与漫游设置</button>
+</form>
+</div>
+</div></section>
+
+<section class="pv" id="v-esim">
+<div class="cd">
+<div class="ch" style="margin-bottom:10px"><h2 class="ct" data-i="sim">双卡槽状态与切换</h2><div class="rw"><div class="seg" id="esTabs"><button type="button" data-slot="1" class="on">Slot 1 · 外插</button><button type="button" data-slot="2">Slot 2 · 内置</button></div><button class="btn sm" id="esRef" type="button">刷新全部</button></div></div>
+<div class="sg" id="slotG"><div class="em">正在读取双卡槽状态…</div></div>
+</div>
+<div class="gr">
+<div class="cd c5"><div class="ch"><h2 class="ct" data-i="cpu">eUICC 芯片信息</h2><span class="tg cy" id="euTag">Slot 1</span></div><div id="euBody"><div class="em">加载 eUICC 芯片信息…</div></div></div>
+<div class="cd c7">
+<div class="ch"><h2 class="ct" data-i="dl">下载安装新 eSIM Profile</h2><span class="su">粘贴原文自动提取 LPA</span></div>
+<form id="dlF" class="st">
+<div class="fg"><div class="fd"><label for="dlS">目标卡槽</label><select class="se" id="dlS"><option value="1">Slot 1（外插 eSIM）</option><option value="2">Slot 2（内置 eSIM）</option></select></div><div class="fd"><label for="dlCc">确认码 <span id="dlReq" class="su">（可选）</span></label><input class="in mn" id="dlCc" type="password" autocomplete="off" placeholder="运营商要求时填写"></div></div>
+<div class="fd"><label for="dlCd">LPA 激活码</label><textarea class="ta mn" id="dlCd" rows="2" required placeholder="LPA:1$smdp.example.com$MATCHING-ID"></textarea><div id="lpaP" class="su" style="min-height:18px"></div></div>
+<div class="rw bw"><span class="su" id="dlSt">等待输入激活码</span><button class="btn pri" id="dlBtn" type="submit">下载并安装 Profile</button></div>
+<div class="stp" id="dlStp" style="display:none"><div class="si">1. 认证</div><div class="si">2. 准备</div><div class="si">3. 下载</div><div class="si">4. 写入</div><div class="si">5. 上报</div></div>
+</form>
+</div>
+<div class="cd c7"><div class="ch"><h2 class="ct" data-i="layers">已安装 Profile 列表</h2><span class="su" id="prCnt">0 个配置</span></div><div class="st" id="prList"><div class="em">暂无 Profile 数据</div></div></div>
+<div class="cd c5"><div class="ch"><h2 class="ct" data-i="bell">待上报 SM-DP+ 通知</h2><button class="btn sm ok" id="rpAll" type="button" disabled>一键上报全部</button></div><div class="st" id="ntList"><div class="em">无待上报通知</div></div></div>
+</div>
+</section>
+
+<section class="pv" id="v-wifi"><div class="gr">
+<div class="cd c5">
+<div class="ch"><h2 class="ct" data-i="wifi">Wi-Fi 7 热点配置</h2><label class="rw ptr"><span class="su" id="wfTxt">已关闭</span><button type="button" class="sw" id="wfSw" role="switch" aria-checked="false" aria-label="Wi-Fi开关"></button></label></div>
+<form id="wfF" class="st">
+<div class="fd"><label for="wfS">热点名称 SSID</label><input class="in" id="wfS" required maxlength="32" placeholder="MU5250"></div>
+<div class="fd"><label for="wfP">Wi-Fi 密码（留空保留原密码，8-63位）</label><div class="ig"><input class="in mn" id="wfP" type="password" minlength="8" maxlength="63" autocomplete="new-password" placeholder="留空不修改"><button class="btn sm" type="button" id="wfEye">显示</button></div></div>
+<div class="fg g3">
+<div class="fd"><label for="wfB">频段</label><select class="se" id="wfB"><option value="5ghz">5 GHz</option><option value="2.4ghz">2.4 GHz</option></select></div>
+<div class="fd"><label for="wfC">信道</label><input class="in mn" id="wfC" type="number" min="1" max="177" required></div>
+<div class="fd"><label for="wfW">带宽</label><select class="se" id="wfW"><option value="eht20">EHT20</option><option value="eht40">EHT40</option><option value="eht80">EHT80</option><option value="eht160">EHT160</option></select></div>
+</div>
+<div class="su" id="wfH">5 GHz 常用信道：36、44、149、157、161</div>
+<button class="btn pri" type="submit">保存并应用热点配置</button>
+</form>
+</div>
+<div class="cd c7"><div class="ch"><h2 class="ct" data-i="dev">在线终端列表</h2><span class="tg cy" id="wfCnt">0 台设备</span></div><div class="tw" id="wfCli"><div class="em">当前无在线设备</div></div></div>
+</div></section>
+
+<section class="pv" id="v-proxy"><div class="gr">
+<div class="cd c12">
+<div class="ch"><h2 class="ct" data-i="shield">透明代理状态与控制</h2><a class="btn sm" id="pxUi" target="_blank" rel="noopener noreferrer">打开控制面板 (:9090/ui)</a></div>
+<div class="hs" style="margin-bottom:14px">
+<div class="sb"><span class="sl">运行状态</span><span class="sv" id="pxSt">已停止</span></div>
+<div class="sb"><span class="sl">当前引擎</span><span class="sv mn" id="pxEn">—</span></div>
+<div class="sb"><span class="sl">分流模式</span><span class="sv" id="pxMd">—</span></div>
+<div class="sb"><span class="sl">当前出口节点</span><span class="sv" id="pxNd">—</span></div>
+</div>
+<div class="rw bw">
+<div class="rw"><div class="seg" id="pxSeg"><button type="button" data-e="mihomo" class="on">Mihomo</button><button type="button" data-e="sing-box">sing-box</button></div><button class="btn ok" id="pxGo" type="button">启动代理</button><button class="btn bd" id="pxSp" type="button">停止代理</button></div>
+<span class="su">TPROXY 7895 · 控制器 :9090</span>
+</div>
+</div>
+<div class="cd c7"><div class="ch"><h2 class="ct" data-i="route">代理分流模式</h2></div><div class="cg" id="pxGrid"></div></div>
+<div class="cd c5"><div class="ch"><h2 class="ct" data-i="link">订阅更新</h2></div><form id="pxF" class="st"><div class="fd"><label for="pxU">订阅链接（Mihomo YAML / sing-box JSON）</label><input class="in mn" id="pxU" type="url" required placeholder="https://example.com/sub"></div><button class="btn pri" type="submit">拉取并校验替换配置</button></form></div>
+</div></section>
+
+<section class="pv" id="v-sms"><div class="gr">
+<div class="cd c8">
+<div class="ch"><h2 class="ct" data-i="sms">短信收件箱</h2><div class="rw"><div class="seg" id="smTabs"><button type="button" data-slot="1" class="on">卡槽 1</button><button type="button" data-slot="2">卡槽 2</button></div><button class="btn sm" id="smRef" type="button">刷新列表</button></div></div>
+<div class="st" id="smList"><div class="em">点击「刷新列表」加载短信</div></div>
+</div>
+<div class="cd c4">
+<div class="ch"><h2 class="ct" data-i="send">发送新短信</h2></div>
+<form id="smF" class="st">
+<div class="fd"><label for="smS">发送卡槽</label><select class="se" id="smS"><option value="1">卡槽 1</option><option value="2">卡槽 2</option></select></div>
+<div class="fd"><label for="smTo">收件号码</label><input class="in mn" id="smTo" required placeholder="10086 / +86138..."></div>
+<div class="fd"><div class="rw bw"><label for="smTx">短信正文</label><span class="su mn" id="smCc">0 字</span></div><textarea class="ta" id="smTx" rows="4" required placeholder="输入短信内容…"></textarea></div>
+<button class="btn pri" type="submit">发送短信</button>
+</form>
+</div>
+</div></section>
+
+<section class="pv" id="v-system"><div class="gr">
+<div class="cd c12"><div class="ch"><h2 class="ct" data-i="bolt">电池充电保护策略</h2><span class="su">实时同步硬件充电芯片</span></div><div class="cg" id="chGrid"></div></div>
+<div class="cd c6">
+<div class="ch"><h2 class="ct" data-i="sun">机身小屏控制</h2><span class="mn tg cy" id="brV">60%</span></div>
+<div class="fd" style="margin-bottom:14px"><label for="brR">背光亮度调节</label><input id="brR" type="range" min="0" max="100" value="60"></div>
+<div class="rw"><button class="btn pri" id="brAp" type="button">应用亮度</button><button class="btn ok" id="scOn" type="button">亮屏</button><button class="btn" id="scOf" type="button">息屏</button></div>
+</div>
+<div class="cd c6">
+<div class="ch"><h2 class="ct" data-i="pwr">系统电源与引导操作</h2><span class="tg wn">需二次确认</span></div>
+<div class="su" style="margin-bottom:14px">切回原厂将写入回退标记并恢复中兴原厂服务；重启或关机将短暂中断网络连接。</div>
+<div class="rw"><button class="btn wn" id="sySt" type="button">切回原厂系统重启</button><button class="btn bd" id="syRb" type="button">重启设备</button><button class="btn bd" id="sySd" type="button">安全关机</button></div>
+</div>
+<div class="cd c12"><details><summary>高级诊断：查看当前完整设备配置 JSON</summary><div class="rw" style="margin-top:10px"><button class="btn sm" id="rlCfg" type="button">重新读取配置</button></div><pre class="rj" id="rawCfg">等待读取…</pre></details></div>
+</div></section>
+</main>
+</div>
+</div>
+<nav class="bnav" id="botNav" aria-label="移动端导航"></nav>
+<div class="tsw" id="toasts" aria-live="polite"></div>
+<div class="mm" id="mMask" role="dialog" aria-modal="true" aria-labelledby="mTit"><div class="md"><h3 style="font-size:16px;font-weight:700;margin:0" id="mTit">确认操作</h3><div class="mbd" id="mBdy"></div><div id="mInW" style="display:none"><input class="in" id="mIn" maxlength="64"></div><div class="rw" style="justify-content:flex-end"><button class="btn" type="button" id="mNo">取消</button><button class="btn pri" type="button" id="mOk">确认</button></div></div></div>
+<script>
+(()=>{
+'use strict';
+const $=i=>document.getElementById(i),qa=s=>document.querySelectorAll(s),txt=(i,t)=>{const n=$(i);if(n)n.textContent=t},clr=n=>{while(n.firstChild)n.removeChild(n.firstChild)};
+const el=(tag,a,...k)=>{const n=document.createElement(tag);if(a)for(const[p,v]of Object.entries(a)){if(v==null||v===false)continue;if(p==='c')n.className=v;else if(p==='s')Object.assign(n.style,v);else if(p.startsWith('on'))n.addEventListener(p.slice(2),v);else n.setAttribute(p,v===true?'':String(v))}for(const x of k)if(x!=null&&x!==false)n.appendChild(typeof x==='string'||typeof x==='number'?document.createTextNode(String(x)):x);return n};
+const mkB=(c,l,onclick)=>el('button',{c:'btn '+c,type:'button',onclick},l),mkT=(c,l)=>el('span',{c:'tg '+c},l),rw=(...k)=>el('div',{c:'rw'},...k),bw=(...k)=>el('div',{c:'rw bw'},...k);
+const ICO={ov:'M3 3h7v9H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 16h7v5H3z',signal:'M3 20v-2M8 20v-6M13 20V10M18 20V5M22 20V2',sim:'M6 2h9l4 4v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM9 11h6v6H9zM9 7h5',wifi:'M5 13a10 10 0 0 1 14 0M2 9.5a15 15 0 0 1 20 0M8.5 16.5a5 5 0 0 1 7 0M12 20h.01',shield:'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',sms:'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z',gear:'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1',redial:'M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6',speed:'M22 12h-4l-3 9L9 3l-3 9H2',bat:'M2 7h17a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H2a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1zM23 11v2',therm:'M14 14.8V3.5a2.5 2.5 0 0 0-5 0v11.3a4.5 4.5 0 1 0 5 0z',cpu:'M4 4h16v16H4zM9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3',bolt:'M13 2L3 14h9l-1 8 10-12h-9l1-8z',lock:'M3 11h18v11H3zM7 11V7a5 5 0 0 1 10 0v4',globe:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15 15 0 0 1 4 10 15 15 0 0 1-4 10 15 15 0 0 1-4-10 15 15 0 0 1 4-10z',dl:'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3',layers:'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5',bell:'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0',dev:'M2 3h20v14H2zM8 21h8M12 17v4',route:'M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6',link:'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',send:'M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z',sun:'M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4',pwr:'M18.4 6.6a9 9 0 1 1-12.8 0M12 2v10'};
+const ico=(k,sz)=>{const s=document.createElementNS('http://www.w3.org/2000/svg','svg');s.setAttribute('viewBox','0 0 24 24');if(sz){s.setAttribute('width',sz);s.setAttribute('height',sz);s.setAttribute('fill','none');s.setAttribute('stroke','currentColor');s.setAttribute('stroke-width','2.1');s.setAttribute('stroke-linecap','round')}const p=document.createElementNS('http://www.w3.org/2000/svg','path');p.setAttribute('d',ICO[k]||'');s.appendChild(p);return s};
+const NAV=[['overview','概览仪表盘','概览','ov'],['modem','5G 急救与锁频','5G锁频','signal'],['esim','eSIM / SIM 管理','eSIM','sim'],['wifi','Wi-Fi 7 与终端','Wi-Fi','wifi'],['proxy','透明代理','代理','shield'],['sms','短信收件箱','短信','sms'],['system','电源与系统','系统','gear']];
+const NR_B=[1,3,5,8,28,41,77,78,79],LTE_B=[1,3,5,7,8,20,28,34,38,39,40,41],STG=['authenticating','preparing','downloading','installing','reporting'];
+const STG_CN={authenticating:'正在认证 SM-DP+ 服务器…',preparing:'正在准备下载通道…',downloading:'正在拉取加密 Profile…',installing:'正在写入 eUICC 芯片…',reporting:'正在上报安装结果…'};
+const st={tab:'overview',hm:'monitor',snap:null,hist:Array.from({length:60},()=>({d:0,u:0})),nr:new Set(),lte:new Set(),roam:false,esSlot:1,slots:[],profs:[],notifs:[],rev:new Set(),picked:false,esOk:false,smSlot:1,smOk:false,sms:[],pxEn:'mihomo',ws:null,retry:2000,poll:null,wst:null};
+const toast=(m,k='',ms=3600)=>{const t=el('div',{c:'ts '+k},el('div',{s:{flex:1,wordBreak:'break-word'}},m),mkB('gh xs','×',()=>t.remove()));$('toasts').appendChild(t);setTimeout(()=>t.remove(),ms)};
+const modal=({title,body='',ok='确认',danger=false,pv=null,ph=''})=>new Promise(res=>{const m=$('mMask'),inp=$('mIn'),ob=$('mOk'),cb=$('mNo');txt('mTit',title);txt('mBdy',body);ob.textContent=ok;ob.className='btn '+(danger?'bd':'pri');$('mInW').style.display=pv!==null?'block':'none';if(pv!==null){inp.value=pv;inp.placeholder=ph;setTimeout(()=>inp.focus(),20)}m.classList.add('on');const fin=v=>{m.classList.remove('on');ob.onclick=cb.onclick=m.onclick=null;document.removeEventListener('keydown',kd);res(v)};const kd=e=>{if(e.key==='Escape')fin(null);else if(e.key==='Enter'&&pv!==null)fin(inp.value)};document.addEventListener('keydown',kd);ob.onclick=()=>fin(pv!==null?inp.value:true);cb.onclick=()=>fin(null);m.onclick=e=>{if(e.target===m)fin(null)}});
+const copy=async(s,lb='内容')=>{if(!s)return;try{if(navigator.clipboard&&window.isSecureContext)await navigator.clipboard.writeText(s);else{const a=el('textarea',{s:{position:'fixed',opacity:0}},s);document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}toast('已复制'+lb,'ok',1800)}catch{toast('复制失败，请手动选中','wn')}};
+const clp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const fB=n=>{if(n==null||!isFinite(n))return'—';const u=['B','KB','MB','GB','TB'];let v=+n,i=0;while(v>=1024&&i<4){v/=1024;i++}return(v>=100?v.toFixed(0):v>=10?v.toFixed(1):v.toFixed(2))+' '+u[i]};
+const fSp=b=>{const v=+(b||0);return v>=1e9?[(v/1e9).toFixed(2),'Gbps']:v>=1e6?[(v/1e6).toFixed(2),'Mbps']:v>=1e3?[(v/1e3).toFixed(1),'Kbps']:[String(Math.round(v)),'bps']};
+const fDur=s=>{if(s==null)return'—';s=Math.max(0,Math.floor(s));const d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),r=s%60;return d?`${d}d ${h}h ${m}m`:h?`${h}h ${m}m ${r}s`:m?`${m}m ${r}s`:`${r}s`};
+const fTm=ms=>{if(!ms)return'时间未知';const d=new Date(ms);if(isNaN(d))return'时间未知';const p=x=>String(x).padStart(2,'0');return`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`};
+const mIcc=(s,r)=>!s?'—':(r||s.length<=10)?s:s.slice(0,6)+' •••• •••• '+s.slice(-4);
+const ratL=r=>({nr_sa:'5G SA',nr_nsa:'5G NSA',lte:'4G LTE'}[r]||'未知'),bndL=c=>!c||c.band==null?'—':(c.rat==='lte'?'B':'n')+c.band;
+const kndL=k=>({empty:'空卡槽',uicc:'实体 SIM (UICC)',removable_euicc:'外插 eSIM (eUICC)',embedded_euicc:'内置 eSIM (eUICC)',unknown:'未知'}[k]||String(k||'未知'));
+const polL=p=>p===0?'常规满充':p===1?'80% 电池保护':p===2?'0mA 旁路直供':'未接管';
+const api=async(p,m='GET',b)=>{const r=await fetch('/api/'+p,{method:m,headers:b!==undefined?{'Content-Type':'application/json'}:{},body:b!==undefined?JSON.stringify(b):undefined}),t=await r.text();let d;try{d=t?JSON.parse(t):{}}catch{throw new Error(t||r.statusText)}if(!r.ok&&p!=='health')throw new Error(d.message||`请求失败 (${r.status})`);if(d&&d.result==='error')throw new Error(d.message||'设备返回错误');return d};
+const post=(p,b={})=>api(p,'POST',b),ok=(m,ms)=>toast(m,'ok',ms),tg=(n,k,v)=>n.classList.toggle(k,v);
+const run=async(b,fn)=>{if(b)b.disabled=true;try{return await fn()}catch(e){toast(e.message||'操作失败','bd')}finally{if(b)b.disabled=false}};
+const setBdg=(id,t,wn)=>{const b=$('b-'+id);if(!b)return;b.textContent=t||'';b.className=t?('bdg on'+(wn?' wn':'')):'bdg'};
+const swTab=id=>{st.tab=id;const it=NAV.find(x=>x[0]===id);if(it)txt('pTitle',it[1]);qa('.pv').forEach(p=>tg(p,'on',p.id==='v-'+id));qa('[data-t]').forEach(b=>tg(b,'on',b.dataset.t===id));if(id==='esim'&&!st.esOk)refEsimAll();if(id==='sms'&&!st.smOk)loadSms(st.smSlot)};
+const syncChips=()=>{qa('#nrC .cpb').forEach(c=>tg(c,'on',st.nr.has(+c.dataset.b)));qa('#lteC .cpb').forEach(c=>tg(c,'on',st.lte.has(+c.dataset.b)))};
+const setMt=(ti,bi,v,u,lo,hi,w,g)=>{txt(ti,v==null?'—':v.toFixed(1)+u);const b=$(bi);if(v==null){b.style.width='0%';b.className='bf';return}b.style.width=clp(((v-lo)/(hi-lo))*100,4,100).toFixed(1)+'%';b.className='bf '+(v>=g?'ok':v>=w?'wn':'bd')};
+const drawChart=()=>{const h=st.hist;let pk=1e6;for(const p of h)pk=Math.max(pk,p.d,p.u);pk*=1.12;const[pv,pu]=fSp(pk);txt('cPeak',`量程 ${pv} ${pu}`);const W=360,H=120,dx=W/(h.length-1),mk=k=>{let l='';for(let i=0;i<h.length;i++)l+=(i?'L':'M')+(i*dx).toFixed(1)+','+(H-clp(h[i][k]/pk,0,1)*(H-8)-2).toFixed(1);return[l,l+`L${W},${H}L0,${H}Z`]};const[dl,da]=mk('d'),[ul,ua]=mk('u');$('dlL').setAttribute('d',dl);$('dlA').setAttribute('d',da);$('ulL').setAttribute('d',ul);$('ulA').setAttribute('d',ua)};
+const renderSnap=s=>{
+st.snap=s;const m=s.modem||{},t=s.traffic||{},b=s.battery||{},th=s.thermal||{},wf=s.wifi||{},px=s.proxy||{},sy=s.system||{},cu=sy.boot_mode==='custom',mb=$('mdB');
+mb.textContent=(cu?'Custom':'Stock')+(st.hm==='takeover'?' · 接管':' · 监测');mb.className='pl '+(cu?'ok':'wn');
+const pr=m.primary,rt=$('oRat');
+if(m.connected&&pr&&pr.rat){rt.textContent=ratL(pr.rat);rt.className='tg '+(pr.rat==='nr_sa'?'ok':'cy')}else if(m.connected){rt.textContent='已联网';rt.className='tg ok'}else{rt.textContent='未连接';rt.className='tg bd'}
+txt('oSlot',m.sim_slot?'卡槽 '+m.sim_slot:'卡槽 —');txt('oCar',m.carrier||(m.connected?'已注册网络':'无服务'));txt('oProf',m.active_esim_profile?'Profile: '+m.active_esim_profile:(m.connected?'默认 SIM 配置':'等待拨号'));
+txt('oBnd',pr?`${bndL(pr)} · ${pr.bandwidth_khz!=null?(pr.bandwidth_khz/1000).toFixed(pr.bandwidth_khz%1000?1:0)+' MHz':'—'}`:'—');
+txt('oPci',pr?`PCI ${pr.pci??'—'} · ARFCN ${pr.arfcn??'—'}`:'PCI — · ARFCN —');txt('oV4',m.ipv4||'未分配');txt('oV6',m.ipv6?'IPv6 '+m.ipv6:'IPv6 未分配');
+setMt('oRsrp','oRsrpB',pr&&pr.rsrp_dbm_x10!=null?pr.rsrp_dbm_x10/10:null,' dBm',-120,-70,-105,-90);
+setMt('oRsrq','oRsrqB',pr&&pr.rsrq_db_x10!=null?pr.rsrq_db_x10/10:null,' dB',-20,-3,-15,-10);
+setMt('oSinr','oSinrB',pr&&pr.sinr_db_x10!=null?pr.sinr_db_x10/10:null,' dB',-5,30,3,13);
+const ca=$('oCa');clr(ca);
+if(Array.isArray(m.ca)&&m.ca.length){ca.appendChild(el('div',{c:'su'},`载波聚合（+${m.ca.length} 辅载波）`));for(const c of m.ca){const f1=(v,u)=>v!=null?(v/10).toFixed(1)+u:'—';ca.appendChild(el('div',{c:'ca'},mkT('cy',ratL(c.rat)),el('strong',{c:'mn'},`${bndL(c)} / ${c.bandwidth_khz!=null?(c.bandwidth_khz/1000)+'MHz':'—'}`),el('span',{c:'su mn'},`PCI ${c.pci??'—'} · ARFCN ${c.arfcn??'—'}`),el('span',{c:'mn',s:{marginLeft:'auto'}},`RSRP ${f1(c.rsrp_dbm_x10,'dBm')} · RSRQ ${f1(c.rsrq_db_x10,'dB')} · SINR ${f1(c.sinr_db_x10,'dB')}`)))}}
+const[dv,du]=fSp(t.downlink_bps),[uv,uu]=fSp(t.uplink_bps);txt('oDl',dv);txt('oDlU',du);txt('oUl',uv);txt('oUlU',uu);txt('oTot',`累计 ↓${fB(t.downlink_bytes)} ↑${fB(t.uplink_bytes)}`);
+st.hist.push({d:+(t.downlink_bps||0),u:+(t.uplink_bps||0)});if(st.hist.length>60)st.hist.shift();drawChart();
+const pc=b.level_percent,ma=b.current_ma;txt('oBat',pc==null?'—':pc+'%');txt('sBat',pc==null?'—':pc+'%');$('oBatB').style.width=(pc==null?0:clp(pc,0,100))+'%';$('oBatB').className='bf '+(pc==null?'':pc<20?'bd':pc<45?'wn':'ok');
+const fl=$('oFlw');if(ma==null){fl.textContent='未知';fl.className='tg'}else if(ma>30){fl.textContent='充电中';fl.className='tg ok'}else if(ma<-30){fl.textContent='放电中';fl.className='tg wn'}else{fl.textContent='稳态 / 旁路';fl.className='tg cy'}
+txt('oVlt',b.voltage_mv==null?'—':(b.voltage_mv/1000).toFixed(2)+' V');txt('oCur',ma==null?'—':(ma>0?'+':'')+ma+' mA');txt('oPwr',b.power_mw==null?'—':(b.power_mw>0?'+':'')+(b.power_mw/1000).toFixed(2)+' W');txt('oSoh',b.soh_percent==null?'—':b.soh_percent+'%');txt('oPol',polL(b.policy));
+const tw=$('oThm');clr(tw);for(const[nm,mc]of[['CPU 核心',th.cpu_mc],['5G 基带 Modem',th.modem_mc],['电源管理 PMIC',th.pmic_mc],['电池电芯',th.battery_mc??b.temperature_mc]]){const dg=mc==null?null:mc/1000;tw.appendChild(el('div',null,el('div',{c:'rw bw',s:{marginBottom:'4px'}},el('span',{c:'su'},nm),el('strong',{c:'mn'},dg==null?'—':dg.toFixed(1)+' °C')),el('div',{c:'bt'},el('div',{c:'bf '+(dg==null?'':dg>=70?'bd':dg>=52?'wn':'ok'),s:{width:(dg==null?0:clp((dg/90)*100,4,100))+'%'}}))))}
+txt('sTmp',th.cpu_mc==null?'—':(th.cpu_mc/1000).toFixed(1)+' °C');txt('oSysM',cu?'Custom 模式':'Stock 模式');txt('oUp',fDur(sy.uptime_secs));txt('sUp',fDur(sy.uptime_secs));txt('oLd',sy.load_avg_x1000?sy.load_avg_x1000.map(v=>(v/1000).toFixed(2)).join(' / '):'—');
+if(sy.memory_total_bytes&&sy.memory_available_bytes!=null){const u=Math.max(0,sy.memory_total_bytes-sy.memory_available_bytes),r=clp((u/sy.memory_total_bytes)*100,0,100);txt('oMem',`${fB(u)} / ${fB(sy.memory_total_bytes)} (${r.toFixed(0)}%)`);$('oMemB').style.width=r.toFixed(1)+'%';$('oMemB').className='bf '+(r>85?'bd':r>68?'wn':'cy')}
+const cls=Array.isArray(wf.clients)?wf.clients:[];setBdg('wifi',wf.enabled?String(cls.length):'');$('wfSw').classList.toggle('on',!!wf.enabled);$('wfSw').setAttribute('aria-checked',String(!!wf.enabled));txt('wfTxt',wf.enabled?'已开启':'已关闭');txt('wfCnt',wf.enabled?cls.length+' 台在线':'热点已关闭');
+const cw=$('wfCli');clr(cw);if(!cls.length)cw.appendChild(el('div',{c:'em'},'当前无已连接设备'));else{const tb=el('tbody');for(const c of cls){const r=c.rssi_dbm,rc=r==null?'':r>=-60?'ok':r>=-75?'wn':'bd';tb.appendChild(el('tr',null,el('td',null,el('strong',null,c.hostname||'未知设备')),el('td',{c:'mn'},c.ipv4||'—'),el('td',{c:'mn ptr',title:'点击复制 MAC',onclick:()=>copy(c.mac,'MAC')},c.mac),el('td',null,mkT(rc,r==null?'—':r+' dBm')),el('td',{c:'mn su'},fDur(c.connected_secs))))}cw.appendChild(el('table',null,el('thead',null,el('tr',null,...['主机名','IP 地址','MAC','RSSI','在线时长'].map(h=>el('th',null,h)))),tb))}
+const ps=$('pxSt');ps.textContent=px.running?'运行中':'已停止';ps.style.color=px.running?'var(--ok)':'var(--mu)';txt('pxEn',px.engine||'—');txt('pxMd',{direct:'直连 Direct',rule:'规则 Rule',global:'全局 Global'}[px.mode]||'—');txt('pxNd',px.current_node||'—');setBdg('proxy',px.running?'ON':'');
+if(px.mode)qa('[data-pm]').forEach(x=>x.classList.toggle('on',x.dataset.pm===px.mode));if(b.policy!=null)qa('[data-cp]').forEach(x=>x.classList.toggle('on',+x.dataset.cp===b.policy))
+};
+const syncWfB=(fix=true)=>{const i24=$('wfB').value==='2.4ghz',bw=$('wfW');for(const o of bw.options)o.disabled=i24&&(o.value==='eht80'||o.value==='eht160');$('wfC').min=i24?'1':'32';$('wfC').max=i24?'14':'177';txt('wfH',i24?'2.4 GHz 信道 1–14（推荐 1、6、11），带宽支持 EHT20/40':'5 GHz 信道 32–177（推荐 36、44、149、157、161）');if(fix){const ch=+$('wfC').value;if(i24){if(ch<1||ch>14)$('wfC').value='6';if(bw.value==='eht80'||bw.value==='eht160')bw.value='eht40'}else if(ch<32||ch>177)$('wfC').value='149'}};
+const loadCfg=async()=>{
+const c=await api('config');txt('rawCfg',JSON.stringify(c,null,2));
+qa('[data-nm]').forEach(b=>tg(b,'on',b.dataset.nm===c.modem.network_mode));
+st.nr=new Set(c.modem.bands.nr.filter(b=>NR_B.includes(b)));st.lte=new Set(c.modem.bands.lte.filter(b=>LTE_B.includes(b)));$('exNr').value=c.modem.bands.nr.filter(b=>!NR_B.includes(b)).join(',');$('exLte').value=c.modem.bands.lte.filter(b=>!LTE_B.includes(b)).join(',');syncChips();
+const lp=[];if(c.modem.bands.nr.length)lp.push('NR: '+c.modem.bands.nr.map(x=>'n'+x).join(','));if(c.modem.bands.lte.length)lp.push('LTE: '+c.modem.bands.lte.map(x=>'B'+x).join(','));txt('lockInf',lp.length?'已锁频 '+lp.join(' | '):'未锁定（全频段）');
+const ae=document.activeElement;if(ae!==$('apnI'))$('apnI').value=c.modem.apn||'';st.roam=!!c.modem.roaming;tg($('roamSw'),'on',st.roam);$('roamSw').setAttribute('aria-checked',String(st.roam));
+if(!$('wfF').contains(ae)){$('wfS').value=c.wifi.ssid||'';$('wfB').value=c.wifi.band||'5ghz';syncWfB(false);$('wfC').value=c.wifi.channel||(c.wifi.band==='2.4ghz'?6:149);$('wfW').value=c.wifi.bandwidth||'eht80'}
+st.pxEn=c.proxy.engine||'mihomo';qa('#pxSeg button').forEach(b=>tg(b,'on',b.dataset.e===st.pxEn));qa('[data-pm]').forEach(b=>tg(b,'on',b.dataset.pm===c.proxy.mode));qa('[data-cp]').forEach(b=>tg(b,'on',+b.dataset.cp===c.power.policy));
+if(ae!==$('brR')){$('brR').value=c.screen.brightness_percent;txt('brV',c.screen.brightness_percent+'%')}
+};
+const pickSlot=s=>{st.esSlot=+s;$('dlS').value=String(st.esSlot);txt('euTag','Slot '+st.esSlot);qa('#esTabs button').forEach(b=>b.classList.toggle('on',+b.dataset.slot===st.esSlot));drawSlots();refEsimSlot(st.esSlot)};
+const refEsimAll=async()=>{st.esOk=true;try{st.slots=(await api('sim/slots')).slots||[];const act=st.slots.find(x=>x.active);if(act&&!st.picked){st.esSlot=act.slot;$('dlS').value=String(act.slot);txt('euTag','Slot '+act.slot);qa('#esTabs button').forEach(b=>b.classList.toggle('on',+b.dataset.slot===st.esSlot))}drawSlots()}catch(e){clr($('slotG'));$('slotG').appendChild(el('div',{c:'em'},'读取卡槽失败：'+e.message))}await refEsimSlot(st.esSlot)};
+const refEsimSlot=async s=>{const[iR,pR,nR]=await Promise.allSettled([api('esim/info?slot='+s),api('esim/profiles?slot='+s),api('esim/notifications?slot='+s)]);drawEuicc(iR.status==='fulfilled'?iR.value.info:null,iR.status==='rejected'?iR.reason.message:null);st.profs=pR.status==='fulfilled'?(pR.value.profiles||[]):[];drawProfs(st.profs,pR.status==='rejected'?pR.reason.message:null);st.notifs=nR.status==='fulfilled'?(nR.value.notifications||[]):[];drawNotifs(st.notifs,nR.status==='rejected'?nR.reason.message:null)};
+const drawSlots=()=>{
+const g=$('slotG');clr(g);if(!st.slots.length){g.appendChild(el('div',{c:'em'},'未检测到卡槽信息'));return}
+for(const s of st.slots){const k='s'+s.slot,rv=st.rev.has(k),vw=s.slot===st.esSlot;g.appendChild(el('div',{c:'sc'+(s.active?' on':'')+(vw?' vw':'')},bw(rw(el('strong',null,s.slot===1?'Slot 1 · 外插':'Slot 2 · 内置'),mkT(s.active?'ok':'',s.active?'当前激活':'待机')),mkT('cy',kndL(s.kind))),bw(el('div',null,el('div',{c:'su'},'ICCID'),el('div',{c:'mn',s:{fontSize:'13px'}},mIcc(s.iccid,rv))),s.iccid?rw(mkB('xs',rv?'隐藏':'显示',()=>{rv?st.rev.delete(k):st.rev.add(k);drawSlots()}),mkB('xs','复制',()=>copy(s.iccid,'ICCID'))):null),s.eid?el('div',{c:'su mn'},`EID: ${s.eid.slice(0,8)}…${s.eid.slice(-6)}`):null,el('div',{c:'rw bw',s:{marginTop:'auto'}},mkB('sm'+(vw?' pri':''),vw?'正在管理此槽':'管理此卡槽',()=>{st.picked=true;pickSlot(s.slot)}),!s.active?mkB('sm ok','切换到此卡槽',async e=>{const b=e.currentTarget;if(!await modal({title:'切换活动 SIM 卡槽',body:`确认将蜂窝基带切换至 Slot ${s.slot}（${kndL(s.kind)}）？切换期间网络将短暂中断。`,ok:'确认切换'}))return;await run(b,async()=>{await api('sim/switch','POST',{slot:s.slot});toast('已切换至卡槽 '+s.slot,'ok');st.picked=true;pickSlot(s.slot);await refEsimAll()})}):el('span',{c:'su'},'当前数据使用中'))))}
+};
+const drawEuicc=(info,err)=>{const w=$('euBody');clr(w);if(!info){w.appendChild(el('div',{c:'em'},err||'当前卡槽无 eUICC 芯片'));return}const kb=info.free_nvm_bytes!=null?(info.free_nvm_bytes/1024).toFixed(1)+' KB':'—';w.appendChild(el('div',{c:'st'},el('div',null,el('div',{c:'rw bw',s:{marginBottom:'5px'}},el('span',{c:'su'},'完整 EID（4位分组）'),mkB('xs','复制 EID',()=>copy(info.eid,'EID'))),el('div',{c:'eid'},info.eid.replace(/(.{4})/g,'$1 ').trim())),el('div',{c:'hs g2'},el('div',{c:'sb'},el('span',{c:'sl'},'SGP.22 版本'),el('span',{c:'sv mn'},info.sgp22_version||'—')),el('div',{c:'sb'},el('span',{c:'sl'},'剩余 NVM 空间'),el('span',{c:'sv mn'},kb),info.free_nvm_bytes!=null?el('span',{c:'ss mn'},info.free_nvm_bytes+' B'):null))))};
+const drawProfs=(list,err)=>{
+const w=$('prList');clr(w);txt('prCnt',list.length+' 个配置');if(!list.length){w.appendChild(el('div',{c:'em'},err||'该卡槽暂未安装 eSIM Profile'));return}
+const cm={operational:'正式',provisioning:'引导',test:'测试'};
+for(const p of list){const en=p.state==='enabled',rv=st.rev.has(p.iccid),tt=p.nickname||p.name||'未命名';w.appendChild(el('div',{c:'pc'+(en?' on':'')},el('div',{s:{minWidth:0,flex:'1 1 220px'}},el('div',{c:'rw',s:{fontWeight:700,fontSize:'15px'}},el('span',null,tt),mkT(en?'ok':'',en?'已启用':'未启用'),mkT('',cm[p.class]||p.class)),el('div',{c:'su',s:{marginTop:'3px'}},(p.provider||'未知运营商')+(p.name&&p.name!==tt?' · '+p.name:'')),el('div',{c:'rw',s:{marginTop:'6px'}},el('span',{c:'mn su'},'ICCID: '+mIcc(p.iccid,rv)),mkB('gh xs',rv?'隐藏':'显示',()=>{rv?st.rev.delete(p.iccid):st.rev.add(p.iccid);drawProfs(st.profs)}),mkB('gh xs','复制',()=>copy(p.iccid,'ICCID')))),rw(mkB('sm '+(en?'wn':'ok'),en?'禁用':'启用',e=>run(e.currentTarget,async()=>{await api(en?'esim/disable':'esim/enable','POST',{slot:st.esSlot,iccid:p.iccid});toast((en?'已禁用 ':'已启用 ')+tt,'ok');await refEsimSlot(st.esSlot)})),mkB('sm','重命名',async e=>{const b=e.currentTarget,nk=await modal({title:'重命名 Profile',body:`为 ${p.provider||'运营商'} (${mIcc(p.iccid,false)}) 设置新昵称：`,ok:'保存',pv:p.nickname||p.name||'',ph:'输入昵称'});if(nk!==null)await run(b,async()=>{await api('esim/rename','POST',{slot:st.esSlot,iccid:p.iccid,nickname:nk.trim()});toast('已更新昵称','ok');await refEsimSlot(st.esSlot)})}),mkB('sm bd','删除',async e=>{const b=e.currentTarget;if(!await modal({title:'永久删除 eSIM Profile',body:`即将从卡槽 ${st.esSlot} 永久删除「${tt}」\n提供商：${p.provider||'—'}\nICCID：${p.iccid}\n\n删除后通常无法重复下载，确认继续？`,ok:'确认删除',danger:true}))return;await run(b,async()=>{await api('esim/delete','POST',{slot:st.esSlot,iccid:p.iccid});toast('已删除：'+tt,'ok');await refEsimSlot(st.esSlot)})}))))}
+};
+const drawNotifs=(list,err)=>{const w=$('ntList');clr(w);setBdg('esim',list.length?String(list.length):'',true);$('rpAll').disabled=!list.length;if(!list.length){w.appendChild(el('div',{c:'em'},err||'暂无待上报通知'));return}const om={install:'安装',enable:'启用',disable:'禁用',delete:'删除'};for(const n of list)w.appendChild(el('div',{c:'ca',s:{justifyContent:'space-between'}},el('div',{s:{minWidth:0,flex:1}},rw(mkT('wn mn','#'+n.sequence),mkT('cy',om[n.operation]||n.operation),el('span',{c:'mn su'},mIcc(n.iccid,false))),el('div',{c:'su mn',s:{marginTop:'4px',overflow:'hidden',textOverflow:'ellipsis'}},n.address)),mkB('xs ok','上报',e=>run(e.currentTarget,async()=>{await api('esim/notifications/report','POST',{slot:st.esSlot,sequence:n.sequence});toast('已上报 #'+n.sequence,'ok');await refEsimSlot(st.esSlot)}))))};
+const extLpa=r=>{const t=(r||'').trim();if(!t)return'';if(t.startsWith('LPA:1$'))return t.split(/[\r\n]/)[0].trim();const m=t.match(/LPA:1\$[^\r\n\t\u0080-\uffff]+/);return m?m[0].trim():t};
+const chkLpa=()=>{const c=extLpa($('dlCd').value),p=$('lpaP'),rq=$('dlReq');if(!c){p.textContent='';rq.textContent='（可选）';rq.style.color='';return}if(!c.startsWith('LPA:1$')){p.textContent='未检测到合法的 LPA:1$ 格式激活码';p.style.color='var(--wn)';return}const pt=c.slice(6).split('$'),nd=pt[3]==='1';p.style.color='var(--ok)';p.textContent=`SM-DP+：${pt[0]||'未知'}${nd?' · 需要确认码':' · 无需确认码'}`;rq.textContent=nd?'（必填！）':'（可选）';rq.style.color=nd?'var(--wn)':''};
+const setStg=s=>{const bx=$('dlStp');if(!s){bx.style.display='none';return}bx.style.display='grid';const idx=STG.indexOf(s);bx.querySelectorAll('.si').forEach((n,i)=>{n.className='si'+(i<idx?' dn':i===idx?' on':'')});txt('dlSt',STG_CN[s]||s)};
+const loadSms=async slot=>{st.smSlot=+slot;st.smOk=true;$('smS').value=String(st.smSlot);qa('#smTabs button').forEach(b=>b.classList.toggle('on',+b.dataset.slot===st.smSlot));const w=$('smList');clr(w);w.appendChild(el('div',{c:'em'},`正在读取卡槽 ${st.smSlot} 短信…`));try{st.sms=((await api('sms?slot='+st.smSlot)).messages||[]).slice().sort((a,b)=>(b.timestamp_ms||0)-(a.timestamp_ms||0)||b.id-a.id);drawSms()}catch(e){clr(w);w.appendChild(el('div',{c:'em'},'读取短信失败：'+e.message))}};
+const drawSms=()=>{const w=$('smList');clr(w);setBdg('sms',st.sms.length?String(st.sms.length):'');if(!st.sms.length){w.appendChild(el('div',{c:'em'},'当前卡槽暂无短信'));return}for(const m of st.sms){const inc=m.direction==='incoming';w.appendChild(el('div',{c:'sm-i'},bw(rw(mkT(inc?'cy':'ok',inc?'收件':'发件'),el('strong',{c:'mn'},m.number||'未知号码'),!m.read&&inc?mkT('wn','未读'):null),el('span',{c:'su mn'},fTm(m.timestamp_ms))),el('div',{c:'sm-t'},m.text),el('div',{c:'rw bw',s:{marginTop:'4px'}},el('span',{c:'su mn'},`ID #${m.id} · 卡槽 ${m.slot}`),rw(mkB('xs','查看全文',()=>modal({title:(inc?'来自 ':'发往 ')+(m.number||'未知号码'),body:`时间：${fTm(m.timestamp_ms)}\n卡槽：${m.slot} · ID #${m.id}\n\n${m.text}`,ok:'关闭'})),mkB('xs','复制',()=>copy(m.text,'短信正文')),mkB('xs bd','删除',async e=>{const b=e.currentTarget;if(!await modal({title:'删除短信',body:`确认删除卡槽 ${m.slot} 中 ${m.number} 的短信 (#${m.id})？`,ok:'确认删除',danger:true}))return;await run(b,async()=>{await api(`sms/${m.slot}/${m.id}`,'DELETE');toast('短信已删除','ok');st.sms=st.sms.filter(x=>!(x.slot===m.slot&&x.id===m.id));drawSms()})})))))}
+};
+const setCn=(c,t,p)=>{$('wsB').className='pl '+c;$('wsD').className='dt'+(p?' p':'');txt('wsT',t)};
+const startPoll=()=>{if(st.poll)return;st.poll=setInterval(async()=>{try{renderSnap(await api('status'));setCn('wn','轮询回退')}catch{setCn('bd','离线重连')}},2000)},stopPoll=()=>{if(st.poll){clearInterval(st.poll);st.poll=null}};
+const onEv=ev=>{if(!ev||!ev.event)return;const e=ev.event;if(e==='telemetry'&&ev.snapshot)renderSnap(ev.snapshot);else if(e==='sms_received'){toast(`收到新短信（卡槽 ${ev.message.slot}）：${ev.message.number}`,'ok',5000);if(st.smOk&&ev.message.slot===st.smSlot){st.sms.unshift(ev.message);drawSms()}}else if(e==='sim_slots_changed'){st.slots=ev.slots||[];if(st.tab==='esim')drawSlots();toast('检测到 SIM 卡槽变化')}else if(e==='esim_profiles_changed'){toast(`卡槽 ${ev.slot} Profile 已变更`);if(st.esOk&&ev.slot===st.esSlot)refEsimSlot(st.esSlot)}else if(e==='esim_notification_pending'){toast(`卡槽 ${ev.slot} 新增待上报通知 (#${ev.notification.sequence})`,'wn');if(st.esOk&&ev.slot===st.esSlot)refEsimSlot(st.esSlot)}else if(e==='esim_download_progress')setStg(ev.stage);else if(e==='stock_fallback')toast('系统触发原厂回退：'+(ev.reason||''),'wn',8000)};
+const connWs=()=>{if(st.wst){clearTimeout(st.wst);st.wst=null}let ws;try{ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/api/ws')}catch{startPoll();return}st.ws=ws;ws.onopen=()=>{st.retry=2000;stopPoll();setCn('ok','实时连接',true)};ws.onmessage=e=>{try{onEv(JSON.parse(e.data))}catch{}};ws.onerror=()=>{try{ws.close()}catch{}};ws.onclose=()=>{if(st.ws!==ws)return;st.ws=null;setCn('wn','轮询回退');startPoll();st.wst=setTimeout(connWs,st.retry);st.retry=Math.min(st.retry+1000,5000)}};
+const init=()=>{
+qa('[data-i]').forEach(n=>n.prepend(ico(n.dataset.i,n.classList.contains('bm')?20:n.classList.contains('mb')?16:0)));
+for(const[id,l,sh,ic]of NAV){$('sideNav').appendChild(el('button',{c:'nb'+(id===st.tab?' on':''),type:'button','data-t':id,onclick:()=>swTab(id)},ico(ic),el('span',null,l),el('span',{c:'bdg',id:'b-'+id})));$('botNav').appendChild(el('button',{c:'bb'+(id===st.tab?' on':''),type:'button','data-t':id,onclick:()=>swTab(id)},ico(ic),el('span',null,sh)))}
+const addC=(id,ls,at,fn)=>{const g=$(id);for(const[v,t,d]of ls)g.appendChild(el('button',{type:'button',c:'cc',[at]:v,onclick:e=>run(e.currentTarget,()=>fn(v,t))},el('b',null,t),el('span',null,d)))};
+addC('nmGrid',[['auto','Auto 自动','由基带自动驻留最佳网络'],['prefer_5g','5G + 4G 优先','优先 5G，弱网无缝回落 4G'],['5g','5G SA 仅 5G','强制锁定 5G，杜绝回落 4G'],['4g','4G Only 仅 4G','省电稳连，适合 5G 边缘区']],'data-nm',async(v,t)=>{await post('modem/mode',{mode:v});ok('已切换制式：'+t);await loadCfg()});
+addC('pxGrid',[['direct','直连 Direct','全部直连，撤销透明代理规则'],['rule','规则 Rule','国内 IP 直连，海外智能分流'],['global','全局 Global','全部流量经由代理节点转发']],'data-pm',async(v,t)=>{await post('proxy/mode',{mode:v});ok('代理模式已切换为 '+t);await loadCfg()});
+addC('chGrid',[[0,'常规满充','充至 100% 满电，适合外出追求最长续航。'],[1,'80% 电池保护','充至 80% 自动停充，有效延缓鼓包与寿命衰减。'],[2,'0mA 真旁路直供','外接供电直通主板，电池零充放电流，适合长期固定使用。']],'data-cp',async(v,t)=>{await post('power/charge-policy',{policy:v});ok('已应用充电策略：'+t);await loadCfg()});
+const addCh=(id,ls,set,cls,pre)=>{const bx=$(id);for(const b of ls)bx.appendChild(el('button',{type:'button',c:'cpb '+cls,'data-b':b,onclick:()=>{set.has(b)?set.delete(b):set.add(b);syncChips()}},pre+b))};
+addCh('nrC',NR_B,st.nr,'','n');addCh('lteC',LTE_B,st.lte,'lte','B');$('pxUi').href='http://'+(location.hostname||'192.168.0.1')+':9090/ui';
+const rd=b=>run(b,async()=>{toast('正在触发 5G 重新拨号…','',2500);await post('modem/redial');ok('5G 重拨指令已执行')});
+$('qRedial').onclick=$('mRedial').onclick=e=>rd(e.currentTarget);
+$('oV4').onclick=()=>{if(st.snap&&st.snap.modem.ipv4)copy(st.snap.modem.ipv4,'IPv4')};$('oV6').onclick=()=>{if(st.snap&&st.snap.modem.ipv6)copy(st.snap.modem.ipv6,'IPv6')};
+const pEx=s=>s.split(/[,，\s]+/).map(x=>+x.trim()).filter(n=>Number.isInteger(n)&&n>0&&n<=65535);
+const lk=async(b,msg)=>{if(!b.lte.length&&!b.nr.length){toast('请至少选择一个频段，或点击「解除全部锁频」','wn');return}await post('modem/bands',b);ok(msg);await loadCfg()};
+const ulk=async()=>{await post('modem/unlock-bands');st.nr.clear();st.lte.clear();$('exNr').value=$('exLte').value='';syncChips();ok('已解除全部基带锁频');await loadCfg()};
+$('pUnlk').onclick=$('clBnd').onclick=e=>run(e.currentTarget,ulk);
+$('pFast').onclick=e=>run(e.currentTarget,()=>{st.nr=new Set([41,78]);st.lte.clear();$('exNr').value=$('exLte').value='';syncChips();return lk({lte:[],nr:[41,78]},'已锁定高速 5G：n41 + n78')});
+$('pNoN1').onclick=e=>run(e.currentTarget,()=>{st.nr=new Set([28,41,78,79]);st.lte=new Set([3,7,8,38,39,40,41]);$('exNr').value=$('exLte').value='';syncChips();return lk({lte:[3,7,8,38,39,40,41],nr:[28,41,78,79]},'已应用「避开 n1 窄带」锁频方案')});
+$('apBnd').onclick=e=>run(e.currentTarget,()=>lk({lte:[...new Set([...st.lte,...pEx($('exLte').value)])].sort((a,b)=>a-b),nr:[...new Set([...st.nr,...pEx($('exNr').value)])].sort((a,b)=>a-b)},'自定义基带锁频已应用'));
+$('roamSw').onclick=()=>{st.roam=!st.roam;tg($('roamSw'),'on',st.roam);$('roamSw').setAttribute('aria-checked',String(st.roam))};
+$('apnF').onsubmit=e=>{e.preventDefault();run(e.submitter,async()=>{const c=await api('config');c.modem.apn=$('apnI').value.trim()||null;c.modem.roaming=st.roam;c.wifi.passphrase=null;await api('config','PUT',c);ok('APN 与漫游配置已保存');await loadCfg()})};
+qa('#esTabs button').forEach(b=>{b.onclick=()=>{st.picked=true;pickSlot(b.dataset.slot)}});$('esRef').onclick=e=>run(e.currentTarget,refEsimAll);
+$('dlCd').addEventListener('input',chkLpa);$('dlCd').addEventListener('paste',()=>setTimeout(()=>{const x=extLpa($('dlCd').value);if(x&&x!==$('dlCd').value.trim()&&x.startsWith('LPA:1$')){$('dlCd').value=x;toast('已自动提取 LPA 激活码','',2000)}chkLpa()},10));
+$('dlF').onsubmit=e=>{e.preventDefault();const sl=+$('dlS').value,cd=extLpa($('dlCd').value),cc=$('dlCc').value;if(!cd.startsWith('LPA:1$')){toast('请输入合法的 LPA:1$... 激活码','wn');return}run($('dlBtn'),async()=>{setStg('authenticating');try{const r=await post('esim/download',{slot:sl,activation_code:cd,confirmation_code:cc||null});setStg('reporting');txt('dlSt','安装成功！ICCID: '+(r.iccid||''));ok('eSIM Profile 安装成功'+(r.iccid?` (${mIcc(r.iccid,false)})`:''),5000);$('dlCd').value=$('dlCc').value='';chkLpa();if(sl===st.esSlot)await refEsimSlot(sl)}catch(er){txt('dlSt','下载失败：'+er.message);throw er}})};
+$('rpAll').onclick=e=>run(e.currentTarget,async()=>{const ls=st.notifs.slice();for(const n of ls)await post('esim/notifications/report',{slot:st.esSlot,sequence:n.sequence});ok(`已全部上报 ${ls.length} 条通知`);await refEsimSlot(st.esSlot)});
+$('wfSw').onclick=e=>run(e.currentTarget,async()=>{const nx=!(st.snap&&st.snap.wifi&&st.snap.wifi.enabled);await post('wifi/toggle',{enabled:nx});ok(nx?'已开启 Wi-Fi 热点':'已关闭 Wi-Fi 热点');await loadCfg()});
+$('wfB').onchange=()=>syncWfB(true);$('wfEye').onclick=()=>{const i=$('wfP'),s=i.type==='password';i.type=s?'text':'password';$('wfEye').textContent=s?'隐藏':'显示'};
+$('wfF').onsubmit=e=>{e.preventDefault();run(e.submitter,async()=>{await api('wifi/config','PUT',{enabled:true,ssid:$('wfS').value.trim(),passphrase:$('wfP').value||null,band:$('wfB').value,channel:+$('wfC').value,bandwidth:$('wfW').value});$('wfP').value='';ok('Wi-Fi 7 配置已应用');await loadCfg()})};
+qa('#pxSeg button').forEach(b=>{b.onclick=()=>{st.pxEn=b.dataset.e;qa('#pxSeg button').forEach(x=>tg(x,'on',x===b))}});
+$('pxGo').onclick=e=>run(e.currentTarget,async()=>{await post('proxy/start',{engine:st.pxEn});ok('已启动代理：'+st.pxEn);await loadCfg()});
+$('pxSp').onclick=e=>run(e.currentTarget,async()=>{await post('proxy/stop');ok('已停止代理');await loadCfg()});
+$('pxF').onsubmit=e=>{e.preventDefault();run(e.submitter,async()=>{await post('proxy/subscription',{url:$('pxU').value.trim()});$('pxU').value='';ok('订阅已校验并更新')})};
+qa('#smTabs button').forEach(b=>{b.onclick=()=>loadSms(b.dataset.slot)});$('smRef').onclick=e=>run(e.currentTarget,()=>loadSms(st.smSlot));$('smTx').addEventListener('input',()=>txt('smCc',$('smTx').value.length+' 字'));
+$('smF').onsubmit=e=>{e.preventDefault();const sl=+$('smS').value,to=$('smTo').value.trim(),tx=$('smTx').value;run(e.submitter,async()=>{if(!await modal({title:'确认发送短信',body:`卡槽：卡槽 ${sl}\n收件号码：${to}\n\n${tx}`,ok:'立即发送'}))return;await post('sms/send',{slot:sl,to,text:tx});$('smTx').value='';txt('smCc','0 字');ok('短信发送成功');if(sl===st.smSlot)await loadSms(sl)})};
+$('brR').addEventListener('input',()=>txt('brV',$('brR').value+'%'));$('brAp').onclick=e=>run(e.currentTarget,async()=>{const p=+$('brR').value;await post('screen/brightness',{percent:p});ok(`屏幕亮度已设为 ${p}%`)});
+$('scOn').onclick=e=>run(e.currentTarget,async()=>{await post('screen/power',{on:true});ok('已点亮机身小屏')});$('scOf').onclick=e=>run(e.currentTarget,async()=>{await post('screen/power',{on:false});ok('已关闭机身小屏')});
+$('rlCfg').onclick=e=>run(e.currentTarget,async()=>{await loadCfg();toast('已刷新配置','',1800)});
+const syA=(id,p,t,b,o)=>{$(id).onclick=async()=>{if(!await modal({title:t,body:b,ok:o,danger:true}))return;await run($(id),async()=>{await post(p);toast(t+'指令已发送，设备即将断开连接','wn',6000)})}};
+syA('sySt','system/switch-stock','切回原厂系统重启','将保存原厂启动标记、释放接管资源并恢复中兴原厂系统，当前连接将中断。确认继续？','确认切回原厂');
+syA('syRb','system/reboot','重启设备','设备将立即重启，5G 网络与 Wi-Fi 将中断约 30–60 秒。确认重启？','确认重启');
+syA('sySd','system/shutdown','安全关机','设备将安全保存充电状态并关机，后续需手动按电源键开机。确认关机？','确认关机')
+};
+(async()=>{init();connWs();const[h,s]=await Promise.all([api('health').catch(()=>({ok:false,mode:'monitor'})),api('status').catch(()=>null),loadCfg().catch(e=>toast('读取配置失败：'+e.message,'wn'))]);if(h&&h.mode)st.hm=h.mode;if(s)renderSnap(s)})();
+})();
+</script>
+</body>
+</html>

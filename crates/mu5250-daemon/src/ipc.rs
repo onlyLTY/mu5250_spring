@@ -1,0 +1,263 @@
+use super::*;
+use mu5250_proto::ipc::MAX_FRAME_BYTES;
+use std::{
+    collections::HashSet,
+    io,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    path::Path,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    task::JoinSet,
+    time::{self, MissedTickBehavior},
+};
+
+pub fn bind(path: &Path) -> Result<UnixListener> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        ensure!(metadata.file_type().is_socket(), "指定路径不是套接字");
+        match std::os::unix::net::UnixStream::connect(path) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => std::fs::remove_file(path)?,
+            _ => anyhow::bail!("已有守护进程监听该套接字"),
+        }
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+pub async fn serve(listener: UnixListener, app: App) -> Result<()> {
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            _=app.stopped()=>break,
+            accepted=listener.accept()=>{
+                let (stream,_)=accepted?;
+                let shared=app.clone();
+                clients.spawn(async move{
+                    if let Err(e)=client(stream,shared).await{tracing::debug!("IPC 连接已关闭，{e}")}
+                });
+            },
+            _=clients.join_next(),if !clients.is_empty()=>{}
+        }
+    }
+    let _ = time::timeout(Duration::from_secs(2), async {
+        while clients.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
+async fn client(socket: UnixStream, app: App) -> Result<()> {
+    let (reader, mut writer) = socket.into_split();
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    let mut subscribed = false;
+    let mut events = app.events.subscribe();
+    let mut telemetry = time::interval(Duration::from_secs(1));
+    let mut jobs = JoinSet::new();
+    let mut pending = HashSet::new();
+    loop {
+        // read_until 在 select 取消时保留已读字节，剩余预算须按本帧重新计算。
+        let mut limited = (&mut reader).take((MAX_FRAME_BYTES + 1 - buf.len()) as u64);
+        let message = tokio::select! {
+            _=app.stopped(),if jobs.is_empty()=>break,
+            response=jobs.join_next(),if !jobs.is_empty()=>{
+                let (id,data)=response.unwrap()?;
+                pending.remove(&id);
+                IpcMessage::Response{id,data}
+            }
+            r=limited.read_until(b'\n',&mut buf),if !app.stopping()&&pending.len()<32=>{
+                if r?==0&&buf.is_empty(){break}
+                let decoded=IpcMessage::decode_line(&buf);
+                let (id,data)=match decoded{
+                    Ok(IpcMessage::Request{id,data})=>(id,data),
+                    Err(mu5250_proto::ipc::IpcError::Invalid(_))=>{
+                        let IpcMessage::Request{id,data}=serde_json::from_slice(&buf)? else{break};
+                        (id,data)
+                    },
+                    _=>break
+                };
+                buf.clear();
+                let reply=if let Err(e)=data.validate(){error(ErrorCode::InvalidRequest,e)}
+                else if pending.contains(&id){error(ErrorCode::Busy,"请求编号重复")}
+                else{match data{
+                    IpcRequest::Subscribe{interval_ms}=>{
+                        events=app.events.subscribe();
+                        telemetry=time::interval(Duration::from_millis(interval_ms.into()));
+                        telemetry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                        subscribed=true;
+                        IpcResponse::Ok
+                    }
+                    IpcRequest::Unsubscribe=>{subscribed=false;IpcResponse::Ok}
+                    req=>{
+                        pending.insert(id);
+                        let shared=app.clone();
+                        jobs.spawn(async move{(id,shared.dispatch(id,req).await)});
+                        continue
+                    }
+                }};
+                IpcMessage::Response{id,data:reply}
+            }
+            event=events.recv(),if subscribed=>{
+                let Ok(data)=event else{continue};
+                IpcMessage::Event{data}
+            }
+            _=telemetry.tick(),if subscribed=>IpcMessage::Event{data:IpcEvent::Telemetry{snapshot:Box::new(app.status())}},
+        };
+        time::timeout(
+            Duration::from_secs(5),
+            writer.write_all(&message.encode_line()?),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+pub fn request(path: &Path, data: IpcRequest) -> Result<IpcResponse> {
+    use std::io::Write;
+    let mut stream = std::os::unix::net::UnixStream::connect(path)?;
+    stream.write_all(&IpcMessage::Request { id: 1, data }.encode_line()?)?;
+    let mut reader = io::BufReader::new(stream);
+    while let Some(msg) = IpcMessage::read_from(&mut reader)? {
+        if let IpcMessage::Response { id: 1, data } = msg {
+            return Ok(data);
+        }
+    }
+    anyhow::bail!("守护进程已关闭连接")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn fragmented_request_unsubscribe_and_oversize() {
+        let app = App::new(
+            Mode::Monitor,
+            Path::new("unused").into(),
+            AppConfig::default(),
+        )
+        .unwrap();
+        let (client_side, server) = UnixStream::pair().unwrap();
+        let handler = tokio::spawn(client(server, app.clone()));
+        let mut stream = BufReader::new(client_side);
+        let mut line = Vec::new();
+        let request = IpcMessage::Request {
+            id: 9,
+            data: IpcRequest::GetStatus,
+        }
+        .encode_line()
+        .unwrap();
+        stream.get_mut().write_all(&request[..10]).await.unwrap();
+        tokio::task::yield_now().await;
+        stream.get_mut().write_all(&request[10..]).await.unwrap();
+        stream.read_until(b'\n', &mut line).await.unwrap();
+        assert!(matches!(
+            IpcMessage::decode_line(&line).unwrap(),
+            IpcMessage::Response {
+                id: 9,
+                data: IpcResponse::Status { .. }
+            }
+        ));
+        let mut subscribe = IpcMessage::Request {
+            id: 10,
+            data: IpcRequest::Subscribe { interval_ms: 1000 },
+        }
+        .encode_line()
+        .unwrap();
+        subscribe.extend(
+            IpcMessage::Request {
+                id: 11,
+                data: IpcRequest::Unsubscribe,
+            }
+            .encode_line()
+            .unwrap(),
+        );
+        stream.get_mut().write_all(&subscribe).await.unwrap();
+        loop {
+            line.clear();
+            stream.read_until(b'\n', &mut line).await.unwrap();
+            if matches!(
+                IpcMessage::decode_line(&line).unwrap(),
+                IpcMessage::Response {
+                    id: 11,
+                    data: IpcResponse::Ok
+                }
+            ) {
+                break;
+            }
+        }
+        app.emit(IpcEvent::SimSlotsChanged { slots: vec![] });
+        stream
+            .get_mut()
+            .write_all(&vec![b'x'; MAX_FRAME_BYTES + 1])
+            .await
+            .unwrap();
+        line.clear();
+        assert_eq!(stream.read_until(b'\n', &mut line).await.unwrap(), 0);
+        handler.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn concurrent_clients_events_and_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Monitor,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        let path = dir.path().join("ipc.sock");
+        let handle = tokio::spawn(serve(bind(&path).unwrap(), app.clone()));
+        let mut readers = vec![];
+        for _ in 0..2 {
+            let mut s = UnixStream::connect(&path).await.unwrap();
+            s.write_all(
+                &IpcMessage::Request {
+                    id: 17,
+                    data: IpcRequest::Subscribe { interval_ms: 1000 },
+                }
+                .encode_line()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let mut reader = BufReader::new(s);
+            let mut line = vec![];
+            reader.read_until(b'\n', &mut line).await.unwrap();
+            assert_eq!(
+                IpcMessage::decode_line(&line).unwrap(),
+                IpcMessage::Response {
+                    id: 17,
+                    data: IpcResponse::Ok
+                }
+            );
+            readers.push(reader)
+        }
+        app.emit(IpcEvent::SimSlotsChanged { slots: vec![] });
+        for mut reader in readers {
+            let mut seen = [false; 2];
+            for _ in 0..2 {
+                let mut line = vec![];
+                time::timeout(Duration::from_secs(2), reader.read_until(b'\n', &mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match IpcMessage::decode_line(&line).unwrap() {
+                    IpcMessage::Event {
+                        data: IpcEvent::Telemetry { .. },
+                    } => seen[0] = true,
+                    IpcMessage::Event {
+                        data: IpcEvent::SimSlotsChanged { .. },
+                    } => seen[1] = true,
+                    _ => panic!(),
+                }
+            }
+            assert_eq!(seen, [true, true])
+        }
+        let response = tokio::task::spawn_blocking(move || request(&path, IpcRequest::GetStatus))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(response, IpcResponse::Status { .. }));
+        app.request_exit(Action::Exit);
+        handle.await.unwrap().unwrap()
+    }
+}
