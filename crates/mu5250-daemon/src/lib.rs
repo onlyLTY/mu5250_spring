@@ -224,15 +224,27 @@ impl App {
             });
         }
     }
+    fn sample_stock_network(&self, d: &dyn Device) {
+        let (ipv4, ipv6) = net::wan_addresses(d);
+        let wifi = wifi::stock_status(d);
+        self.snapshot.send_modify(|s| {
+            s.modem.connected = ipv4.is_some() || ipv6.is_some();
+            s.modem.ipv4 = ipv4;
+            s.modem.ipv6 = ipv6;
+            s.wifi = wifi;
+        });
+    }
     async fn supervise(self) {
-        if !self.takeover() {
-            return;
-        }
-        loop {
-            if self.stopping() {
-                return;
-            }
-            {
+        while !self.stopping() {
+            if !self.takeover() {
+                // 原厂网络无需等待 NAS 注册或取得本进程的 WDS 会话。
+                let app = self.clone();
+                if let Err(e) =
+                    tokio::task::spawn_blocking(move || app.sample_stock_network(&Linux)).await
+                {
+                    tracing::warn!("原厂网络采样失败，{e}");
+                }
+            } else {
                 let mut rt = self.state.lock().await;
                 if self.stopping() {
                     return;
@@ -800,6 +812,57 @@ impl Runtime {
 #[cfg(test)]
 mod boot_tests {
     use super::*;
+
+    #[test]
+    fn monitor_tracks_single_stack_transitions_without_overwriting_radio() {
+        struct Stock(&'static str, &'static str);
+        impl Device for Stock {
+            fn read(&self, path: &str) -> Option<String> {
+                Some(
+                    match path {
+                        "/sys/class/net/wlan2/operstate" => self.1,
+                        "/sys/class/net/wlan0/operstate" => "down",
+                        _ => return None,
+                    }
+                    .to_owned(),
+                )
+            }
+            fn run(&self, cmd: &str, args: &[&str]) -> Result<String> {
+                Ok(match (cmd, args) {
+                    ("ip", ["addr", "show", "dev", "rmnet_data0"]) => self.0,
+                    ("iw", ["dev", "wlan2", "info"]) => "type AP\nssid B31 5G",
+                    ("iw", ["dev", "wlan2", "station", "dump"]) => "",
+                    _ => panic!("unexpected command {cmd} {args:?}"),
+                }
+                .to_owned())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Monitor,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        app.snapshot
+            .send_modify(|s| s.modem.carrier = Some("中国联通".into()));
+        app.sample_stock_network(&Stock("inet 10.1.2.3/30 scope global", "up"));
+        let s = app.status();
+        assert!(s.modem.connected && s.wifi.enabled);
+        assert_eq!(s.modem.ipv4.unwrap().to_string(), "10.1.2.3");
+        assert_eq!(s.wifi.ssid.as_deref(), Some("B31 5G"));
+
+        app.sample_stock_network(&Stock("inet6 2408::1/64 scope global", "down"));
+        let s = app.status();
+        assert!(s.modem.connected && s.modem.ipv4.is_none());
+        assert_eq!(s.modem.ipv6.unwrap().to_string(), "2408::1");
+        assert_eq!(s.wifi, Default::default());
+
+        app.sample_stock_network(&Stock("inet6 fe80::1/64 scope link", "down"));
+        let s = app.status();
+        assert!(!s.modem.connected && s.modem.ipv4.is_none() && s.modem.ipv6.is_none());
+        assert_eq!(s.modem.carrier.as_deref(), Some("中国联通"));
+    }
 
     #[tokio::test]
     async fn saving_screen_settings_preserves_promoted_boot_mode() {

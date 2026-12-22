@@ -1,4 +1,7 @@
-use crate::uim::{Uim, CARD_LOCK};
+use crate::{
+    codec::QmiError,
+    uim::{Uim, CARD_LOCK},
+};
 use anyhow::{bail, ensure, Result};
 use mu5250_proto::esim::SimSlot;
 use tokio::sync::MutexGuard;
@@ -15,7 +18,14 @@ pub struct Channel {
 impl Channel {
     pub async fn open(uim: Uim, slot: SimSlot) -> Result<Self> {
         let lock = CARD_LOCK.lock().await;
-        let id = uim.open_logical_channel(slot, &ISDR).await?;
+        let id = uim.open_logical_channel(slot, &ISDR).await.map_err(|err| {
+            match err.downcast_ref::<QmiError>() {
+                Some(QmiError::Other(0x0050 | 0x004a | 0x0010)) => err.context(
+                    "not_euicc：当前卡槽为普通实体 SIM 卡（未检测到 SGP.22 eUICC ISD-R 应用）",
+                ),
+                _ => err,
+            }
+        })?;
         Ok(Self {
             uim,
             slot,
@@ -111,6 +121,30 @@ pub(crate) async fn mock_apdu(io: &mut crate::mock::Mock, reply: &[u8]) -> Vec<u
 mod tests {
     use super::*;
     use crate::{codec::TlvBuilder, mock::Mock};
+    #[tokio::test]
+    async fn isdr_open_distinguishes_physical_sim_from_other_failures() {
+        for (code, not_euicc) in [(80, true), (74, true), (16, true), (3, false), (81, false)] {
+            let (uim, mut io) = Mock::pair();
+            let (result, ()) = tokio::join!(Channel::open(uim, SimSlot::Slot1), async {
+                let req = io.next().await;
+                assert_eq!(req.msg_id, 0x42);
+                assert_eq!(&req.tlvs.require(0x10).unwrap()[1..], &ISDR);
+                io.emit(
+                    2,
+                    req.txn_id,
+                    0x42,
+                    TlvBuilder::new().put(2, [1, 0, code, 0]),
+                );
+            });
+            let err = result.err().unwrap();
+            assert_eq!(err.to_string().contains("not_euicc"), not_euicc);
+            assert_eq!(
+                err.downcast_ref::<QmiError>(),
+                Some(&QmiError::from(u16::from(code)))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn segments_and_get_response() {
         let (uim, mut io) = Mock::pair();

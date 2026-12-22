@@ -61,7 +61,7 @@ cargo test --workspace
 
 ## 两步无损实机上手教程
 
-确保已获取 MU5250 的 root SSH（默认 `root@192.168.0.1`）或 USB ADB 调试权限。`scripts/deploy.sh` 默认先上传到同目录 `.tmp` 临时文件、校验非空与权限后再原子替换，不会半截破坏设备文件。
+确保已获取 MU5250 的 root SSH（默认 `root@192.168.0.1`）或 USB ADB 调试权限。SSH 部署通过标准输入将文件传给原厂 Dropbear 的远端 `cat` 命令。两种传输方式均先写入同目录 `.tmp` 文件，校验非空并设置权限后再原子替换。
 
 脚本完整用法：
 
@@ -95,7 +95,7 @@ cargo test --workspace
   --http-addr 127.0.0.1:18080
 ```
 
-在开发机另开终端执行 `ssh -L 18080:127.0.0.1:18080 root@192.168.0.1`，即可在浏览器打开 `http://127.0.0.1:18080/` 实时只读查看信号、载波、电池、温区与 eSIM 信息。
+在开发机另开终端执行 `ssh -L 18080:127.0.0.1:18080 root@192.168.0.1`，即可在浏览器打开 `http://127.0.0.1:18080/` 查看信号、载波、WAN 地址、Wi-Fi 热点、电池、温区与 eSIM 信息。`monitor` 每两秒读取一次原厂网络状态，`rmnet_data0` 上有任一 `scope global` 地址即显示已连接。小屏的 Quick 页也显示 WAN 地址与热点信息，双频同时开启时优先显示 `wlan2`。
 
 ### Step 2：启用带 90s 看门狗与自动回退的安全 `once` 接管
 
@@ -117,7 +117,7 @@ ssh root@192.168.0.1 reboot
 ```
 
 重启后的安全流转如下：
-1. `mu5250-boot decide-boot` 先将持久启动模式写回 `stock` 并落盘同步，再放行本次 `custom` 启动。
+1. `mu5250-boot decide-boot` 先将持久启动模式写回 `stock` 并落盘同步，再放行本次 `custom` 启动。启动白名单保留原厂 `S10adbd.init`，可通过 USB ADB 独立访问设备。
 2. `mu5250-boot launch` 启动 `mu5250d --mode takeover` 与 `mu5250-ui`，并在 **90 秒**内循环核验四项就绪指标：`mu5250d` 存活、`br-lan` 已配置 `192.168.0.1`、SSH 22 端口可连（必要时自动拉起保底 dropbear）、`http://127.0.0.1:80/api/health` 返回 200。
 3. **若 90 秒内全部就绪**：自动清零失败计数、确认 A/B 槽位成功（`/sbin/abctl --set_success`），并将启动模式由 `once` 正式提升为 `persistent`（后续开机持续接管）。
 4. **若超时或进程异常**：自动中止接管、复位充电芯片与网络挂载、按原厂顺序热重放被跳过的服务，并写入 `/data/mu5250_spring/state/last_rollback_report.log`；因为持久模式在步骤 1 已写回 `stock`，再次重启也会稳妥回到原厂。
@@ -209,7 +209,7 @@ mu5250d [--config <path>] [--socket <path>] [--http-addr <addr>] [--mode monitor
 本方案按“物理优先 > 静态哨兵 > 自动看门狗 > 主动切回/卸载”建立四道独立防线，任一业务进程崩溃都不会导致设备变砖或失联：
 
 ### 1. 硬件复位孔 `gpio-93`（最高优先级，无需网络或屏幕）
-- 关机或重启上电瞬间，用卡针按住机身 **Reset 复位孔**（对应 `/sys/kernel/debug/gpio` 中的 `gpio-93 ... in lo`）。
+- 关机或重启上电瞬间，用卡针按住机身 **Reset 复位孔**。按下时 `/sys/kernel/debug/gpio` 显示 `gpio93 : in low`（B31 TLMM）或 `gpio-93 ... in lo`（gpiolib）。
 - `mu5250-boot decide-boot` 检测到低电平后立即将启动模式重置为 `stock`、清零失败计数并放行原厂 OpenWrt 完整启动。
 
 ### 2. `DISABLE` 持久化哨兵

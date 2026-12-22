@@ -84,6 +84,30 @@ fn disable_precedes_gpio_but_both_restore_modem_recovery() {
 }
 
 #[test]
+fn reset_requires_gpio93_input_low_on_the_same_line() {
+    let (_dir, p) = fixture();
+    p.set_mode(BootMode::Custom, false).unwrap();
+    let gpio = p.path("/sys/kernel/debug/gpio");
+    for released in [
+        " gpio91  : in  low  func0 2mA pull down\n gpio93  : in  high func0 2mA pull up\n",
+        "gpio930 : in low\ngpio93 : out low\ngpio-93 (rst-key) in hi",
+        "gpio93 : in high pull low\ngpio-93 (rst-key) in\nlo",
+    ] {
+        put(&gpio, released);
+        assert_eq!(decide(&p, true).unwrap().mode, "custom", "{released}");
+    }
+    for pressed in [
+        " gpio93  : in  low  func0 2mA pull up",
+        "gpio93: in lo",
+        "gpio-93 (rst-key) in lo IRQ",
+        "gpio-93 (rst-key) in low IRQ",
+    ] {
+        put(&gpio, pressed);
+        assert_eq!(decide(&p, true).unwrap().reason, "gpio-93", "{pressed}");
+    }
+}
+
+#[test]
 fn stock_missing_binaries_and_invalid_config_fail_closed() {
     let (_dir, p) = fixture();
     assert_eq!(decide(&p, false).unwrap().mode, "stock");
@@ -300,6 +324,8 @@ fn installer_and_shell_dispatch_preserve_stock() {
         "S09boot",
         "S09qseecomd.init",
         "S09ssgtzd.init",
+        "S10adbd.init",
+        "adbd.init",
         "S10wlan-cnss.init",
         "S11sysctl",
         "S12rmtstorage.init",

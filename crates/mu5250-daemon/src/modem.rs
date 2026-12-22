@@ -9,7 +9,7 @@ use mu5250_qmi::{
     dms::Dms,
     euicc::{Es9Client, EuiccManager, TrustProfile},
     uim::Uim,
-    wds::{DialOptions, PacketStatus, Settings, Wds, WdsDialer},
+    wds::{DialOptions, PacketStatus, Settings, WdsDialer},
     wms::{pdu, Incoming, Wms},
 };
 use mu5250_sys::ipa;
@@ -387,16 +387,6 @@ pub async fn observe_signal(app: App) {
                     s.modem.primary = cells.next();
                     s.modem.ca = cells.collect();
                 });
-                if !app.takeover() {
-                    let settings = async { Wds::connect().await?.current_settings().await }
-                        .await
-                        .ok();
-                    app.snapshot.send_modify(|s| {
-                        s.modem.ipv4 = settings.as_ref().and_then(|v| v.ipv4);
-                        s.modem.ipv6 = settings.and_then(|v| v.ipv6.map(|v| v.0));
-                        s.modem.connected = s.modem.ipv4.is_some() || s.modem.ipv6.is_some();
-                    })
-                }
                 if let Ok(Err(_)) =
                     tokio::time::timeout(Duration::from_secs(3), indications.recv()).await
                 {

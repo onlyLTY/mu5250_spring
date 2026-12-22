@@ -75,6 +75,33 @@ fn all_screens_render_text_to_rotated_rgb565_and_update_partial_regions() {
 }
 
 #[test]
+fn monitor_quick_panel_shows_live_addresses_and_wifi_in_place_of_controls() {
+    use mu5250_proto::{config::WifiBandwidth, TelemetrySnapshot};
+    let mut screen = Screen::new().unwrap();
+    let mut s = TelemetrySnapshot::default();
+    s.modem.connected = true;
+    s.modem.ipv4 = Some("100.64.2.5".parse().unwrap());
+    s.modem.ipv6 = Some("2408::1".parse().unwrap());
+    s.wifi.enabled = true;
+    s.wifi.ssid = Some("B31 5G".into());
+    s.wifi.channel = Some(149);
+    s.wifi.bandwidth = Some(WifiBandwidth::Eht80);
+    model::telemetry(&screen.ui, &s);
+    screen.page(1);
+    screen.draw(true);
+    assert!(screen.ui.get_wan_connected());
+    assert_eq!(screen.ui.get_wan_v4(), "100.64.2.5");
+    assert_eq!(screen.ui.get_wan_v6(), "2408::1");
+    assert_eq!(screen.ui.get_wifi_ssid(), "B31 5G");
+    assert_eq!(screen.ui.get_wifi_radio(), "CH 149   80 MHz");
+    model::telemetry(&screen.ui, &TelemetrySnapshot::default());
+    assert!(!screen.ui.get_wan_connected());
+    assert_eq!(screen.ui.get_wan_v4(), "--");
+    assert_eq!(screen.ui.get_wan_v6(), "--");
+    assert!(screen.ui.get_wifi_radio().is_empty());
+}
+
+#[test]
 fn navigation_and_confirm_dialog_require_two_taps() {
     let mut screen = Screen::new().unwrap();
     let requests = Rc::new(RefCell::new(vec![]));

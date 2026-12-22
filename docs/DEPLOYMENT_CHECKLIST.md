@@ -31,7 +31,7 @@ ssh root@192.168.0.1 '
   uname -a
   df -h /data
   ls -l /etc/rc.common /data/vendor/wifi/hostapd-wlan2.conf /usr/bin/ipacm /usr/sbin/hostapd
-  cat /sys/kernel/debug/gpio | grep gpio-93 || true
+  grep -E "^[[:space:]]*gpio-?93[[:space:]:]" /sys/kernel/debug/gpio || true
 '
 ```
 
@@ -61,7 +61,7 @@ ssh root@192.168.0.1 '
 # ./scripts/deploy.sh --adb --skip-build --monitor
 ```
 
-- [ ] 输出包含 `"ok":true` 与 `"mode":"monitor"`，脚本退出码为 `0`。
+- [ ] 输出包含 `"ok":true` 与 `"mode":"monitor"`，脚本退出码为 `0`，临时进程和套接字已清理。
 - [ ] 设备端已生成 `/data/mu5250_spring/config.toml`（且权限 `0600`），并已自动从原厂 `hostapd-wlan2.conf` 迁移 SSID 与口令：
   ```sh
   # [设备端]
@@ -93,6 +93,7 @@ mu5250-qmi-cli euicc-notifications 2
 - [ ] `wda-check` 返回 `raw-ip` + `QMAPv5` 数据格式。
 - [ ] `sim-status` 正确识别双卡槽与活跃槽位。
 - [ ] `euicc-info` / `euicc-profiles` 正确返回 EID、NVM 剩余空间及 Profile 列表（若 Slot 1 插有外插 eSIM 可同样测 `1`）。
+- [ ] Slot 1 插普通实体 USIM 时，`mu5250-qmi-cli euicc-info 1` 提示 `not_euicc` 和未检测到 ISD-R 应用。
 
 ### 2.3 小屏离屏渲染压测验收
 
@@ -125,6 +126,8 @@ ssh -N -L 18080:127.0.0.1:18080 root@192.168.0.1
 
 - [ ] 浏览器访问 `http://127.0.0.1:18080/` 正常加载登录框，使用初始口令 `mu5250` 可成功登录。
 - [ ] 右上角状态徽章显示 `Stock · 监测` 且 WebSocket 指示灯为在线，信号、速率、电池、温区、eSIM 卡片均有数据。
+- [ ] 对照设备端的 `ip addr show dev rmnet_data0`，确认快照和 Web 中的 WAN 地址与 `scope global` 一致。仅有 IPv4 或仅有 IPv6 时均显示已连接。
+- [ ] 对照 `iw dev wlan2 info` 或 `iw dev wlan0 info`，确认热点名称、信道及带宽与 Web 显示一致。双频同时开启时优先显示 `wlan2`。
 - [ ] 验证防 DNS Rebinding 生效（非法 `Host` 头被拒）：
   ```sh
   # [宿主机] 预期返回 HTTP 403
@@ -178,7 +181,7 @@ cat /tmp/.mu5250-boot-decision
 cat /sys/module/qcom_dload_mode/parameters/download_mode
 
 # 检查核心进程与内存释放效果
-ps | grep -E 'mu5250|hostapd|ipacm|dnsmasq|odhcpd|dropbear' | grep -v grep
+ps | grep -E 'mu5250|hostapd|ipacm|dnsmasq|odhcpd|dropbear|adbd' | grep -v grep
 ps | wc -l
 free -m
 
@@ -187,6 +190,7 @@ curl -s http://127.0.0.1/api/health && echo
 netstat -lntp 2>/dev/null || ss -lntp 2>/dev/null || cat /proc/net/tcp
 ```
 
+- [ ] 通过 USB 连接设备后，在宿主机执行 `adb shell id`，确认接管后仍能独立使用 ADB。
 - [ ] `mu5250-bootctl status` 显示：
   - `running_mode=custom`
   - `boot_mode=persistent`（证明已在 90 秒内通过看门狗四项校验并自动从 `once` 晋升）

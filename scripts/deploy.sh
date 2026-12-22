@@ -98,7 +98,7 @@ for file in $files; do
     if [ "$transport" = adb ]; then
         device_adb push "$artifact" "$base/$file.tmp"
     else
-        scp -O "$artifact" "$host:$base/$file.tmp"
+        ssh "$host" "cat > '$base/$file.tmp'" < "$artifact"
     fi
 done
 remote <<INSTALL
@@ -130,7 +130,7 @@ cleanup() {
     wait "$pid" 2>/dev/null || :
     rm -f "$socket"
 }
-trap cleanup EXIT
+trap cleanup 0
 trap 'exit 1' HUP INT TERM
 url=http://127.0.0.1:18080/api/health
 i=0

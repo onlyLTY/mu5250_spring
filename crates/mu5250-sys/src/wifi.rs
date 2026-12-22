@@ -48,6 +48,81 @@ fn interface(band: WifiBand) -> &'static str {
         WifiBand::Ghz2_4 => "wlan0",
     }
 }
+
+/// iw 会把非 ASCII 的 SSID 字节输出为 \xNN。
+fn iw_ssid(s: &str) -> String {
+    let mut bytes = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        if let [b'\\', b'x', hi, lo, suffix @ ..] = rest {
+            if let (Some(h), Some(l)) = (char::from(*hi).to_digit(16), char::from(*lo).to_digit(16))
+            {
+                bytes.push((h * 16 + l) as u8);
+                rest = suffix;
+                continue;
+            }
+        }
+        bytes.push(first);
+        rest = tail;
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| s.to_owned())
+}
+
+/// B31 双频同时开启时优先显示 wlan2。全程只读，不能调用会修改网桥和发射功率的 AccessPoint::status。
+pub fn stock_status(d: &dyn Device) -> WifiTelemetry {
+    for band in [WifiBand::Ghz5, WifiBand::Ghz2_4] {
+        let iface = interface(band);
+        let state = d.read(&format!("/sys/class/net/{iface}/operstate"));
+        let state = state.as_deref().map(str::trim);
+        if !matches!(state, Some("up" | "unknown") | None) {
+            continue;
+        }
+        let info = d.run("iw", &["dev", iface, "info"]).unwrap_or_default();
+        let field = |key: &str| info.lines().find_map(|line| line.trim().strip_prefix(key));
+        let ssid = field("ssid ").filter(|s| !s.is_empty()).map(iw_ssid);
+        if field("type ").is_some_and(|t| t != "AP") || (state != Some("up") && ssid.is_none()) {
+            continue;
+        }
+        let channel_info = field("channel ").unwrap_or_default();
+        let channel = channel_info
+            .split_ascii_whitespace()
+            .next()
+            .and_then(|v| v.parse().ok());
+        let bandwidth = channel_info.split_once("width:").and_then(|(_, width)| {
+            match width.split_ascii_whitespace().next()? {
+                "20" => Some(WifiBandwidth::Eht20),
+                "40" => Some(WifiBandwidth::Eht40),
+                "80" => Some(WifiBandwidth::Eht80),
+                "160" => Some(WifiBandwidth::Eht160),
+                _ => None,
+            }
+        });
+        let ssid = ssid.or_else(|| {
+            d.read(&format!("/data/vendor/wifi/hostapd-{iface}.conf"))?
+                .lines()
+                .find_map(|line| line.strip_prefix("ssid="))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let stations = d
+            .run("iw", &["dev", iface, "station", "dump"])
+            .unwrap_or_default();
+        return WifiTelemetry {
+            enabled: true,
+            ssid,
+            band: Some(band),
+            channel,
+            bandwidth,
+            clients: clients(
+                &stations,
+                &d.read("/tmp/dhcp.leases").unwrap_or_default(),
+                &d.read("/proc/net/arp").unwrap_or_default(),
+            ),
+        };
+    }
+    WifiTelemetry::default()
+}
+
 fn valid_mac(m: &str) -> bool {
     m.len() == 17
         && m.split(':')
@@ -268,8 +343,13 @@ pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
 pub fn clients(stations: &str, leases: &str, arp: &str) -> Vec<WifiClient> {
     let mut result: Vec<WifiClient> = vec![];
     for line in stations.lines().map(str::trim) {
-        if valid_mac(line) {
-            let mac = line.to_lowercase();
+        // hostapd_cli all_sta 直接输出 MAC，iw station dump 输出 Station <MAC> (on <iface>)。
+        let address = line
+            .strip_prefix("Station ")
+            .and_then(|s| s.split_ascii_whitespace().next())
+            .unwrap_or(line);
+        if valid_mac(address) {
+            let mac = address.to_lowercase();
             let lease = leases
                 .lines()
                 .map(|s| s.split_whitespace().collect::<Vec<_>>())
@@ -302,11 +382,23 @@ pub fn clients(stations: &str, leases: &str, arp: &str) -> Vec<WifiClient> {
                 connected_secs: None,
             });
         } else if let Some(c) = result.last_mut() {
-            if let Some(s) = line.strip_prefix("signal=") {
-                c.rssi_dbm = s.parse().ok()
+            if let Some(s) = line
+                .strip_prefix("signal=")
+                .or_else(|| line.strip_prefix("signal:"))
+            {
+                c.rssi_dbm = s
+                    .split_ascii_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
             }
-            if let Some(s) = line.strip_prefix("connected_time=") {
-                c.connected_secs = s.parse().ok()
+            if let Some(s) = line
+                .strip_prefix("connected_time=")
+                .or_else(|| line.strip_prefix("connected time:"))
+            {
+                c.connected_secs = s
+                    .split_ascii_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
             }
         }
     }
@@ -355,6 +447,55 @@ impl AccessPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stock_wifi_prefers_live_wlan2_data_and_only_queries_iw() {
+        let d = crate::mock::Fake::default();
+        d.put("/sys/class/net/wlan2/operstate", "up\n");
+        d.put("/sys/class/net/wlan0/operstate", "up\n");
+        d.put("/data/vendor/wifi/hostapd-wlan2.conf", "ssid=old");
+        d.put("iw dev wlan2 info", "Interface wlan2\n\tssid \\xe4\\xb8\\xad 5G\n\ttype AP\n\tchannel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz\n");
+        d.put("iw dev wlan2 station dump", "Station 00:11:22:aa:bb:cc (on wlan2)\n\tsignal:\t-58 dBm\n\tconnected time:\t123 seconds\n");
+        let wifi = stock_status(&d);
+        assert!(wifi.enabled);
+        assert_eq!(wifi.ssid.as_deref(), Some("中 5G"));
+        assert_eq!(wifi.band, Some(WifiBand::Ghz5));
+        assert_eq!(wifi.channel, Some(149));
+        assert_eq!(wifi.bandwidth, Some(WifiBandwidth::Eht80));
+        assert_eq!(wifi.clients.len(), 1);
+        assert_eq!(wifi.clients[0].connected_secs, Some(123));
+        assert_eq!(wifi.clients[0].rssi_dbm, Some(-58));
+        assert_eq!(d.take(), ["iw dev wlan2 info", "iw dev wlan2 station dump"]);
+    }
+    #[test]
+    fn stock_wifi_skips_managed_interfaces_and_clears_inactive_ap() {
+        let d = crate::mock::Fake::default();
+        d.put("/sys/class/net/wlan2/operstate", "up");
+        d.put("iw dev wlan2 info", "type managed\nssid uplink");
+        d.put("/sys/class/net/wlan0/operstate", "unknown");
+        d.put(
+            "iw dev wlan0 info",
+            "type AP\nssid B31\nchannel 6 (2437 MHz), width: 20 MHz",
+        );
+        let wifi = stock_status(&d);
+        assert_eq!(wifi.ssid.as_deref(), Some("B31"));
+        assert_eq!(wifi.band, Some(WifiBand::Ghz2_4));
+        assert_eq!(wifi.channel, Some(6));
+        assert_eq!(wifi.bandwidth, Some(WifiBandwidth::Eht20));
+        d.put("/sys/class/net/wlan2/operstate", "down");
+        d.put("/sys/class/net/wlan0/operstate", "up");
+        d.put("fail:iw", "");
+        d.put(
+            "/data/vendor/wifi/hostapd-wlan0.conf",
+            "ssid=B31 2G\nchannel=0\n",
+        );
+        let wifi = stock_status(&d);
+        assert!(wifi.enabled);
+        assert_eq!(wifi.ssid.as_deref(), Some("B31 2G"));
+        assert!(wifi.channel.is_none() && wifi.bandwidth.is_none());
+        d.put("/sys/class/net/wlan0/operstate", "down");
+        assert_eq!(stock_status(&d), WifiTelemetry::default());
+    }
+
     #[test]
     fn factory_and_radio() {
         let d = crate::mock::Fake::default();

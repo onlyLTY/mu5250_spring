@@ -2,7 +2,34 @@ use crate::Device;
 use anyhow::{ensure, Result};
 use mu5250_proto::{config::LanConfig, telemetry::TrafficTelemetry};
 use mu5250_qmi::wds::Settings;
-use std::{net::Ipv6Addr, time::Duration};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
+
+/// 原厂拨号会话由其他进程持有。以内核地址作用域为准，保留运营商分配的私网 IPv4。
+pub fn wan_addresses(d: &dyn Device) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let output = d
+        .run("ip", &["addr", "show", "dev", "rmnet_data0"])
+        .unwrap_or_default();
+    let (mut ipv4, mut ipv6) = (None, None);
+    for line in output.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let family = fields.next();
+        let Some(addr) = fields.next().and_then(|s| s.split('/').next()) else {
+            continue;
+        };
+        if !fields.any(|s| s == "scope") || fields.next() != Some("global") {
+            continue;
+        }
+        match family {
+            Some("inet") if ipv4.is_none() => ipv4 = addr.parse().ok(),
+            Some("inet6") if ipv6.is_none() => ipv6 = addr.parse().ok(),
+            _ => {}
+        }
+    }
+    (ipv4, ipv6)
+}
 
 pub fn bridge(d: &dyn Device, lan: &LanConfig) -> Result<()> {
     if !d.exists("/sys/class/net/br-lan") {
@@ -262,6 +289,35 @@ pub fn probe(d: &dyn Device, c: Counters, settings: &[Settings; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stock_wan_reads_only_global_addresses() {
+        let d = crate::mock::Fake::default();
+        let cmd = "ip addr show dev rmnet_data0";
+        d.put(
+            cmd,
+            "42: rmnet_data0@rmnet_ipa0: <UP> mtu 1500\n\
+                    inet 169.254.1.3/16 scope link rmnet_data0\n\
+                    inet 100.64.2.5/30 brd 100.64.2.7 scope global rmnet_data0\n\
+                    inet6 fe80::1/64 scope link\n\
+                    inet6 2408:1234::1/64 scope global dynamic\n",
+        );
+        assert_eq!(
+            wan_addresses(&d),
+            (
+                Some(Ipv4Addr::new(100, 64, 2, 5)),
+                Some("2408:1234::1".parse().unwrap())
+            )
+        );
+        assert_eq!(d.take(), [cmd]);
+        d.put(
+            cmd,
+            "inet6 fe80::1/64 scope link\ninet x/32 scope global\ninet 127.0.0.1/8 scope host",
+        );
+        assert_eq!(wan_addresses(&d), (None, None));
+        d.put("fail:ip", "");
+        assert_eq!(wan_addresses(&d), (None, None));
+    }
+
     #[test]
     fn wan_shutdown_disables_link_and_clears_both_families() {
         let d = crate::mock::Fake::default();

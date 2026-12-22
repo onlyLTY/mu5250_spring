@@ -1,6 +1,6 @@
 use crate::{MainWindow, ProfileRow};
 use mu5250_proto::{
-    config::{ChargePolicy, ProxyMode},
+    config::{ChargePolicy, ProxyMode, WifiBandwidth},
     esim::{EsimProfile, ProfileState},
     telemetry::{Rat, RunningMode, TelemetrySnapshot},
 };
@@ -44,6 +44,17 @@ pub fn set_battery(ui: &MainWindow, level: Option<u8>, mw: Option<i32>) {
 }
 
 pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
+    ui.set_wan_connected(s.modem.connected);
+    ui.set_wan_v4(
+        s.modem
+            .ipv4
+            .map_or_else(|| "--".into(), |ip| ip.to_string().into()),
+    );
+    ui.set_wan_v6(
+        s.modem
+            .ipv6
+            .map_or_else(|| "--".into(), |ip| ip.to_string().into()),
+    );
     let cell = s.modem.primary.as_ref();
     let rat = cell.and_then(|c| c.rat);
     let (badge, name, prefix) = match rat {
@@ -117,6 +128,24 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
     ui.set_cpu(temp(s.thermal.cpu_mc));
     ui.set_modem(temp(s.thermal.modem_mc));
     ui.set_wifi(s.wifi.enabled);
+    ui.set_wifi_ssid(readable(
+        s.wifi.ssid.as_deref().unwrap_or_default(),
+        "Wi-Fi",
+    ));
+    let mut radio = String::new();
+    if let Some(ch) = s.wifi.channel {
+        radio.push_str(&format!("CH {ch}"));
+    }
+    if let Some(bw) = s.wifi.bandwidth {
+        let mhz = match bw {
+            WifiBandwidth::Eht20 => 20,
+            WifiBandwidth::Eht40 => 40,
+            WifiBandwidth::Eht80 => 80,
+            WifiBandwidth::Eht160 => 160,
+        };
+        radio.push_str(&format!("   {mhz} MHz"));
+    }
+    ui.set_wifi_radio(radio.into());
     ui.set_wifi_info(if s.wifi.enabled {
         format!("Wi-Fi   /   {} clients", s.wifi.clients.len()).into()
     } else {

@@ -11,6 +11,9 @@ export component MainWindow inherits Window {
     in-out property <int> tab: 0;
     in property <int> screen: 0;
     in property <bool> online;
+    in property <bool> wan-connected;
+    in property <string> wan-v4;
+    in property <string> wan-v6;
     in property <string> toast;
     in property <bool> failed;
     in-out property <int> confirm: -1;
@@ -30,9 +33,12 @@ export component MainWindow inherits Window {
     in property <string> cpu: "-- C";
     in property <string> modem: "-- C";
     in property <string> wifi-info: "Wi-Fi  --";
+    in property <string> wifi-ssid;
+    in property <string> wifi-radio;
     in property <string> proxy-info: "Proxy off";
     in property <string> esim: "--";
     in property <string> boot-mode: "--";
+    private property <bool> monitor: root.boot-mode == "STOCK";
     in property <int> network: -1;
     in property <int> bands: -1;
     in property <bool> wifi;
@@ -55,8 +61,9 @@ export component MainWindow inherits Window {
         }
         Badge {
             x: 218px; y: 14px; width: 90px;
-            label: !root.online ? "OFFLINE" : root.tab == 3 ? root.boot-mode : "ONLINE";
-            tint: root.online ? Palette.good : Palette.warn;
+            label: !root.online ? "OFFLINE" : root.tab == 3 ? root.boot-mode :
+                root.monitor && !root.wan-connected ? "NO WAN" : "ONLINE";
+            tint: root.online && (!root.monitor || root.wan-connected || root.tab == 3) ? Palette.good : Palette.warn;
         }
         if root.tab == 0: Rectangle {
             Card {
@@ -93,7 +100,12 @@ export component MainWindow inherits Window {
         }
 
         if root.tab == 1: Rectangle {
-            Key { x: 12px; y: 56px; width: 296px; height: 54px; primary: true; large: true; label: "Redial 5G"; tapped => { root.action(Action.redial,0); } }
+            if root.monitor: Card {
+                y: 56px; height: 54px;
+                Label { x: 10px; y: 3px; width: 276px; font-size: 14px; color: Palette.cyan; text: "WAN   " + root.wan-v4; }
+                Label { x: 10px; y: 27px; width: 276px; font-size: 12px; text: root.wan-v6; }
+            }
+            if !root.monitor: Key { x: 12px; y: 56px; width: 296px; height: 54px; primary: true; large: true; label: "Redial 5G"; tapped => { root.action(Action.redial,0); } }
             Caption { x: 15px; y: 123px; text: "NETWORK MODE"; }
             for name[i] in ["Auto", "5G+4G", "5G SA", "4G"]: Key {
                 x: 12px + i * 75px; y: 146px; width: 71px; label: name;
@@ -105,7 +117,12 @@ export component MainWindow inherits Window {
                 width: i == 1 ? 110px : 88px; y: 225px; label: name;
                 selected: root.bands == i; tapped => { root.action(Action.bands,i); }
             }
-            Key {
+            if root.monitor: Card {
+                y: 284px; height: 46px;
+                Label { x: 10px; y: 2px; width: 276px; font-size: 14px; text: root.wifi ? root.wifi-ssid : "Wi-Fi off"; }
+                Caption { x: 10px; y: 24px; width: 276px; text: root.wifi ? root.wifi-radio : ""; }
+            }
+            if !root.monitor: Key {
                 x: 12px; y: 284px; width: 296px; selected: root.wifi;
                 label: root.wifi ? "Wi-Fi   /   On" : "Wi-Fi   /   Off";
                 tapped => { root.action(Action.wifi,root.wifi ? 0 : 1); }

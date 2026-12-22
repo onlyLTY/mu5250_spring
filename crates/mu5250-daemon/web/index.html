@@ -231,6 +231,7 @@ details summary{cursor:pointer;color:var(--cy);font-size:13px;font-weight:600;us
 <section class="pv" id="v-wifi"><div class="gr">
 <div class="cd c5">
 <div class="ch"><h2 class="ct" data-i="wifi">Wi-Fi 7 热点配置</h2><label class="rw ptr"><span class="su" id="wfTxt">已关闭</span><button type="button" class="sw" id="wfSw" role="switch" aria-checked="false" aria-label="Wi-Fi开关"></button></label></div>
+<div id="wfLive" hidden style="overflow-wrap:anywhere"></div>
 <form id="wfF" class="st">
 <div class="fd"><label for="wfS">热点名称 SSID</label><input class="in" id="wfS" required maxlength="32" placeholder="MU5250"></div>
 <div class="fd"><label for="wfP">Wi-Fi 密码（留空保留原密码，8-63位）</label><div class="ig"><input class="in mn" id="wfP" type="password" minlength="8" maxlength="63" autocomplete="new-password" placeholder="留空不修改"><button class="btn sm" type="button" id="wfEye">显示</button></div></div>
@@ -363,6 +364,8 @@ const tw=$('oThm');clr(tw);for(const[nm,mc]of[['CPU 核心',th.cpu_mc],['5G 基�
 txt('sTmp',th.cpu_mc==null?'—':(th.cpu_mc/1000).toFixed(1)+' °C');txt('oSysM',cu?'Custom 模式':'Stock 模式');txt('oUp',fDur(sy.uptime_secs));txt('sUp',fDur(sy.uptime_secs));txt('oLd',sy.load_avg_x1000?sy.load_avg_x1000.map(v=>(v/1000).toFixed(2)).join(' / '):'—');
 if(sy.memory_total_bytes&&sy.memory_available_bytes!=null){const u=Math.max(0,sy.memory_total_bytes-sy.memory_available_bytes),r=clp((u/sy.memory_total_bytes)*100,0,100);txt('oMem',`${fB(u)} / ${fB(sy.memory_total_bytes)} (${r.toFixed(0)}%)`);$('oMemB').style.width=r.toFixed(1)+'%';$('oMemB').className='bf '+(r>85?'bd':r>68?'wn':'cy')}
 const cls=Array.isArray(wf.clients)?wf.clients:[];setBdg('wifi',wf.enabled?String(cls.length):'');$('wfSw').classList.toggle('on',!!wf.enabled);$('wfSw').setAttribute('aria-checked',String(!!wf.enabled));txt('wfTxt',wf.enabled?'已开启':'已关闭');txt('wfCnt',wf.enabled?cls.length+' 台在线':'热点已关闭');
+$('wfF').style.display=cu?'':'none';$('wfSw').disabled=!cu;$('wfLive').hidden=cu;
+if(!cu)txt('wfLive',wf.enabled?[wf.ssid||'热点名称未知',wf.band&&wf.band.replace('ghz',' GHz'),wf.channel&&'信道 '+wf.channel,wf.bandwidth&&wf.bandwidth.replace('eht','')+' MHz'].filter(Boolean).join(' · '):'原厂热点已关闭');
 const cw=$('wfCli');clr(cw);if(!cls.length)cw.appendChild(el('div',{c:'em'},'当前无已连接设备'));else{const tb=el('tbody');for(const c of cls){const r=c.rssi_dbm,rc=r==null?'':r>=-60?'ok':r>=-75?'wn':'bd';tb.appendChild(el('tr',null,el('td',null,el('strong',null,c.hostname||'未知设备')),el('td',{c:'mn'},c.ipv4||'—'),el('td',{c:'mn ptr',title:'点击复制 MAC',onclick:()=>copy(c.mac,'MAC')},c.mac),el('td',null,mkT(rc,r==null?'—':r+' dBm')),el('td',{c:'mn su'},fDur(c.connected_secs))))}cw.appendChild(el('table',null,el('thead',null,el('tr',null,...['主机名','IP 地址','MAC','RSSI','在线时长'].map(h=>el('th',null,h)))),tb))}
 const ps=$('pxSt');ps.textContent=px.running?'运行中':'已停止';ps.style.color=px.running?'var(--ok)':'var(--mu)';txt('pxEn',px.engine||'—');txt('pxMd',{direct:'直连 Direct',rule:'规则 Rule',global:'全局 Global'}[px.mode]||'—');txt('pxNd',px.current_node||'—');setBdg('proxy',px.running?'ON':'');
 if(px.mode)qa('[data-pm]').forEach(x=>x.classList.toggle('on',x.dataset.pm===px.mode));if(b.policy!=null)qa('[data-cp]').forEach(x=>x.classList.toggle('on',+x.dataset.cp===b.policy))

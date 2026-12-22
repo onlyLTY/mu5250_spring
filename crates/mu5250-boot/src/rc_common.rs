@@ -23,7 +23,8 @@ if [ "${MU5250_STOCK_FALLBACK:-0}" != 1 ] && [ "${2:-}" = boot ] && [ -x @BOOT@ 
         case "${1##*/}" in
             S02rpmb.init|S03*|S04*|S05qrng.init|S05tz_log.init|\
             S06smcinvoke.init|S07qcedev.init|S07sfsconfig.init|\
-            S09boot|S09qseecomd.init|S09ssgtzd.init|S10wlan-cnss.init|\
+            S09boot|S09qseecomd.init|S09ssgtzd.init|\
+            S10adbd.init|adbd.init|S10wlan-cnss.init|\
             S11sysctl|S12rmtstorage.init|S15init-mss.init|S16proxy_vote.init|\
             S20reboot-daemon.init|S50qwesd.init) ;;
             S98postboot.init)

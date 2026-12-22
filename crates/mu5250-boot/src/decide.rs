@@ -42,9 +42,9 @@ pub(crate) fn prevent_ramdump(p: &BootPaths) {
 fn reset_pressed(gpio: &str) -> bool {
     gpio.lines().any(|line| {
         let mut words = line.split_whitespace();
-        words.next() == Some("gpio-93")
-            && words.find(|w| *w == "in").is_some()
-            && words.next() == Some("lo")
+        matches!(words.next(), Some("gpio93" | "gpio93:" | "gpio-93"))
+            && words.any(|w| w == "in")
+            && matches!(words.next(), Some("low" | "lo"))
     })
 }
 
