@@ -14,6 +14,11 @@ use tokio::{
 };
 
 pub fn bind(path: &Path) -> Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         ensure!(metadata.file_type().is_socket(), "指定路径不是套接字");
         match std::os::unix::net::UnixStream::connect(path) {

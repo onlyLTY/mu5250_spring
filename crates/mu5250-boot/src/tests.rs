@@ -26,7 +26,7 @@ fn fixture() -> (TempDir, BootPaths) {
     for dir in [
         "/etc/rc.d",
         "/tmp/mu5250",
-        "/run",
+        "/var/run",
         "/data/mu5250_spring/state",
     ] {
         fs::create_dir_all(p.path(dir)).unwrap();

@@ -130,7 +130,7 @@ LPA 位于守护进程内。对外插 eUICC 卡和内置 eUICC 使用统一接�
 
 ## IPC 契约
 
-[ipc.rs](../crates/mu5250-proto/src/ipc.rs) 定义 `/run/mu5250d.sock` 上的 Unix 流套接字协议。服务端应限制本地套接字访问权限，按连接管理订阅。每个 `IpcMessage` 都是一行 UTF-8 JSON，编码以 LF 结束，解码也接受 CRLF。帧上限 1 MiB，含行尾。使用 `encode_line`、`decode_line` 或同一缓冲读取器上的 `read_from`。超长帧关闭连接，半帧 EOF 返回错误。
+[ipc.rs](../crates/mu5250-proto/src/ipc.rs) 定义 `/var/run/mu5250d.sock` 上的 Unix 流套接字协议。服务端应限制本地套接字访问权限，按连接管理订阅。每个 `IpcMessage` 都是一行 UTF-8 JSON，编码以 LF 结束，解码也接受 CRLF。帧上限 1 MiB，含行尾。使用 `encode_line`、`decode_line` 或同一缓冲读取器上的 `read_from`。超长帧关闭连接，半帧 EOF 返回错误。
 
 请求与响应带同一 `u64` 编号，连接内尚未结束的请求编号应唯一。事件可插入任意两个响应之间。命令成功默认返回 `ok`，失败返回 `error`、错误码和可读说明。短信正文中的换行由 JSON 转义。示例中的两行分别是请求和响应。
 

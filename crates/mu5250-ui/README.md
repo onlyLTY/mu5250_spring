@@ -6,7 +6,7 @@ Linux 版使用 Slint 软件渲染、DRM KMS 和 evdev。显示尺寸为 320 × 
 
 | 命令 | 行为 |
 | --- | --- |
-| `mu5250-ui` | 连接 `/run/mu5250d.sock`。使用 `--socket <path>` 可以指定其他 Unix Socket |
+| `mu5250-ui` | 连接 `/var/run/mu5250d.sock`。使用 `--socket <path>` 可以指定其他 Unix Socket |
 | `mu5250-ui --bootsplash` | 读取 `/tmp/.mu5250-boot-stage`，每次写一行，例如 `65\|Starting network` |
 | `mu5250-ui --charger` | 从电池 sysfs 获取电量和功率。短按电源键切换屏幕，长按 1200 ms 写入 `/tmp/.mu5250-charger-poweron` 并退出 |
 | `mu5250-ui --bench` | 使用示例数据离屏绘制 60 帧，四个标签页、启动页和充电页各 10 帧，输出软件渲染耗时 |

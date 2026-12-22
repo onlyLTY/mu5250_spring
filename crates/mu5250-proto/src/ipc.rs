@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read};
 use thiserror::Error;
 
-pub const SOCKET_PATH: &str = "/run/mu5250d.sock";
+pub const SOCKET_PATH: &str = "/var/run/mu5250d.sock";
 /// 含行尾的单帧上限。超限后接收方应关闭该连接。
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 

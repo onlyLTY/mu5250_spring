@@ -50,7 +50,7 @@ cargo test --workspace
 | `dist/mu5250-qmi-cli` | AArch64 静态可执行 | ~2.46 MiB | `/data/mu5250_spring/bin/mu5250-qmi-cli` | 独立 QRTR/QMI 蜂窝诊断、拨号与 SGP.22 eSIM 命令行工具 |
 | `dist/mu5250-ui` | AArch64 静态可执行 | ~2.10 MiB | `/data/mu5250_spring/bin/mu5250-ui` | 320×480 RGB565 DRM 小屏 Slint 界面（主界面、开机画面、关机充电、渲染压测） |
 | `dist/mu5250-boot` | AArch64 静态可执行 | ~1.03 MiB | `/data/mu5250_spring/bin/mu5250-boot` | 独立启动决策器（`decide-boot`）与 90s 看门狗/热回退监管器（`launch`） |
-| `dist/mu5250-ctl` | AArch64 静态可执行 | ~0.80 MiB | `/data/mu5250_spring/bin/mu5250-ctl` | 本地 Unix Socket（`/run/mu5250d.sock`）业务控制客户端 |
+| `dist/mu5250-ctl` | AArch64 静态可执行 | ~0.80 MiB | `/data/mu5250_spring/bin/mu5250-ctl` | 本地 Unix Socket（`/var/run/mu5250d.sock`）业务控制客户端 |
 | `dist/mu5250-bootctl` | AArch64 静态可执行 | ~0.77 MiB | `/data/mu5250_spring/bin/mu5250-bootctl` | 启动意图、`/etc/rc.common` 挂载/卸载、配置初始化与切回原厂控制工具 |
 | `dist/libmu5250_ipacm_shim.so` | AArch64 共享库 | ~9.7 KiB | `/data/mu5250_spring/lib/libmu5250_ipacm_shim.so` | 仅对 `/usr/bin/ipacm` 注入 `LD_PRELOAD` 的 IPAv5.5 兼容适配层 |
 | **合计** | **7 个文件** | **~11.64 MiB** | `/data/mu5250_spring/{bin,lib}` | 全静态无外部库依赖（除原厂 `ipacm` 适配库） |
@@ -155,7 +155,7 @@ ssh root@192.168.0.1 reboot
 
 > 附：`mu5250-boot` 提供 `mu5250-boot decide-boot [--dry-run]`（预演/执行启动决策）与 `mu5250-boot launch`（由 `S98postboot.init` 触发的监管入口）。
 
-### 2. `mu5250-ctl`（守护进程业务控制，默认套接字 `/run/mu5250d.sock`）
+### 2. `mu5250-ctl`（守护进程业务控制，默认套接字 `/var/run/mu5250d.sock`）
 
 通用前置选项：`[--socket <path>] [--json]`。
 
@@ -190,7 +190,7 @@ ssh root@192.168.0.1 reboot
 mu5250-ui [--socket <path>] [--bootsplash | --charger | --bench]
 ```
 
-- 无模式参数：连接 `--socket`（默认 `/run/mu5250d.sock`）运行 320×480 实时交互主界面。
+- 无模式参数：连接 `--socket`（默认 `/var/run/mu5250d.sock`）运行 320×480 实时交互主界面。
 - `--bootsplash` / `--charger`：分别运行开机进度画面与离线充电界面（由 `mu5250-boot` 调度）。
 - `--bench`：离屏渲染 60 帧全屏（覆盖 6 个页面），输出平均/P95/最大帧耗时与等效 FPS。
 
@@ -200,7 +200,7 @@ mu5250-ui [--socket <path>] [--bootsplash | --charger | --bench]
 mu5250d [--config <path>] [--socket <path>] [--http-addr <addr>] [--mode monitor|takeover]
 ```
 
-默认值：`--config /data/mu5250_spring/config.toml`、`--socket /run/mu5250d.sock`、`--http-addr 0.0.0.0:80`、`--mode monitor`。
+默认值：`--config /data/mu5250_spring/config.toml`、`--socket /var/run/mu5250d.sock`、`--http-addr 0.0.0.0:80`、`--mode monitor`。
 
 ---
 
@@ -250,7 +250,7 @@ mu5250d [--config <path>] [--socket <path>] [--http-addr <addr>] [--mode monitor
 
 ## IPC 协议示例
 
-`mu5250d` 在 `/run/mu5250d.sock` 暴露每行一个 JSON 对象的 NDJSON 协议（供 `mu5250-ui`、`mu5250-ctl` 及自定义脚本调用，完整契约见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
+`mu5250d` 在 `/var/run/mu5250d.sock` 暴露每行一个 JSON 对象的 NDJSON 协议（供 `mu5250-ui`、`mu5250-ctl` 及自定义脚本调用，完整契约见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
 
 ```jsonl
 {"type":"request","id":1,"data":{"op":"subscribe","interval_ms":1000}}

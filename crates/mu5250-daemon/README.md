@@ -1,6 +1,6 @@
 # mu5250d 与 mu5250-ctl
 
-`mu5250d` 默认以 `monitor` 运行，配置文件为 `/data/mu5250_spring/config.toml`，Unix Socket 为 `/run/mu5250d.sock`，HTTP 为 `0.0.0.0:80`。原厂管理页面占用 80 端口时可换用其他端口。HTTP 接口可操作短信、eSIM 和关机，当前没有登录校验，监听地址应限定在可信管理网络。
+`mu5250d` 默认以 `monitor` 运行，配置文件为 `/data/mu5250_spring/config.toml`，Unix Socket 为 `/var/run/mu5250d.sock`，HTTP 为 `0.0.0.0:80`。原厂管理页面占用 80 端口时可换用其他端口。HTTP 接口可操作短信、eSIM 和关机，当前没有登录校验，监听地址应限定在可信管理网络。
 
 ```sh
 mu5250d --mode monitor --http-addr 127.0.0.1:8080 --socket /tmp/mu5250d.sock
