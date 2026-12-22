@@ -2524,9 +2524,12 @@ version = "0.1.0"
 name = "mu5250-ui"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "libc",
  "mu5250-proto",
  "slint",
  "slint-build",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,0 +1,105 @@
+export global Palette {
+    out property <color> bg: #050c15;
+    out property <color> card: #101f30;
+    out property <color> edge: #20364b;
+    out property <color> dim: #9db4ca;
+    out property <color> white: #f3f8ff;
+    out property <color> cyan: #45e1f5;
+    out property <color> blue: #75aaff;
+    out property <color> good: #52e5ad;
+    out property <color> warn: #ffbf63;
+    out property <color> bad: #ff8088;
+}
+
+export component Label inherits Text {
+    font-size: 16px;
+    height: 24px;
+    color: Palette.white;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Caption inherits Label {
+    font-size: 12px;
+    height: 18px;
+    letter-spacing: 0.6px;
+    color: Palette.dim;
+}
+
+export component Card inherits Rectangle {
+    x: 12px;
+    width: 296px;
+    border-radius: 14px;
+    background: Palette.card;
+}
+
+export component Badge inherits Rectangle {
+    in property <string> label;
+    in property <color> tint: Palette.cyan;
+    height: 25px;
+    border-radius: 8px;
+    background: root.tint.with-alpha(0.14);
+    Label {
+        width: parent.width; height: parent.height;
+        font-size: 13px; color: root.tint;
+        text: root.label; horizontal-alignment: center;
+    }
+}
+
+export component Key inherits Rectangle {
+    callback tapped();
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> large;
+    height: 46px;
+    border-radius: 11px;
+    background: area.pressed ? #37617a : primary ? Palette.cyan : selected ? #103b49 : danger ? #381c29 : #152639;
+    border-width: selected ? 1px : 0px;
+    border-color: Palette.cyan;
+    Label {
+        width: parent.width - 4px; x: 2px; height: parent.height;
+        horizontal-alignment: center;
+        text: root.label; font-size: root.large ? 18px : 14px;
+        color: root.primary ? Palette.bg : root.selected ? Palette.cyan : root.danger ? Palette.bad : Palette.white;
+    }
+    area := TouchArea { clicked => { root.tapped(); } }
+}
+
+export component Meter inherits Rectangle {
+    in property <string> label;
+    in property <string> reading;
+    in property <int> percent;
+    width: 129px; height: 56px;
+    Caption { x: 0px; y: 0px; text: root.label; }
+    Label { x: 0px; y: 17px; text: root.reading; width: parent.width; }
+    for bar in 10: Rectangle {
+        x: bar * 13px; y: 45px; width: 10px; height: 6px; border-radius: 2px;
+        background: bar * 10 >= root.percent ? #2e4256 :
+            root.percent < 25 ? Palette.bad : root.percent < 52 ? Palette.warn : Palette.good;
+    }
+}
+
+export component NavKey inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> selected;
+    callback tapped();
+    width: 80px; height: 60px;
+    background: area.pressed ? #204259 : selected ? #0e2b39 : transparent;
+    private property <color> tint: selected ? Palette.cyan : Palette.dim;
+    if selected: Rectangle {
+        x: 19px; y: 0px; width: 42px; height: 3px;
+        border-radius: 2px; background: Palette.cyan;
+    }
+    Image {
+        x: 29px; y: 8px; width: 22px; height: 22px;
+        source: root.icon; colorize: root.tint;
+    }
+    Label {
+        y: 30px; width: parent.width; text: root.label;
+        horizontal-alignment: center; color: root.tint; font-size: 13px;
+    }
+    area := TouchArea { clicked => { root.tapped(); } }
+}

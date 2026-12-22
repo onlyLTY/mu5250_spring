@@ -1,11 +1,79 @@
+#[cfg(any(test, target_os = "linux"))]
+mod controller;
+mod drm;
+#[cfg(any(test, target_os = "linux"))]
+mod input;
+#[cfg(any(test, target_os = "linux"))]
+mod ipc_client;
+mod model;
+#[cfg(any(test, target_os = "linux"))]
+mod power;
+#[cfg(target_os = "linux")]
+mod runtime;
+#[cfg(any(test, target_os = "linux"))]
+mod special;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{bail, ensure, Result};
+use drm::{Clip, HEIGHT, WIDTH};
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, RenderingRotation, RepaintBufferType, Rgb565Pixel,
 };
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 use slint::ComponentHandle;
-use std::rc::Rc;
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 slint::include_modules!();
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Main,
+    Bootsplash,
+    Charger,
+    Bench,
+}
+
+struct Options {
+    mode: Mode,
+    socket: PathBuf,
+}
+
+fn options(args: impl IntoIterator<Item = String>) -> Result<Options> {
+    let mut mode = Mode::Main;
+    let mut socket = PathBuf::from(mu5250_proto::ipc::SOCKET_PATH);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let next = match arg.as_str() {
+            "--socket" => {
+                let Some(path) = args.next() else {
+                    bail!("missing --socket path")
+                };
+                ensure!(
+                    !path.is_empty() && !path.starts_with("--"),
+                    "invalid socket path"
+                );
+                socket = path.into();
+                continue;
+            }
+            "--bootsplash" => Mode::Bootsplash,
+            "--charger" => Mode::Charger,
+            "--bench" => Mode::Bench,
+            "--help" | "-h" => {
+                println!("mu5250-ui [--socket <path>] [--bootsplash | --charger | --bench]");
+                std::process::exit(0);
+            }
+            _ => bail!("unknown argument: {arg}"),
+        };
+        ensure!(mode == Mode::Main, "choose one display mode");
+        mode = next;
+    }
+    Ok(Options { mode, socket })
+}
 
 struct Display(Rc<MinimalSoftwareWindow>);
 
@@ -15,30 +83,142 @@ impl Platform for Display {
     }
 }
 
-// 首帧直接渲染到内存，后续由 DRM 提供同格式缓冲区。
-fn render_frame() -> Result<Vec<Rgb565Pixel>, Box<dyn std::error::Error>> {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Display(window.clone())))?;
-    let ui = MainWindow::new()?;
-    window.set_size(slint::PhysicalSize::new(320, 480));
-    ui.show()?;
-    let mut frame = vec![Rgb565Pixel(0); 320 * 480];
-    window.draw_if_needed(|renderer| {
-        renderer.set_rendering_rotation(RenderingRotation::Rotate180);
-        renderer.render(&mut frame, 320);
+struct Screen {
+    window: Rc<MinimalSoftwareWindow>,
+    ui: MainWindow,
+    frame: Vec<Rgb565Pixel>,
+}
+
+impl Screen {
+    fn new() -> Result<Self> {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        slint::platform::set_platform(Box::new(Display(window.clone())))?;
+        let ui = MainWindow::new()?;
+        window.set_size(slint::PhysicalSize::new(WIDTH as _, HEIGHT as _));
+        ui.show()?;
+        Ok(Self {
+            window,
+            ui,
+            frame: vec![Rgb565Pixel(0); WIDTH * HEIGHT],
+        })
+    }
+
+    fn draw(&mut self, full: bool) -> Vec<Clip> {
+        if full {
+            self.window.request_redraw();
+        }
+        let mut clips = vec![];
+        self.window.draw_if_needed(|renderer| {
+            renderer.set_rendering_rotation(RenderingRotation::Rotate180);
+            renderer.set_repaint_buffer_type(if full {
+                RepaintBufferType::NewBuffer
+            } else {
+                RepaintBufferType::ReusedBuffer
+            });
+            let region = renderer.render(&mut self.frame, WIDTH);
+            // Slint's physical region already accounts for rotation.
+            clips.extend(region.iter().filter_map(|(pos, size)| Clip::new(pos, size)));
+        });
+        clips
+    }
+
+    fn page(&self, index: i32) {
+        self.ui.set_screen((index - 3).max(0));
+        self.ui.set_tab(index.min(3));
+    }
+
+    fn bench(&mut self) -> Result<()> {
+        model::sample(&self.ui);
+        let mut samples = Vec::with_capacity(60);
+        for i in 0..60 {
+            self.page(i / 10);
+            self.ui.set_phase((i % 10) as f32 / 10.);
+            slint::platform::update_timers_and_animations();
+            let start = Instant::now();
+            let clips = self.draw(true);
+            samples.push(start.elapsed());
+            ensure!(clips == [Clip::FULL], "incomplete full frame");
+            std::hint::black_box(&self.frame);
+        }
+        samples.sort_unstable();
+        let mean = samples.iter().sum::<Duration>() / 60;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        println!("320x480 RGB565, 60 full frames (6 screens): mean {:.3} ms, p95 {:.3} ms, max {:.3} ms, {:.1} fps",
+            ms(mean),ms(samples[56]),ms(samples[59]),1./mean.as_secs_f64());
+        Ok(())
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn wait_readable(
+    fds: &[std::os::fd::RawFd],
+    delay: Option<Duration>,
+) -> std::io::Result<Vec<bool>> {
+    let mut polls: Vec<_> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: the vector provides one initialized pollfd per descriptor.
+    // ppoll accepts a sub-millisecond timeout for the 16.67 ms frame clock.
+    #[cfg(target_os = "linux")]
+    let n = {
+        let timeout = delay.map(|d| libc::timespec {
+            tv_sec: d.as_secs() as _,
+            tv_nsec: d.subsec_nanos() as _,
+        });
+        unsafe {
+            libc::ppoll(
+                polls.as_mut_ptr(),
+                polls.len() as _,
+                timeout
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                std::ptr::null(),
+            )
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let timeout = delay.map_or(-1, |d| {
+        d.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
     });
-    Ok(frame)
+    #[cfg(not(target_os = "linux"))]
+    let n = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as _, timeout) };
+    if n < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(polls.iter().map(|p| p.revents != 0).collect())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let frame = render_frame()?;
-    println!("mu5250-ui: {} RGB565 pixels (offscreen)", frame.len());
-    Ok(())
-}
-
-#[test]
-fn software_renderer_draws_rgb565_frame() {
-    let frame = render_frame().unwrap();
-    assert_eq!(frame.len(), 320 * 480);
-    assert!(frame.iter().any(|pixel| pixel.0 != frame[0].0));
+fn main() -> Result<()> {
+    let opts = options(std::env::args().skip(1))?;
+    if opts.mode == Mode::Bench {
+        return Screen::new()?.bench();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        runtime::run(opts)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut screen = Screen::new()?;
+        match opts.mode {
+            Mode::Bootsplash => screen.page(4),
+            Mode::Charger => screen.page(5),
+            _ => {}
+        }
+        ensure!(!screen.draw(true).is_empty(), "empty frame");
+        println!(
+            "mu5250-ui: {:?} 320x480 offline preview (Linux DRM required for live UI, socket {})",
+            opts.mode,
+            opts.socket.display()
+        );
+        Ok(())
+    }
 }

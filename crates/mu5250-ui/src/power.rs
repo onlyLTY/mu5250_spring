@@ -1,0 +1,245 @@
+use crate::drm::DisplayBackend;
+use std::time::{Duration, Instant};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    thread,
+};
+
+const DEEP_AFTER: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Awake,
+    ShallowSleep,
+    DeepSleep,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    Tick,
+    Activity,
+    Power,
+    DoubleTap,
+}
+
+pub struct Power {
+    pub state: State,
+    since: Duration,
+    pub timeout_secs: u32,
+}
+
+impl Power {
+    pub fn new(now: Duration, timeout_secs: u32) -> Self {
+        Self {
+            state: State::Awake,
+            since: now,
+            timeout_secs,
+        }
+    }
+
+    pub fn remaining(&self, now: Duration) -> Option<Duration> {
+        let delay = match self.state {
+            State::Awake if self.timeout_secs > 0 => Duration::from_secs(self.timeout_secs.into()),
+            State::ShallowSleep => DEEP_AFTER,
+            _ => return None,
+        };
+        Some((self.since + delay).saturating_sub(now))
+    }
+
+    /// Times are CLOCK_BOOTTIME so that suspended time also counts toward deep sleep.
+    pub fn update(&mut self, event: Event, now: Duration) -> Option<State> {
+        use State::*;
+        let expired = self.remaining(now) == Some(Duration::ZERO);
+        let next = match (self.state, event) {
+            (Awake, Event::Activity) => {
+                self.since = now;
+                return None;
+            }
+            (Awake, Event::Power) => ShallowSleep,
+            (Awake, Event::Tick) if expired => ShallowSleep,
+            (ShallowSleep | DeepSleep, Event::Power) => Awake,
+            (ShallowSleep, Event::DoubleTap) if !expired => Awake,
+            (ShallowSleep, _) if expired => DeepSleep,
+            _ => return None,
+        };
+        self.since = now;
+        self.state = next;
+        Some(next)
+    }
+}
+
+const LED: &str = "class/leds/led:lcd/brightness";
+const MAX_LED: &str = "class/leds/led:lcd/max_brightness";
+const STMT: &str = "sitronix_ts_attrs/stmt";
+const GESTURE: &str = "bus/i2c/devices/1-0055/sitronix_ts_i2c.0/gesture";
+const LOCK: &str = "mu5250_screen_on\n";
+
+pub struct Hardware {
+    root: PathBuf,
+    max: u32,
+    level: u32,
+    locked: bool,
+    deep: bool,
+}
+
+impl Hardware {
+    pub fn new(root: &Path) -> Self {
+        let read = |name| {
+            fs::read_to_string(root.join(name))
+                .ok()?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        };
+        let max = read(MAX_LED).filter(|&v| v > 0).unwrap_or(255);
+        Self {
+            root: root.into(),
+            max,
+            level: read(LED).unwrap_or(0).min(max),
+            locked: false,
+            deep: false,
+        }
+    }
+
+    fn write(&self, node: &str, value: &str) -> io::Result<()> {
+        fs::write(self.root.join(node), value)
+            .map_err(|e| io::Error::new(e.kind(), format!("{node}: {e}")))
+    }
+
+    fn set_level(&mut self, level: u32) -> io::Result<()> {
+        if level != self.level {
+            self.write(LED, &format!("{level}\n"))?;
+            self.level = level;
+        }
+        Ok(())
+    }
+
+    fn fade(&mut self, target: u32, millis: u64) -> io::Result<()> {
+        let from = self.level as i64;
+        let start = Instant::now();
+        loop {
+            let ms = start.elapsed().as_millis().min(millis as u128) as i64;
+            self.set_level((from + (target as i64 - from) * ms / millis as i64) as u32)?;
+            if ms == millis as i64 {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    pub fn brightness(&mut self, percent: u8) -> io::Result<()> {
+        let target = ((self.max as u64 * percent.min(100) as u64 + 50) / 100).max(1) as u32;
+        if self.level == target {
+            return Ok(());
+        }
+        if self.level == 0 {
+            self.set_level(1)?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.fade(target, 72)
+    }
+
+    fn unlock(&mut self) -> io::Result<()> {
+        if self.locked {
+            self.write("power/wake_unlock", LOCK)?;
+            self.locked = false;
+        }
+        Ok(())
+    }
+
+    fn touch(&self, on: bool) -> io::Result<()> {
+        let v = if on { "1\n" } else { "0\n" };
+        self.write(STMT, v).and(self.write(GESTURE, v))
+    }
+
+    /// On wake the caller restores the entire image before raising brightness.
+    pub fn enter(&mut self, state: State, display: &mut impl DisplayBackend) -> io::Result<()> {
+        match state {
+            State::Awake => {
+                self.write("power/wake_lock", LOCK)?;
+                self.locked = true;
+                self.touch(true)?;
+                self.deep = false;
+            }
+            State::ShallowSleep => {
+                self.fade(0, 120)?;
+                display.blank_black()?;
+                self.unlock()?;
+            }
+            State::DeepSleep => {
+                self.deep = true;
+                self.touch(false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Hardware {
+    fn drop(&mut self) {
+        if self.deep {
+            let _ = self.touch(true);
+        }
+        let _ = self.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drm::MemoryDisplay;
+    use State::*;
+
+    #[test]
+    fn timeout_dt2w_and_power_only_deep_wake() {
+        let t = Duration::from_secs;
+        let mut p = Power::new(t(0), 30);
+        assert_eq!(p.update(Event::Activity, t(20)), None);
+        assert_eq!(p.update(Event::Tick, t(49)), None);
+        assert_eq!(p.update(Event::Tick, t(50)), Some(ShallowSleep));
+        assert_eq!(p.update(Event::Activity, t(51)), None);
+        assert_eq!(p.update(Event::DoubleTap, t(52)), Some(Awake));
+        assert_eq!(p.update(Event::Power, t(53)), Some(ShallowSleep));
+        assert_eq!(p.update(Event::Tick, t(652)), None);
+        assert_eq!(p.update(Event::Tick, t(653)), Some(DeepSleep));
+        assert_eq!(p.update(Event::DoubleTap, t(654)), None);
+        assert_eq!(p.remaining(t(700)), None);
+        assert_eq!(p.update(Event::Power, t(701)), Some(Awake));
+        p.timeout_secs = 0;
+        assert_eq!(p.update(Event::Tick, t(9999)), None);
+        assert_eq!(p.update(Event::Power, t(10000)), Some(ShallowSleep));
+        assert_eq!(p.update(Event::DoubleTap, t(10600)), Some(DeepSleep));
+    }
+
+    #[test]
+    fn fake_sysfs_keeps_black_frame_until_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for node in [LED, STMT, GESTURE, "power/wake_lock"] {
+            fs::create_dir_all(root.join(node).parent().unwrap()).unwrap();
+        }
+        fs::write(root.join(MAX_LED), "500\n").unwrap();
+        let read = |name| fs::read_to_string(root.join(name)).unwrap();
+        let mut hw = Hardware::new(root);
+        let mut display = MemoryDisplay::new();
+        hw.enter(Awake, &mut display).unwrap();
+        hw.brightness(60).unwrap();
+        assert_eq!(read(LED), "300\n");
+        assert_eq!(read("power/wake_lock"), LOCK);
+        hw.enter(ShallowSleep, &mut display).unwrap();
+        assert_eq!(read(LED), "0\n");
+        assert_eq!(read("power/wake_unlock"), LOCK);
+        assert_eq!(read(GESTURE), "1\n");
+        assert!(display.pixels().0.iter().all(|p| p.0 == 0));
+        hw.enter(DeepSleep, &mut display).unwrap();
+        assert_eq!(display.flushes, 1);
+        for path in [GESTURE, STMT] {
+            assert_eq!(read(path), "0\n");
+        }
+        hw.enter(Awake, &mut display).unwrap();
+        for path in [GESTURE, STMT] {
+            assert_eq!(read(path), "1\n");
+        }
+    }
+}
