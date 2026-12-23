@@ -1,5 +1,5 @@
 use super::{require_active, SimSlot, Wms};
-use crate::save_private;
+use crate::{save_private, App, IpcEvent};
 use anyhow::{Context, Result};
 use mu5250_proto::sms::{SmsDirection, SmsMessage};
 use mu5250_qmi::wms::SmsRecord;
@@ -86,33 +86,20 @@ impl Sms {
         Ok((wms, records))
     }
 
-    pub(super) async fn mark_sms_read(&self, slot: SimSlot, ids: &[u32]) -> Result<()> {
-        let (wms, records) = self.list_sms(slot).await?;
-        let selected: HashSet<_> = ids.iter().copied().collect();
-        let mut marks = Vec::new();
-        // WMS 按时间倒序返回，先插入较旧的记录，超限时保留最新的已读标记。
-        for record in records.into_iter().rev() {
+    async fn sync_forwarded_tags(&self, mark: &ReadMark) -> Result<()> {
+        let wms = self.connect(mark.slot).await?;
+        for record in wms.list(mark.slot).await? {
             let msg = &record.message;
-            if msg.read
-                || msg.direction != SmsDirection::Incoming
-                || (!selected.is_empty() && !selected.contains(&msg.id))
+            // 直传事务号可能与存储下标重合，推送期间下标也可能被复用。
+            if msg.id == mark.id
+                && msg.direction == SmsDirection::Incoming
+                && ReadMark::new(msg)? == *mark
             {
-                continue;
+                write_read_tags(&wms, record.ids).await;
+                break;
             }
-            for raw_id in record.ids {
-                if let Err(e) = wms.mark_read(raw_id).await {
-                    tracing::warn!(raw_id, "短信标签写入失败，使用本地已读状态，{e:#}");
-                }
-            }
-            marks.push(ReadMark::new(msg)?);
         }
-        self.update(|read| {
-            for mark in marks {
-                read.retain(|old| old.slot != slot || old.id != mark.id);
-                read.push(mark);
-            }
-        })
-        .await
+        Ok(())
     }
 
     pub(super) async fn delete_sms(&self, slot: SimSlot, id: u32) -> Result<()> {
@@ -129,5 +116,66 @@ impl Sms {
     }
 }
 
+async fn write_read_tags(wms: &Wms, ids: Vec<u32>) {
+    for raw_id in ids {
+        if let Err(e) = wms.mark_read(raw_id).await {
+            tracing::warn!(raw_id, "短信标签写入失败，使用本地已读状态，{e:#}");
+        }
+    }
+}
+
+impl App {
+    async fn mark_sms_read(
+        &self,
+        slot: SimSlot,
+        ids: Vec<u32>,
+        marks: Vec<ReadMark>,
+    ) -> Result<()> {
+        self.sms
+            .update(|read| {
+                for mark in marks {
+                    read.retain(|old| old != &mark);
+                    read.push(mark);
+                }
+            })
+            .await?;
+        self.emit(IpcEvent::SmsRead { slot, ids });
+        Ok(())
+    }
+
+    pub(super) async fn mark_inbox_read(&self, slot: SimSlot, ids: &[u32]) -> Result<()> {
+        let (wms, records) = self.sms.list_sms(slot).await?;
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let mut marks = Vec::new();
+        // WMS 按时间倒序返回，先插入较旧的记录，超限时保留最新的已读标记。
+        for record in records.into_iter().rev() {
+            let msg = &record.message;
+            if msg.read
+                || msg.direction != SmsDirection::Incoming
+                || (!selected.is_empty() && !selected.contains(&msg.id))
+            {
+                continue;
+            }
+            write_read_tags(&wms, record.ids).await;
+            marks.push(ReadMark::new(msg)?);
+        }
+        self.mark_sms_read(slot, ids.to_vec(), marks).await
+    }
+
+    pub(crate) async fn mark_forwarded_sms_read(&self, message: &SmsMessage) -> Result<()> {
+        // 直传短信可能没有存储记录，先按转发的原文持久化并通知订阅端。
+        let mark = ReadMark::new(message)?;
+        self.mark_sms_read(message.slot, vec![message.id], vec![mark.clone()])
+            .await?;
+
+        // 与切卡、删除等设备操作串行。
+        let _state = self.state.lock().await;
+        if let Err(e) = self.sms.sync_forwarded_tags(&mark).await {
+            tracing::warn!("无法查询转发短信的存储记录，使用本地已读状态，{e:#}");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

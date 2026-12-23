@@ -19,6 +19,8 @@ use std::collections::VecDeque;
 use tokio::{sync::broadcast::error::TryRecvError, time::Instant};
 
 mod sms;
+#[cfg(test)]
+pub(crate) use sms::tests as sms_tests;
 pub(super) use sms::Sms;
 
 pub struct Link {
@@ -202,7 +204,7 @@ pub async fn command(app: &App, id: u64, req: IpcRequest) -> Result<IpcResponse>
             });
         }
         MarkSmsRead { slot, ids } => {
-            app.sms.mark_sms_read(*slot, ids).await?;
+            app.mark_inbox_read(*slot, ids).await?;
             return Ok(IpcResponse::Ok);
         }
         SendSms { message } => {

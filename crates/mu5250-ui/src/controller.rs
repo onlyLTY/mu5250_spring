@@ -747,6 +747,25 @@ impl Controller {
                 self.sms_event_seen = true;
                 self.push_live_sms(ui, message);
             }
+            Event(IpcEvent::SmsRead { slot, ids }) if slot == self.slot => {
+                if ids.is_empty() {
+                    for msg in &mut self.sms_messages {
+                        if msg.direction == SmsDirection::Incoming {
+                            msg.read = true;
+                            self.sms_read_ids.insert(msg.id);
+                        }
+                    }
+                } else {
+                    let id_set: HashSet<u32> = ids.into_iter().collect();
+                    self.sms_read_ids.extend(id_set.iter().copied());
+                    for msg in &mut self.sms_messages {
+                        if id_set.contains(&msg.id) {
+                            msg.read = true;
+                        }
+                    }
+                }
+                model::sms_list(ui, &self.sms_messages);
+            }
             Event(IpcEvent::StockFallback { .. }) => self.toast(ui, "正在切回原厂", false),
             Reply(_, IpcResponse::EsimProfiles { slot, profiles }) if slot == self.slot => {
                 self.profiles = profiles;

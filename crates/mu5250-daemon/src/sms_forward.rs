@@ -363,7 +363,12 @@ impl App {
         tokio::spawn(async move {
             if !app.sms_forward.duplicate(&message) {
                 let push = Push::sms(&config, &message, &app.carrier());
-                app.sms_forward.send(&config, push).await;
+                let delivery = app.sms_forward.send(&config, push).await;
+                if delivery.result.is_ok() {
+                    if let Err(e) = app.mark_forwarded_sms_read(&message).await {
+                        tracing::warn!("转发成功后保存短信已读状态失败，{e:#}");
+                    }
+                }
             }
         });
     }

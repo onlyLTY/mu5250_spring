@@ -270,6 +270,11 @@ pub enum IpcEvent {
     SmsReceived {
         message: SmsMessage,
     },
+    /// ids 为空表示该卡槽的全部收件短信已读。
+    SmsRead {
+        slot: SimSlot,
+        ids: Vec<u32>,
+    },
     SimSlotsChanged {
         slots: Vec<SimSlotInfo>,
     },

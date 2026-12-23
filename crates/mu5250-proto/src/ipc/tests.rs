@@ -492,6 +492,11 @@ fn all_responses_and_events_roundtrip() {
             snapshot: snapshot(),
         },
         IpcEvent::SmsReceived { message },
+        IpcEvent::SmsRead {
+            slot,
+            ids: vec![7, 1 << 31],
+        },
+        IpcEvent::SmsRead { slot, ids: vec![] },
         IpcEvent::SimSlotsChanged { slots },
         IpcEvent::EsimProfilesChanged { slot },
         IpcEvent::EsimNotificationPending { slot, notification },

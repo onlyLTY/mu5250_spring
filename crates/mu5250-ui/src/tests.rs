@@ -1484,6 +1484,132 @@ fn sms_read_marks_persisted_silently_and_new_sms_restores_dot() {
 }
 
 #[test]
+fn sms_read_event_clears_unread_dot_silently_and_respects_slot() {
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    let mut c = Controller::default();
+    c.update(ui, Update::Connected(true));
+    let slot = SimSlot::Slot1;
+
+    let msg10 = SmsMessage {
+        id: 10,
+        slot,
+        direction: SmsDirection::Incoming,
+        number: "10086".into(),
+        text: "验证码 654321".into(),
+        timestamp_ms: Some(1_766_460_000_000),
+        read: false,
+    };
+    c.update(
+        ui,
+        Update::Event(IpcEvent::SmsReceived {
+            message: msg10.clone(),
+        }),
+    );
+    assert!(ui.get_has_unread_sms());
+    assert!(ui.get_toast().is_empty());
+    assert!(c.toast_expiry.is_none());
+
+    // SmsRead for another slot must not clear current slot's unread state
+    c.update(
+        ui,
+        Update::Event(IpcEvent::SmsRead {
+            slot: SimSlot::Slot2,
+            ids: vec![10],
+        }),
+    );
+    assert!(ui.get_has_unread_sms());
+    c.update(
+        ui,
+        Update::Event(IpcEvent::SmsRead {
+            slot: SimSlot::Slot2,
+            ids: vec![],
+        }),
+    );
+    assert!(ui.get_has_unread_sms());
+    assert!(ui.get_toast().is_empty());
+    assert!(c.toast_expiry.is_none());
+
+    // SmsRead with matching id clears unread dot silently
+    c.update(
+        ui,
+        Update::Event(IpcEvent::SmsRead {
+            slot,
+            ids: vec![10],
+        }),
+    );
+    assert!(!ui.get_has_unread_sms());
+    assert!(ui.get_toast().is_empty());
+    assert!(c.toast_expiry.is_none());
+
+    // Stale ListSms reply with id=10 still read:false must stay read
+    c.update(
+        ui,
+        Update::Reply(
+            IpcRequest::ListSms { slot },
+            IpcResponse::SmsList {
+                messages: vec![msg10],
+            },
+        ),
+    );
+    assert!(!ui.get_has_unread_sms());
+
+    // Receive two unread messages; partial SmsRead leaves dot lit, empty ids clears all
+    let msg11 = SmsMessage {
+        id: 11,
+        slot,
+        direction: SmsDirection::Incoming,
+        number: "95555".into(),
+        text: "交易提醒 #11".into(),
+        timestamp_ms: Some(1_766_470_000_000),
+        read: false,
+    };
+    let msg12 = SmsMessage {
+        id: 12,
+        slot,
+        direction: SmsDirection::Incoming,
+        number: "95555".into(),
+        text: "交易提醒 #12".into(),
+        timestamp_ms: Some(1_766_480_000_000),
+        read: false,
+    };
+    for message in [msg11.clone(), msg12.clone()] {
+        c.update(ui, Update::Event(IpcEvent::SmsReceived { message }));
+    }
+    assert!(ui.get_has_unread_sms());
+
+    c.update(
+        ui,
+        Update::Event(IpcEvent::SmsRead {
+            slot,
+            ids: vec![11],
+        }),
+    );
+    assert!(ui.get_has_unread_sms());
+    assert!(ui.get_toast().is_empty());
+
+    c.update(
+        ui,
+        Update::Event(IpcEvent::SmsRead { slot, ids: vec![] }),
+    );
+    assert!(!ui.get_has_unread_sms());
+    assert!(ui.get_toast().is_empty());
+    assert!(c.toast_expiry.is_none());
+
+    // Stale ListSms reply must not re-light unread dot for messages cleared by ids: vec![]
+    c.update(
+        ui,
+        Update::Reply(
+            IpcRequest::ListSms { slot },
+            IpcResponse::SmsList {
+                messages: vec![msg11, msg12],
+            },
+        ),
+    );
+    assert!(!ui.get_has_unread_sms());
+}
+
+#[test]
 fn readable_preserves_chinese_carriers_and_multiline_sms() {
     assert!(model::embedded_glyph_count() >= 1500);
     assert_eq!(model::readable("中国联通", "MU5250"), "中国联通");

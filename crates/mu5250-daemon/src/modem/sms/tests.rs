@@ -8,10 +8,15 @@ use tower::ServiceExt;
 
 fn app_with_inbox(dir: &Path, slot: SimSlot) -> (App, Mock) {
     let mut app = App::new(Mode::Monitor, dir.join("config.toml"), AppConfig::default()).unwrap();
+    let io = mock_inbox(&mut app, slot);
+    (app, io)
+}
+
+pub(crate) fn mock_inbox(app: &mut App, slot: SimSlot) -> Mock {
     let (wms, io) = Mock::pair();
     Arc::get_mut(&mut app.0).unwrap().sms.mock = Some((slot, wms));
     app.snapshot.send_modify(|s| s.modem.sim_slot = Some(slot));
-    (app, io)
+    io
 }
 
 #[tokio::test]
@@ -46,7 +51,7 @@ async fn state_keeps_latest_marks_and_distinguishes_reused_ids() {
 }
 
 // 每次读取均返回原始标签。长短信 AB 的两片分别存在 UIM 和 NV。
-async fn inbox(io: &mut Mock) {
+pub(crate) async fn inbox(io: &mut Mock) {
     for (storage, parts) in [
         (
             0,
@@ -79,7 +84,7 @@ async fn inbox(io: &mut Mock) {
     }
 }
 
-async fn modify(io: &mut Mock, storage: u8, index: u8, rejected: bool) {
+pub(crate) async fn modify(io: &mut Mock, storage: u8, index: u8, rejected: bool) {
     let req = io.next().await;
     assert_eq!(req.msg_id, 0x25);
     assert_eq!(req.tlvs.require(1).unwrap(), [storage, index, 0, 0, 0, 0]);
@@ -95,11 +100,16 @@ async fn modify(io: &mut Mock, storage: u8, index: u8, rejected: bool) {
     }
 }
 
-async fn check_list(app: &App, io: &mut Mock, slot: SimSlot, long: bool, single: bool) {
+pub(crate) async fn list(app: &App, io: &mut Mock, slot: SimSlot) -> Vec<SmsMessage> {
     let (response, ()) = tokio::join!(app.dispatch(2, IpcRequest::ListSms { slot }), inbox(io));
     let IpcResponse::SmsList { messages } = response else {
         panic!("{response:?}")
     };
+    messages
+}
+
+async fn check_list(app: &App, io: &mut Mock, slot: SimSlot, long: bool, single: bool) {
+    let messages = list(app, io, slot).await;
     assert_eq!(messages.len(), 4);
     let get = |id| messages.iter().find(|m| m.id == id).unwrap();
     assert_eq!(get(7).text, "AB");
@@ -114,6 +124,7 @@ async fn ipc_marks_all_parts_and_keeps_rejected_tags_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let slot = SimSlot::Slot1;
     let (app, mut io) = app_with_inbox(dir.path(), slot);
+    let mut events = app.events.subscribe();
     let path = dir.path().join("ipc.sock");
     let service = tokio::spawn(ipc::serve(ipc::bind(&path).unwrap(), app.clone()));
     let request = tokio::task::spawn_blocking(move || {
@@ -125,6 +136,10 @@ async fn ipc_marks_all_parts_and_keeps_rejected_tags_across_restarts() {
         modify(&mut io, 1, 11, false).await;
     });
     assert_eq!(response.unwrap(), IpcResponse::Ok);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        IpcEvent::SmsRead { slot, ids: vec![7] }
+    );
     check_list(&app, &mut io, slot, true, false).await;
     app.request_exit(Action::Exit);
     service.await.unwrap().unwrap();
@@ -133,6 +148,7 @@ async fn ipc_marks_all_parts_and_keeps_rejected_tags_across_restarts() {
     let (other, mut other_io) = app_with_inbox(dir.path(), SimSlot::Slot2);
     check_list(&other, &mut other_io, SimSlot::Slot2, false, false).await;
     let (app, mut io) = app_with_inbox(dir.path(), slot);
+    let mut events = app.events.subscribe();
     check_list(&app, &mut io, slot, true, false).await;
     let (response, ()) = tokio::join!(
         app.dispatch(3, IpcRequest::MarkSmsRead { slot, ids: vec![] }),
@@ -142,6 +158,10 @@ async fn ipc_marks_all_parts_and_keeps_rejected_tags_across_restarts() {
         }
     );
     assert_eq!(response, IpcResponse::Ok);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        IpcEvent::SmsRead { slot, ids: vec![] }
+    );
     check_list(&app, &mut io, slot, true, true).await;
 
     let (response, ()) = tokio::join!(

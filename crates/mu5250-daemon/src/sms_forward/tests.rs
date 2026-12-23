@@ -1,4 +1,5 @@
 use super::*;
+use crate::modem::sms_tests::{inbox, list, mock_inbox, modify};
 use crate::{http, AppConfig, IpcEvent, IpcRequest, Mode};
 use axum::{routing::post, Json, Router};
 use mu5250_proto::esim::SimSlot;
@@ -76,8 +77,9 @@ fn message() -> SmsMessage {
 #[tokio::test]
 async fn broadcast_is_immediate_and_forwarding_is_deduplicated_in_both_modes() {
     for mode in [Mode::Monitor, Mode::Takeover] {
-        let (_dir, app, calls) = fixture(mode, &[200]).await;
+        let (_dir, mut app, calls) = fixture(mode, &[200]).await;
         let mut sms = message();
+        let mut io = mock_inbox(&mut app, sms.slot);
         sms.number = "号".repeat(120);
         sms.text = format!("预览\r\n  <b>文本</b>\t{}", "📨".repeat(12000));
         let mut events = app.events.subscribe();
@@ -110,10 +112,23 @@ async fn broadcast_is_immediate_and_forwarding_is_deduplicated_in_both_modes() {
             ));
         }
         assert!(calls.lock().unwrap().is_empty());
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while app.forward_status().last_ok.is_none() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            IpcEvent::SmsRead {
+                slot: sms.slot,
+                ids: vec![sms.id]
             }
+        );
+        assert!(events.is_empty());
+        // 直传短信与存储中的另一条短信同号，后者应保持未读。
+        tokio::time::timeout(Duration::from_secs(3), async {
+            inbox(&mut io).await;
+            let messages = list(&app, &mut io, sms.slot).await;
+            assert!(!messages.iter().find(|m| m.id == sms.id).unwrap().read);
         })
         .await
         .unwrap();
@@ -150,6 +165,95 @@ async fn broadcast_is_immediate_and_forwarding_is_deduplicated_in_both_modes() {
             json!(["A", "推".repeat(32), "1", "2", "3", "4", "5", "6", "7", "8"])
         );
         assert_eq!(body["noip"], true);
+    }
+}
+
+#[tokio::test]
+async fn accepted_sms_is_read_even_when_wms_rejects_tags_or_is_unavailable() {
+    let slot = SimSlot::Slot2;
+    for available in [true, false] {
+        let (dir, mut app, _) = fixture(Mode::Monitor, &[200]).await;
+        let mut io = mock_inbox(&mut app, slot);
+        let sms = list(&app, &mut io, slot)
+            .await
+            .into_iter()
+            .find(|m| m.id == 7)
+            .unwrap();
+        assert!(!sms.read);
+        if !available {
+            // 转发期间切卡，原卡槽的 WMS 已经无法连接。
+            io = mock_inbox(&mut app, SimSlot::Slot1);
+        }
+        let mut events = app.events.subscribe();
+        app.received_sms(sms.clone());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(IpcEvent::SmsReceived { .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(
+                events.recv().await.unwrap(),
+                IpcEvent::SmsRead {
+                    slot,
+                    ids: vec![sms.id]
+                }
+            );
+            assert!(dir.path().join("state/sms_read.json").is_file());
+            if available {
+                inbox(&mut io).await;
+                modify(&mut io, 0, 7, true).await;
+                modify(&mut io, 1, 11, true).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut restarted =
+            App::new(Mode::Monitor, app.path.clone(), AppConfig::default()).unwrap();
+        let mut io = mock_inbox(&mut restarted, slot);
+        let messages = list(&restarted, &mut io, slot).await;
+        assert!(messages.iter().find(|m| m.id == sms.id).unwrap().read);
+        assert!(!messages.iter().find(|m| m.id == 6).unwrap().read);
+    }
+}
+
+#[tokio::test]
+async fn disabled_or_failed_forwarding_preserves_unread_sms() {
+    let slot = SimSlot::Slot2;
+    for (enabled, code, attempts) in [
+        (false, 200, 0),
+        (true, 401, 1),
+        (true, 500, 3),
+        (true, 429, 3),
+    ] {
+        let (dir, mut app, calls) = fixture(Mode::Monitor, &[code; 3]).await;
+        let mut io = mock_inbox(&mut app, slot);
+        app.config.send_modify(|c| c.sms_forward.enabled = enabled);
+        let mut events = app.events.subscribe();
+        let sms = list(&app, &mut io, slot)
+            .await
+            .into_iter()
+            .find(|m| m.id == 7)
+            .unwrap();
+        assert!(!sms.read);
+        app.received_sms(sms.clone());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(IpcEvent::SmsReceived { .. })
+        ));
+        if enabled {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while app.forward_status().last_ok.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(app.forward_status().last_ok, Some(false));
+        }
+        assert!(list(&app, &mut io, slot).await.contains(&sms));
+        assert_eq!(calls.lock().unwrap().len(), attempts);
+        assert!(!dir.path().join("state/sms_read.json").exists());
+        assert!(events.is_empty());
     }
 }
 
