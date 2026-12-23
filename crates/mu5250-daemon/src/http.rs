@@ -41,6 +41,7 @@ const POSTS: &[(&str, &str)] = &[
     ("/api/proxy/stop", "stop_proxy"),
     ("/api/proxy/mode", "set_proxy_mode"),
     ("/api/sms/send", "send_sms"),
+    ("/api/sms/read", "mark_sms_read"),
     ("/api/sim/switch", "switch_sim_slot"),
     ("/api/esim/enable", "enable_esim_profile"),
     ("/api/esim/disable", "disable_esim_profile"),
@@ -375,7 +376,11 @@ async fn dispatch(app: &App, req: IpcRequest) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     static IDS: AtomicU64 = AtomicU64::new(1);
-    reply(app.dispatch(IDS.fetch_add(1, Ordering::Relaxed), req).await)
+    let mark_read = matches!(req, IpcRequest::MarkSmsRead { .. });
+    match app.dispatch(IDS.fetch_add(1, Ordering::Relaxed), req).await {
+        IpcResponse::Ok if mark_read => Json(json!({"ok": true})).into_response(),
+        response => reply(response),
+    }
 }
 async fn decode(app: &App, value: Value) -> Response {
     match serde_json::from_value::<IpcRequest>(value) {
@@ -405,6 +410,14 @@ async fn operation(State(app): State<App>, OriginalUri(uri): OriginalUri, body: 
         "lock_bands" if v.get("bands").is_none() => v = json!({"bands":v}),
         "set_wifi_config" if v.get("config").is_none() => v = json!({"config":v}),
         "send_sms" if v.get("message").is_none() => v = json!({"message":v}),
+        "mark_sms_read" => {
+            if v.get("slot").is_none() {
+                v["slot"] = json!(current_slot(&app));
+            }
+            if v.get("ids").is_none() {
+                v["ids"] = json!([]);
+            }
+        }
         "start_proxy" if v.get("engine").is_none() => {
             v["engine"] = json!(app.config().proxy.engine)
         }
@@ -417,6 +430,12 @@ async fn operation(State(app): State<App>, OriginalUri(uri): OriginalUri, body: 
 struct SlotQuery {
     slot: Option<u8>,
 }
+fn current_slot(app: &App) -> SimSlot {
+    app.status()
+        .modem
+        .sim_slot
+        .unwrap_or(app.config().esim.preferred_slot)
+}
 async fn query(
     State(app): State<App>,
     OriginalUri(uri): OriginalUri,
@@ -427,12 +446,7 @@ async fn query(
         .find(|(path, _)| *path == uri.path())
         .unwrap()
         .1;
-    let slot = query.slot.unwrap_or_else(|| {
-        app.status()
-            .modem
-            .sim_slot
-            .unwrap_or(app.config().esim.preferred_slot) as u8
-    });
+    let slot = query.slot.unwrap_or_else(|| current_slot(&app) as u8);
     decode(&app, json!({"op":op,"slot":slot})).await
 }
 async fn remove_sms(State(app): State<App>, Path((slot, id)): Path<(u8, u32)>) -> Response {

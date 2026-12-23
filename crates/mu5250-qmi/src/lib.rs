@@ -14,5 +14,5 @@ pub mod wms;
 pub use qrtr::{Client, QmiTransport};
 pub const MODEM_NODE: u32 = 3;
 
-#[cfg(test)]
-mod mock;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;

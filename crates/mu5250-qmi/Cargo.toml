@@ -3,6 +3,9 @@ name = "mu5250-qmi"
 version.workspace = true
 edition.workspace = true
 
+[features]
+mock = []
+
 [dependencies]
 mu5250-proto.workspace = true
 tokio.workspace = true

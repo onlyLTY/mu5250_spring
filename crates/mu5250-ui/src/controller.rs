@@ -8,12 +8,15 @@ use mu5250_proto::{
     config::{BandSelection, ChargePolicy, NetworkMode, ProxyMode, WifiBand, WifiBandwidth, WifiConfig},
     esim::{EsimProfile, SimKind, SimSlot, SimSlotInfo},
     ipc::ErrorCode,
-    sms::SmsMessage,
+    sms::{SmsDirection, SmsMessage},
     telemetry::{DeviceIdentity, TrafficHistory, WifiClient},
     IpcEvent, IpcRequest, IpcResponse,
 };
 use slint::Model;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 const SECRET_REVEAL_SECS: u64 = 15;
 
@@ -37,6 +40,8 @@ pub struct Controller {
     sms_refresh_pending: bool,
     traffic_refresh_pending: bool,
     sms_event_seen: bool,
+    in_sms_inbox: bool,
+    sms_read_ids: HashSet<u32>,
     sleeping: bool,
     wallpaper_id: usize,
     waveform: WaveformHistory,
@@ -67,6 +72,8 @@ impl Default for Controller {
             sms_refresh_pending: false,
             traffic_refresh_pending: false,
             sms_event_seen: false,
+            in_sms_inbox: false,
+            sms_read_ids: HashSet::new(),
             sleeping: false,
             wallpaper_id: 0,
             waveform: WaveformHistory::default(),
@@ -186,10 +193,12 @@ impl Controller {
                 return None;
             }
             Action::Back => {
+                self.in_sms_inbox = false;
                 self.hide_secrets(ui);
                 return None;
             }
             Action::OpenSubpage => {
+                self.in_sms_inbox = value == 8;
                 if value != 1 {
                     self.qr_pass_expiry = None;
                     ui.set_qr_pass_revealed(false);
@@ -203,6 +212,9 @@ impl Controller {
                         model::device_identity(ui, id, false);
                     }
                 }
+                if value == 8 {
+                    return self.mark_unread_sms_read(ui);
+                }
                 if !ui.get_online() {
                     return None;
                 }
@@ -212,6 +224,9 @@ impl Controller {
                     9..=11 => Some(GetDeviceIdentity),
                     _ => None,
                 };
+            }
+            Action::ReadSms => {
+                return self.mark_sms_index_read(ui, index);
             }
             Action::ToggleQrPass => {
                 if ui.get_qr_pass_revealed() {
@@ -387,6 +402,7 @@ impl Controller {
             | Action::Wallpaper
             | Action::OpenSubpage
             | Action::Back
+            | Action::ReadSms
             | Action::ToggleQrPass
             | Action::ToggleIdentity => unreachable!(),
         };
@@ -440,10 +456,45 @@ impl Controller {
         self.sync_sim_state(ui);
     }
 
+    fn mark_unread_sms_read(&mut self, ui: &MainWindow) -> Option<IpcRequest> {
+        let mut ids = Vec::new();
+        for msg in &mut self.sms_messages {
+            if msg.direction == SmsDirection::Incoming && !msg.read {
+                msg.read = true;
+                self.sms_read_ids.insert(msg.id);
+                ids.push(msg.id);
+            }
+        }
+        if ids.is_empty() {
+            return None;
+        }
+        model::sms_list(ui, &self.sms_messages);
+        ui.get_online().then_some(IpcRequest::MarkSmsRead {
+            slot: self.slot,
+            ids,
+        })
+    }
+
+    fn mark_sms_index_read(&mut self, ui: &MainWindow, index: usize) -> Option<IpcRequest> {
+        let msg = self.sms_messages.get_mut(index)?;
+        if msg.direction != SmsDirection::Incoming || msg.read {
+            return None;
+        }
+        msg.read = true;
+        let id = msg.id;
+        self.sms_read_ids.insert(id);
+        model::sms_list(ui, &self.sms_messages);
+        ui.get_online().then_some(IpcRequest::MarkSmsRead {
+            slot: self.slot,
+            ids: vec![id],
+        })
+    }
+
     fn clear_slot(&mut self, ui: &MainWindow) {
         self.sms_event_seen = false;
         self.refresh_pending = false;
         self.sms_refresh_pending = false;
+        self.sms_read_ids.clear();
         self.sms_messages.clear();
         ui.set_sms_open(-1);
         model::sms_list(ui, &[]);
@@ -645,6 +696,9 @@ impl Controller {
                 return vec![ListEsimProfiles { slot }]
             }
             Event(IpcEvent::SmsReceived { message }) if message.slot == self.slot => {
+                if !message.read {
+                    self.sms_read_ids.remove(&message.id);
+                }
                 self.sms_event_seen = true;
                 self.push_live_sms(ui, message);
             }
@@ -659,8 +713,18 @@ impl Controller {
             }
             Reply(ListSms { slot }, IpcResponse::SmsList { messages }) if slot == self.slot => {
                 let manual = std::mem::take(&mut self.sms_refresh_pending);
-                let mut incoming: Vec<SmsMessage> =
-                    messages.into_iter().filter(|m| m.slot == slot).collect();
+                let mut incoming: Vec<SmsMessage> = messages
+                    .into_iter()
+                    .filter(|m| m.slot == slot)
+                    .map(|mut m| {
+                        if m.direction == SmsDirection::Incoming
+                            && self.sms_read_ids.contains(&m.id)
+                        {
+                            m.read = true;
+                        }
+                        m
+                    })
+                    .collect();
                 if !manual && self.sms_event_seen {
                     for msg in incoming {
                         if let Some(existing) = self.sms_messages.iter_mut().find(|m| m.id == msg.id)
@@ -678,12 +742,23 @@ impl Controller {
                     self.sms_messages = incoming;
                     ui.set_sms_open(-1);
                 }
+                let mark_req = if self.in_sms_inbox || ui.get_subpage() == 8 {
+                    self.mark_unread_sms_read(ui)
+                } else {
+                    None
+                };
                 model::sms_list(ui, &self.sms_messages);
                 if manual {
                     self.toast(ui, "短信已刷新", false);
                 }
+                if let Some(req) = mark_req {
+                    return vec![req];
+                }
             }
-            Reply(RegisterScreen | Subscribe { .. } | Unsubscribe, IpcResponse::Ok) => {}
+            Reply(
+                RegisterScreen | Subscribe { .. } | Unsubscribe | MarkSmsRead { .. },
+                IpcResponse::Ok,
+            ) => {}
             Reply(req, IpcResponse::Ok) => {
                 self.toast(ui, "操作完成", false);
                 match req {
@@ -756,6 +831,9 @@ impl Controller {
                     if slot == self.slot {
                         self.sms_refresh_pending = false;
                     }
+                }
+                if matches!(req, MarkSmsRead { .. }) {
+                    return vec![];
                 }
                 if matches!(req, GetTrafficHistory) {
                     let manual = std::mem::take(&mut self.traffic_refresh_pending);

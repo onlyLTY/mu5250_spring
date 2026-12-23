@@ -1,4 +1,4 @@
-use crate::{graphics, wallpaper, ClientRow, DailyRow, MainWindow, ProfileRow, SmsRow};
+use crate::{graphics, wallpaper, ClientRow, MainWindow, ProfileRow, SmsRow};
 use mu5250_proto::{
     config::{ChargePolicy, ProxyMode, WifiBand, WifiBandwidth},
     esim::{EsimProfile, ProfileState, SimSlot},
@@ -458,22 +458,6 @@ pub fn traffic_history(ui: &MainWindow, history: &TrafficHistory, accent: [u8; 3
             .map_or_else(SharedString::new, |d| readable(&d.date, "")),
     );
     ui.set_traffic_chart(graphics::render_traffic_chart(&history.daily, accent));
-
-    let rows: Vec<DailyRow> = ordered
-        .into_iter()
-        .rev()
-        .take(14)
-        .map(|d| {
-            let sum = d.rx_bytes.saturating_add(d.tx_bytes);
-            DailyRow {
-                date: readable(&d.date, "--"),
-                total: format_bytes(sum).into(),
-                detail: format!("↓ {} · ↑ {}", format_bytes(d.rx_bytes), format_bytes(d.tx_bytes))
-                    .into(),
-            }
-        })
-        .collect();
-    ui.set_daily_traffic(Rc::new(VecModel::from(rows)).into());
 }
 
 pub fn device_identity(ui: &MainWindow, identity: &DeviceIdentity, revealed: bool) {

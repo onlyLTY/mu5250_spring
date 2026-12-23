@@ -139,6 +139,14 @@ impl Wms {
         let mut v = r.require(1)?;
         Ok((byte(&mut v)?, byte(&mut v)?, sized(&mut v)?.to_vec()))
     }
+    pub async fn mark_read(&self, id: u32) -> Result<()> {
+        let mut tag = vec![(id >> 31) as u8];
+        tag.extend((id & 0x7fff_ffff).to_le_bytes());
+        tag.push(0x00); // MT_READ
+        self.request(0x0025, TlvBuilder::new().put(0x01, tag).put(0x10, [0x01]))
+            .await?;
+        Ok(())
+    }
     /// WMS 使用当前 GW 订阅，slot 是调用方经 UIM/DSD 核对的活动槽位。
     pub async fn list(&self, slot: SimSlot) -> Result<Vec<SmsRecord>> {
         let mut parts = vec![];
@@ -234,6 +242,22 @@ impl Wms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn modify_tag_encodes_storage_index_and_gw_mode() {
+        let (wms, mut io) = crate::mock::Mock::pair::<5>();
+        for (id, storage) in [(0x1234_5678, 0), (0x9234_5678, 1)] {
+            let (result, req) =
+                tokio::join!(wms.mark_read(id), io.reply(0x0025, TlvBuilder::new()));
+            result.unwrap();
+            assert_eq!(
+                req.tlvs.require(0x01).unwrap(),
+                [storage, 0x78, 0x56, 0x34, 0x12, 0]
+            );
+            assert_eq!(req.tlvs.require(0x10).unwrap(), [1]);
+            assert_eq!(req.tlvs.iter().count(), 2);
+        }
+    }
+
     #[tokio::test]
     async fn retry_explicit_smsc() {
         let (wms, mut io) = crate::mock::Mock::pair::<5>();

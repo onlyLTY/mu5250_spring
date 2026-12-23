@@ -77,6 +77,11 @@ pub enum IpcRequest {
     ListSms {
         slot: SimSlot,
     },
+    /// ids 为空时将该卡槽的全部未读收件短信标为已读。
+    MarkSmsRead {
+        slot: SimSlot,
+        ids: Vec<u32>,
+    },
     SendSms {
         message: SendSmsRequest,
     },

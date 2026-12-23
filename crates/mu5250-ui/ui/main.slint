@@ -34,6 +34,7 @@ export enum Action {
     slot,
     refresh,
     refresh-sms,
+    read-sms,
     refresh-traffic,
     enable,
     charge,
@@ -52,7 +53,6 @@ export enum Action {
 export struct ProfileRow { label: string, tail: string, enabled: bool }
 export struct SmsRow { number: string, time: string, preview: string, full: string, incoming: bool }
 export struct ClientRow { name: string, ip: string, mac: string, masked-mac: string, rssi: string, duration: string }
-export struct DailyRow { date: string, total: string, detail: string }
 
 export component MainWindow inherits Window {
     width: 320px;
@@ -149,7 +149,6 @@ export component MainWindow inherits Window {
     in property <string> traffic-peak: "--";
     in property <string> traffic-date-start: "";
     in property <string> traffic-date-end: "";
-    in property <[DailyRow]> daily-traffic;
 
     // Power & thermal
     in property <string> battery: "--%";
@@ -1799,139 +1798,78 @@ export component MainWindow inherits Window {
                     action-tapped => { root.action(Action.refresh-traffic, 0); }
                 }
 
-                Flickable {
-                    x: 0px;
-                    y: 48px;
-                    width: 320px;
-                    height: 432px;
-                    viewport-width: self.width;
-                    viewport-height: max(432px, 316px + max(1, root.daily-traffic.length) * 54px + 12px);
+                // Card 1: Total cumulative usage + today summary
+                SubCard {
+                    x: 14px;
+                    y: 56px;
+                    width: 292px;
+                    height: 116px;
 
-                    // Card 1: Total cumulative usage
-                    SubCard {
-                        x: 14px;
-                        y: 6px;
-                        width: 292px;
-                        height: 108px;
-
-                        Caption { x: 16px; y: 10px; text: "历史累计流量"; }
-                        Text {
-                            x: 16px;
-                            y: 26px;
-                            width: 260px;
-                            height: 50px;
-                            font-size: 36px;
-                            vertical-alignment: center;
-                            color: Palette.white;
-                            text: root.total;
-                        }
-                        Caption {
-                            x: 16px;
-                            y: 82px;
-                            width: 168px;
-                            color: Palette.muted;
-                            text: "↓ " + root.traffic-rx-total + " · ↑ " + root.traffic-tx-total;
-                        }
-                        Caption {
-                            x: 186px;
-                            y: 82px;
-                            width: 90px;
-                            horizontal-alignment: right;
-                            color: Palette.accent;
-                            text: "今日 " + root.traffic-today;
-                        }
+                    Caption { x: 16px; y: 12px; text: "历史累计流量"; }
+                    Text {
+                        x: 16px;
+                        y: 30px;
+                        width: 260px;
+                        height: 50px;
+                        font-size: 36px;
+                        vertical-alignment: center;
+                        color: Palette.white;
+                        text: root.total;
                     }
-
-                    // Card 2: 30-day usage trend curve (272x96)
-                    SubCard {
-                        x: 14px;
-                        y: 126px;
-                        width: 292px;
-                        height: 152px;
-
-                        Caption { x: 16px; y: 10px; text: "历史用量曲线（近 30 天）"; }
-                        Caption {
-                            x: 184px;
-                            y: 10px;
-                            width: 92px;
-                            horizontal-alignment: right;
-                            color: Palette.accent;
-                            text: "峰值 " + root.traffic-peak;
-                        }
-                        Image {
-                            x: 10px;
-                            y: 32px;
-                            width: 272px;
-                            height: 96px;
-                            source: root.traffic-chart;
-                        }
-                        Caption {
-                            x: 14px;
-                            y: 130px;
-                            width: 120px;
-                            color: Palette.muted;
-                            text: root.traffic-date-start;
-                        }
-                        Caption {
-                            x: 158px;
-                            y: 130px;
-                            width: 120px;
-                            horizontal-alignment: right;
-                            color: Palette.muted;
-                            text: root.traffic-date-end;
-                        }
+                    Caption {
+                        x: 16px;
+                        y: 88px;
+                        width: 170px;
+                        color: Palette.muted;
+                        text: "↓ " + root.traffic-rx-total + " · ↑ " + root.traffic-tx-total;
                     }
-
-                    // Daily breakdown list
-                    Caption { x: 18px; y: 290px; text: "每日明细"; }
-                    if root.daily-traffic.length == 0: SubCard {
-                        x: 14px;
-                        y: 312px;
-                        width: 292px;
-                        height: 54px;
-                        Label {
-                            width: parent.width;
-                            height: parent.height;
-                            horizontal-alignment: center;
-                            font-size: 14px;
-                            color: Palette.muted;
-                            text: "暂无每日统计记录";
-                        }
+                    Caption {
+                        x: 186px;
+                        y: 88px;
+                        width: 90px;
+                        horizontal-alignment: right;
+                        color: Palette.accent;
+                        text: "今日 " + root.traffic-today;
                     }
+                }
 
-                    for row[i] in root.daily-traffic: SubCard {
+                // Card 2: Enlarged 30-day usage trend curve (272x192)
+                SubCard {
+                    x: 14px;
+                    y: 184px;
+                    width: 292px;
+                    height: 276px;
+
+                    Caption { x: 16px; y: 14px; text: "历史用量曲线（近 30 天）"; }
+                    Caption {
+                        x: 184px;
+                        y: 14px;
+                        width: 92px;
+                        horizontal-alignment: right;
+                        color: Palette.accent;
+                        text: "峰值 " + root.traffic-peak;
+                    }
+                    Image {
+                        x: 10px;
+                        y: 42px;
+                        width: 272px;
+                        height: 192px;
+                        source: root.traffic-chart;
+                    }
+                    Caption {
                         x: 14px;
-                        y: 312px + i * 54px;
-                        width: 292px;
-                        height: 48px;
-                        radius: 14px;
-
-                        Label {
-                            x: 14px;
-                            y: 0px;
-                            width: 84px;
-                            height: 48px;
-                            font-size: 12px;
-                            color: Palette.dim;
-                            text: row.date;
-                        }
-                        Label {
-                            x: 100px;
-                            y: 5px;
-                            width: 178px;
-                            height: 20px;
-                            font-size: 14px;
-                            horizontal-alignment: right;
-                            text: row.total;
-                        }
-                        Caption {
-                            x: 100px;
-                            y: 26px;
-                            width: 178px;
-                            horizontal-alignment: right;
-                            color: Palette.muted;
-                            text: row.detail;
-                        }
+                        y: 246px;
+                        width: 120px;
+                        color: Palette.muted;
+                        text: root.traffic-date-start;
+                    }
+                    Caption {
+                        x: 158px;
+                        y: 246px;
+                        width: 120px;
+                        horizontal-alignment: right;
+                        color: Palette.muted;
+                        text: root.traffic-date-end;
                     }
                 }
             }
@@ -2638,7 +2576,7 @@ export component MainWindow inherits Window {
                                 overflow: elide;
                             }
                             sms-area := TouchArea {
-                                clicked => { root.sms-open = i; }
+                                clicked => { root.sms-open = i; root.action(Action.read-sms, i); }
                             }
                         }
                     }

@@ -544,7 +544,26 @@ fn traffic_history_30_day_chart_and_ledger_rendering() {
     let one_buf = graphics::render_traffic_chart_buffer(&one_day, accent);
     assert!(one_buf.as_slice().iter().filter(|p| p.a > 180).count() > 150);
 
-    // 35 days (caps to latest 30 in chart, 14 in breakdown list)
+    // 35 days (caps to latest 30 in enlarged 272x192 chart; no daily breakdown list)
+    assert_eq!(TRAFFIC_CHART_WIDTH, 272);
+    assert_eq!(TRAFFIC_CHART_HEIGHT, 192);
+    let slint_src = include_str!("../ui/main.slint");
+    let sp4_start = slint_src
+        .find("if root.subpage == 4:")
+        .expect("missing subpage 4 block in main.slint");
+    let sp5_start = slint_src[sp4_start..]
+        .find("if root.subpage == 5:")
+        .expect("missing subpage 5 block in main.slint");
+    let sp4_block = &slint_src[sp4_start..sp4_start + sp5_start];
+    for forbidden in ["每日明细", "暂无每日统计记录", "daily-traffic", "Flickable"] {
+        assert!(
+            !sp4_block.contains(forbidden),
+            "subpage 4 must not contain {forbidden:?}"
+        );
+    }
+    assert!(sp4_block.contains("\"今日 \" + root.traffic-today"));
+    assert!(sp4_block.contains("历史用量曲线（近 30 天）"));
+
     let mut daily = Vec::new();
     for i in 1..=35u64 {
         daily.push(DailyTraffic {
@@ -554,27 +573,26 @@ fn traffic_history_30_day_chart_and_ledger_rendering() {
         });
     }
     let full_buf = graphics::render_traffic_chart_buffer(&daily, accent);
-    assert!(full_buf.as_slice().iter().filter(|p| p.a >= 200).count() > 200);
+    assert!(full_buf.as_slice().iter().filter(|p| p.a >= 200).count() > 250);
     assert!(
         full_buf
             .as_slice()
             .iter()
             .filter(|p| p.a > 10 && p.a < 120)
             .count()
-            > 800
+            > 1800
     );
 
-    let screen = Screen::new().unwrap();
-    let ui = &screen.ui;
+    let mut screen = Screen::new().unwrap();
     let mut c = Controller::default();
-    let boot_reqs = c.update(ui, Update::Connected(true));
+    let boot_reqs = c.update(&screen.ui, Update::Connected(true));
     assert_eq!(boot_reqs, vec![IpcRequest::GetTrafficHistory]);
     assert_eq!(
-        c.action(ui, Action::OpenSubpage, 4),
+        c.action(&screen.ui, Action::OpenSubpage, 4),
         Some(IpcRequest::GetTrafficHistory)
     );
     c.update(
-        ui,
+        &screen.ui,
         Update::Reply(
             IpcRequest::GetTrafficHistory,
             IpcResponse::TrafficHistory {
@@ -588,11 +606,17 @@ fn traffic_history_30_day_chart_and_ledger_rendering() {
             },
         ),
     );
-    assert_eq!(ui.get_total(), "43.2 GB");
-    assert_eq!(ui.get_traffic_today(), "1.30 GB");
-    assert_eq!(ui.get_daily_traffic().row_count(), 14);
-    assert_eq!(ui.get_traffic_date_start(), "2026-11-06");
-    assert_eq!(ui.get_traffic_date_end(), "2026-11-35");
+    assert_eq!(screen.ui.get_total(), "43.2 GB");
+    assert_eq!(screen.ui.get_traffic_today(), "1.30 GB");
+    assert_eq!(screen.ui.get_traffic_date_start(), "2026-11-06");
+    assert_eq!(screen.ui.get_traffic_date_end(), "2026-11-35");
+
+    screen.ui.set_subpage(4);
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    assert!(
+        ink(&screen.frame, (24, 226, 272, 192)) > 400,
+        "enlarged 30-day traffic curve should render clearly inside Card 2"
+    );
 }
 
 #[test]
@@ -1174,6 +1198,172 @@ fn sms_list_sorting_live_insert_and_reader_overlay() {
     );
     assert_eq!(screen.ui.get_toast(), "短信已刷新");
     assert_eq!(screen.ui.get_sms_list().row_count(), 0);
+    assert!(!screen.ui.get_has_unread_sms());
+}
+
+#[test]
+fn sms_read_marks_persisted_silently_and_new_sms_restores_dot() {
+    let mut screen = Screen::new().unwrap();
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+    let slot = SimSlot::Slot1;
+
+    let initial_msgs = vec![
+        SmsMessage {
+            id: 1,
+            slot,
+            direction: SmsDirection::Incoming,
+            number: "10010".into(),
+            text: "已读历史短信".into(),
+            timestamp_ms: Some(1_766_400_000_000),
+            read: true,
+        },
+        SmsMessage {
+            id: 2,
+            slot,
+            direction: SmsDirection::Incoming,
+            number: "10086".into(),
+            text: "未读验证码 123456".into(),
+            timestamp_ms: Some(1_766_420_000_000),
+            read: false,
+        },
+    ];
+    c.update(
+        &screen.ui,
+        Update::Reply(
+            IpcRequest::ListSms { slot },
+            IpcResponse::SmsList {
+                messages: initial_msgs.clone(),
+            },
+        ),
+    );
+    assert!(screen.ui.get_has_unread_sms());
+
+    // Entering subpage 8 immediately clears unread dot and sends MarkSmsRead without toast
+    screen.ui.set_subpage(8);
+    let mark_req = c.action(&screen.ui, Action::OpenSubpage, 8);
+    assert_eq!(
+        mark_req,
+        Some(IpcRequest::MarkSmsRead {
+            slot,
+            ids: vec![2],
+        })
+    );
+    assert!(!screen.ui.get_has_unread_sms());
+    assert!(screen.ui.get_toast().is_empty());
+
+    // A stale ListSms reply with id=2 still read:false must NOT re-light the unread dot
+    let follow = c.update(
+        &screen.ui,
+        Update::Reply(
+            IpcRequest::ListSms { slot },
+            IpcResponse::SmsList {
+                messages: initial_msgs,
+            },
+        ),
+    );
+    assert!(follow.is_empty());
+    assert!(!screen.ui.get_has_unread_sms());
+
+    // Reply(MarkSmsRead, Ok) must be completely silent (no "操作完成" toast)
+    c.update(
+        &screen.ui,
+        Update::Reply(mark_req.unwrap(), IpcResponse::Ok),
+    );
+    assert!(screen.ui.get_toast().is_empty());
+    assert!(c.toast_expiry.is_none());
+
+    // Leave subpage 8, then receive two new unread SMS -> green dot lights up again
+    screen.ui.set_subpage(0);
+    assert!(c.action(&screen.ui, Action::Back, 8).is_none());
+    for (id, ts) in [(3u32, 1_766_430_000_000u64), (4u32, 1_766_440_000_000u64)] {
+        c.update(
+            &screen.ui,
+            Update::Event(IpcEvent::SmsReceived {
+                message: SmsMessage {
+                    id,
+                    slot,
+                    direction: SmsDirection::Incoming,
+                    number: "95555".into(),
+                    text: format!("新入账通知 #{id}"),
+                    timestamp_ms: Some(ts),
+                    read: false,
+                },
+            }),
+        );
+    }
+    assert!(screen.ui.get_has_unread_sms());
+
+    // Tap first SMS card on subpage 8 -> opens reader and emits Action::ReadSms(0)
+    screen.ui.set_subpage(8);
+    screen.draw(true);
+    emitted.borrow_mut().clear();
+    tap_at(&mut screen, 160, 140);
+    assert_eq!(screen.ui.get_sms_open(), 0);
+    assert_eq!(*emitted.borrow(), vec![(Action::ReadSms, 0)]);
+
+    // Handling Action::ReadSms(0) marks id=4 read; id=3 is still unread
+    let req4 = c.action(&screen.ui, Action::ReadSms, 0);
+    assert_eq!(
+        req4,
+        Some(IpcRequest::MarkSmsRead {
+            slot,
+            ids: vec![4],
+        })
+    );
+    assert!(screen.ui.get_has_unread_sms());
+    assert!(screen.ui.get_toast().is_empty());
+    c.update(&screen.ui, Update::Reply(req4.unwrap(), IpcResponse::Ok));
+    assert!(screen.ui.get_toast().is_empty());
+
+    // Handling Action::ReadSms(1) marks id=3 read -> last unread cleared, dot disappears silently
+    let req3 = c.action(&screen.ui, Action::ReadSms, 1);
+    assert_eq!(
+        req3,
+        Some(IpcRequest::MarkSmsRead {
+            slot,
+            ids: vec![3],
+        })
+    );
+    assert!(!screen.ui.get_has_unread_sms());
+    assert!(screen.ui.get_toast().is_empty());
+    c.update(&screen.ui, Update::Reply(req3.unwrap(), IpcResponse::Ok));
+    assert!(screen.ui.get_toast().is_empty());
+
+    // Re-reading an already-read message does not send another request
+    assert!(c.action(&screen.ui, Action::ReadSms, 0).is_none());
+
+    // A ListSms reply arriving while staying on subpage 8 with a brand-new unread msg #5 marks it read
+    let auto_mark = c.update(
+        &screen.ui,
+        Update::Reply(
+            IpcRequest::ListSms { slot },
+            IpcResponse::SmsList {
+                messages: vec![SmsMessage {
+                    id: 5,
+                    slot,
+                    direction: SmsDirection::Incoming,
+                    number: "10000".into(),
+                    text: "新到达的短信".into(),
+                    timestamp_ms: Some(1_766_450_000_000),
+                    read: false,
+                }],
+            },
+        ),
+    );
+    assert_eq!(
+        auto_mark,
+        vec![IpcRequest::MarkSmsRead {
+            slot,
+            ids: vec![5],
+        }]
+    );
     assert!(!screen.ui.get_has_unread_sms());
 }
 

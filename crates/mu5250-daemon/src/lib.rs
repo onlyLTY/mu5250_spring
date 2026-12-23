@@ -46,6 +46,7 @@ pub struct Inner {
     ready: watch::Sender<bool>,
     state: Mutex<Runtime>,
     traffic: Mutex<traffic::Ledger>,
+    sms: modem::Sms,
     wifi_device: Box<dyn Device>,
     // 长时间拨号或下载 Profile 时仍需响应拔电、温度变化和限充阈值。
     tuning: Mutex<power::Tuning>,
@@ -107,6 +108,7 @@ impl App {
             traffic: Mutex::new(traffic::Ledger::open(
                 path.with_file_name("state").join("traffic_history.json"),
             )?),
+            sms: modem::Sms::open(path.with_file_name("state").join("sms_read.json"))?,
             wifi_device,
             path,
             config: watch::channel(config).0,
@@ -1012,6 +1014,7 @@ impl Runtime {
             | Subscribe { .. }
             | Unsubscribe => unreachable!(),
             ListSms { .. }
+            | MarkSmsRead { .. }
             | SendSms { .. }
             | DeleteSms { .. }
             | ListSimSlots

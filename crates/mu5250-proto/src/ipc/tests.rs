@@ -88,6 +88,11 @@ fn all_requests_roundtrip() {
             mode: ProxyMode::Rule,
         },
         ListSms { slot },
+        MarkSmsRead {
+            slot,
+            ids: vec![123, 0x8000_0007],
+        },
+        MarkSmsRead { slot, ids: vec![] },
         SendSms {
             message: SendSmsRequest {
                 slot,

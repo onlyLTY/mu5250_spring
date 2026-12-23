@@ -6,7 +6,7 @@ use slint::{Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 
 pub const QR_SIZE: usize = 196;
 pub const TRAFFIC_CHART_WIDTH: usize = 272;
-pub const TRAFFIC_CHART_HEIGHT: usize = 96;
+pub const TRAFFIC_CHART_HEIGHT: usize = 192;
 
 fn clamp_u8(v: f32) -> u8 {
     v.clamp(0.0, 255.0) as u8
@@ -93,7 +93,7 @@ pub fn render_wifi_qr(ssid: &str, passphrase: Option<&str>) -> Image {
     Image::from_rgb8(render_wifi_qr_buffer(ssid, passphrase))
 }
 
-/// Renders up to the latest 30 days of total daily traffic into a smooth 272x96
+/// Renders up to the latest 30 days of total daily traffic into a smooth 272x192
 /// anti-aliased area line chart with subtle reference gridlines.
 pub fn render_traffic_chart_buffer(
     daily: &[DailyTraffic],
@@ -105,7 +105,7 @@ pub fn render_traffic_chart_buffer(
     let pixels = buffer.make_mut_slice();
 
     // Subtle horizontal reference gridlines
-    for &gy in &[16usize, 48, 80] {
+    for &gy in &[28usize, 78, 128, 178] {
         let row = gy * w;
         for x in 6..(w - 6) {
             pixels[row + x] = Rgba8Pixel::new(255, 255, 255, 22);
@@ -125,8 +125,8 @@ pub fn render_traffic_chart_buffer(
 
     let left_pad = 8.0f32;
     let right_pad = 8.0f32;
-    let top_pad = 12.0f32;
-    let bottom_pad = 10.0f32;
+    let top_pad = 16.0f32;
+    let bottom_pad = 14.0f32;
     let usable_w = (w as f32 - left_pad - right_pad).max(1.0);
     let usable_h = (h as f32 - top_pad - bottom_pad).max(1.0);
     let base_y = h as f32 - bottom_pad;
@@ -190,10 +190,10 @@ pub fn render_traffic_chart_buffer(
         let row_off = y * w;
         for (x, &cy) in curve_y.iter().enumerate().take(x_end).skip(x_start) {
             let dist = yf - cy;
-            let line_cov = (1.75 - dist.abs()).clamp(0.0, 1.0) * 0.96;
+            let line_cov = (2.0 - dist.abs()).clamp(0.0, 1.0) * 0.96;
             let fill_cov = if dist > 0.0 && yf <= base_y {
                 let frac = (1.0 - (yf - cy) / (base_y - cy).max(1.0)).clamp(0.0, 1.0);
-                frac * frac * 0.36
+                frac * frac * 0.40
             } else {
                 0.0
             };
@@ -223,17 +223,17 @@ pub fn render_traffic_chart_buffer(
     let end_y = curve_y[(end_x as usize).min(w - 1)];
     for y in 0..h {
         let dy = (y as f32 + 0.5) - end_y;
-        if dy.abs() > 5.0 {
+        if dy.abs() > 6.0 {
             continue;
         }
         let row = y * w;
         for x in 0..w {
             let dx = (x as f32 + 0.5) - end_x;
             let d = (dx * dx + dy * dy).sqrt();
-            if d <= 3.2 {
+            if d <= 3.6 {
                 pixels[row + x] = Rgba8Pixel::new(244, 248, 255, 255);
-            } else if d <= 5.0 {
-                let a = ((5.0 - d) / 1.8 * 140.0).clamp(0.0, 140.0) as u8;
+            } else if d <= 6.0 {
+                let a = ((6.0 - d) / 2.4 * 145.0).clamp(0.0, 145.0) as u8;
                 let dst = pixels[row + x];
                 if a > dst.a {
                     pixels[row + x] = Rgba8Pixel::new(accent[0], accent[1], accent[2], a);

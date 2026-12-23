@@ -17,6 +17,9 @@ use mu5250_qmi::{
 use mu5250_sys::ipa;
 use tokio::sync::broadcast::error::TryRecvError;
 
+mod sms;
+pub(super) use sms::Sms;
+
 pub struct Link {
     dialer: WdsDialer,
     events: [broadcast::Receiver<Frame>; 2],
@@ -192,10 +195,14 @@ pub async fn command(app: &App, id: u64, req: IpcRequest) -> Result<IpcResponse>
     use IpcRequest::*;
     let slot = match &req {
         ListSms { slot } => {
-            let records = require_active(*slot).await?.list(*slot).await?;
+            let (_, records) = app.sms.list_sms(*slot).await?;
             return Ok(IpcResponse::SmsList {
                 messages: records.into_iter().map(|r| r.message).collect(),
             });
+        }
+        MarkSmsRead { slot, ids } => {
+            app.sms.mark_sms_read(*slot, ids).await?;
+            return Ok(IpcResponse::Ok);
         }
         SendSms { message } => {
             let ids = require_active(message.slot).await?.send(message).await?;
@@ -204,16 +211,7 @@ pub async fn command(app: &App, id: u64, req: IpcRequest) -> Result<IpcResponse>
             });
         }
         DeleteSms { slot, id } => {
-            let wms = require_active(*slot).await?;
-            let record = wms
-                .list(*slot)
-                .await?
-                .into_iter()
-                .find(|r| r.message.id == *id)
-                .context("没有该短信")?;
-            for part in record.ids.into_iter().rev() {
-                wms.delete(part).await?
-            }
+            app.sms.delete_sms(*slot, *id).await?;
             return Ok(IpcResponse::Ok);
         }
         ListSimSlots => {

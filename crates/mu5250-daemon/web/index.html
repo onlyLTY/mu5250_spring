@@ -3696,7 +3696,10 @@ input[type="range"].glass-range {
     setDrawer(false);
     requestAnimationFrame(() => MuOptics.syncSegmentedThumbs(document, false));
     if (id === 'esim' && !st.esLoaded) refEsimAll();
-    if (id === 'sms' && !st.smLoaded) loadSms(st.smSlot);
+    if (id === 'sms') {
+      if (!st.smLoaded) loadSms(st.smSlot);
+      else markSmsRead(st.smSlot);
+    }
     if (id === 'security' && !st.identityLoaded) loadDeviceIdentity(true);
     if (id === 'theme') renderThemePage();
   }
@@ -4958,6 +4961,22 @@ input[type="range"].glass-range {
   /* ========================================================================
      9. SMS Management (Smart Slot 2 Hiding + Live Incoming)
      ======================================================================== */
+  function markSmsRead(slot, ids) {
+    const s = Number(slot);
+    const idSet = Array.isArray(ids) ? new Set(ids) : null;
+    const targets = st.sms.filter(m =>
+      Number(m.slot) === s &&
+      m.direction === 'incoming' &&
+      !m.read &&
+      (!idSet || idSet.has(m.id))
+    );
+    if (!targets.length) return;
+    const reqIds = targets.map(m => m.id);
+    for (const m of targets) m.read = true;
+    drawSms();
+    post('sms/read', { slot: s, ids: reqIds }).catch(() => {});
+  }
+
   async function loadSms(slot) {
     st.smSlot = hasSlot2() ? Number(slot) : 1;
     st.smLoaded = true;
@@ -4970,7 +4989,11 @@ input[type="range"].glass-range {
     try {
       const res = await api('sms?slot=' + st.smSlot);
       st.sms = (res.messages || []).slice().sort((a, b) => (b.timestamp_ms || 0) - (a.timestamp_ms || 0) || b.id - a.id);
-      drawSms();
+      if (st.tab === 'sms' && st.sms.some(m => Number(m.slot) === st.smSlot && m.direction === 'incoming' && !m.read)) {
+        markSmsRead(st.smSlot);
+      } else {
+        drawSms();
+      }
     } catch (e) {
       clr(w);
       w.appendChild(el('div', { c: 'empty-state' }, '读取短信失败：' + e.message));
@@ -5004,11 +5027,14 @@ input[type="range"].glass-range {
             el('button', {
               type: 'button',
               c: 'btn btn-compact',
-              onclick: () => modal({
-                title: (inc ? '来自 ' : '发往 ') + (m.number || '未知号码'),
-                body: `时间：${fmtTime(m.timestamp_ms)}\n卡槽：${m.slot} · ID #${m.id}\n\n${m.text}`,
-                okText: '关闭',
-              }),
+              onclick: () => {
+                if (inc && !m.read) markSmsRead(m.slot, [m.id]);
+                modal({
+                  title: (inc ? '来自 ' : '发往 ') + (m.number || '未知号码'),
+                  body: `时间：${fmtTime(m.timestamp_ms)}\n卡槽：${m.slot} · ID #${m.id}\n\n${m.text}`,
+                  okText: '关闭',
+                });
+              },
             }, '查看全文'),
             el('button', { type: 'button', c: 'btn btn-compact', onclick: () => copyText(m.text, '短信正文') }, '复制'),
             el('button', {
