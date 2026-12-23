@@ -4618,7 +4618,7 @@ input[type="range"].glass-range {
     drawSparkline();
 
     // Wi-Fi Page & Badges
-    setNavBadge('wifi', wf.enabled ? String(clients.length) : '');
+    setNavBadge('wifi', '');
     $('wfSwitch').checked = Boolean(wf.enabled);
     $('wfSwitch').disabled = !isCustom;
     txt('wfStatusTxt', wf.enabled ? `已开启 · ${wf.ssid || 'MU5250'}` : '热点已关闭');
@@ -5260,7 +5260,7 @@ input[type="range"].glass-range {
     const w = $('smList');
     clr(w);
     const unread = st.sms.filter(m => m.direction === 'incoming' && !m.read).length;
-    setNavBadge('sms', unread ? String(unread) : (st.sms.length ? String(st.sms.length) : ''), unread ? 'warn' : '');
+    setNavBadge('sms', unread ? String(unread) : '', unread ? 'warn' : '');
     if (!st.sms.length) {
       w.appendChild(el('div', { c: 'empty-state' }, '当前卡槽暂无短信记录'));
       return;
