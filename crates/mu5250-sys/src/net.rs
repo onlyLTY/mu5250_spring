@@ -197,6 +197,10 @@ pub struct Counters {
     pub tx_bytes: u64,
     pub rx_packets: u64,
     pub tx_packets: u64,
+    pub hw_rx_bytes: u64,
+    pub hw_tx_bytes: u64,
+    pub hw_rx_packets: u64,
+    pub hw_tx_packets: u64,
 }
 impl Counters {
     pub fn read(d: &dyn Device) -> Option<Self> {
@@ -206,12 +210,89 @@ impl Counters {
                 .parse()
                 .ok()
         };
-        Some(Self {
+        let mut counters = Self {
             rx_bytes: field("rx_bytes")?,
             tx_bytes: field("tx_bytes")?,
             rx_packets: field("rx_packets")?,
             tx_packets: field("tx_packets")?,
-        })
+            ..Self::default()
+        };
+        if let Some(stats) = d.read("/sys/kernel/debug/ipa/hw_stats/tethering") {
+            counters.add_tethering(&stats);
+        }
+        Some(counters)
+    }
+
+    fn add_tethering(&mut self, stats: &str) {
+        enum Direction {
+            Rx,
+            Tx,
+        }
+        let is_q6 = |s: &str| s.trim().trim_end_matches(':').starts_with("IPA_CLIENT_Q6_");
+        let mut direction = None;
+        for line in stats.lines() {
+            if let Some((prod, cons)) = line.split_once("->") {
+                direction = match (is_q6(prod), is_q6(cons)) {
+                    (true, false) => Some(Direction::Rx),
+                    (false, true) => Some(Direction::Tx),
+                    _ => None,
+                };
+                continue;
+            }
+            let (bytes, packets) = match direction {
+                Some(Direction::Rx) => (&mut self.hw_rx_bytes, &mut self.hw_rx_packets),
+                Some(Direction::Tx) => (&mut self.hw_tx_bytes, &mut self.hw_tx_packets),
+                None => continue,
+            };
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let counter = match key.trim() {
+                "num_ipv4_bytes" | "num_ipv6_bytes" => bytes,
+                "num_ipv4_pkts" | "num_ipv6_pkts" => packets,
+                _ => continue,
+            };
+            if let Ok(n) = value.trim().parse::<u64>() {
+                *counter = counter.saturating_add(n);
+            }
+        }
+    }
+
+    pub fn total_rx_bytes(&self) -> u64 {
+        self.rx_bytes.saturating_add(self.hw_rx_bytes)
+    }
+    pub fn total_tx_bytes(&self) -> u64 {
+        self.tx_bytes.saturating_add(self.hw_tx_bytes)
+    }
+    pub fn total_rx_packets(&self) -> u64 {
+        self.rx_packets.saturating_add(self.hw_rx_packets)
+    }
+    pub fn total_tx_packets(&self) -> u64 {
+        self.tx_packets.saturating_add(self.hw_tx_packets)
+    }
+
+    // rmnet 和 IPA 会独立重置，先逐项差分，再合并两个通道。
+    fn deltas(&self, prev: &Self, delta: fn(u64, u64) -> u64) -> Self {
+        Self {
+            rx_bytes: delta(self.rx_bytes, prev.rx_bytes),
+            tx_bytes: delta(self.tx_bytes, prev.tx_bytes),
+            rx_packets: delta(self.rx_packets, prev.rx_packets),
+            tx_packets: delta(self.tx_packets, prev.tx_packets),
+            hw_rx_bytes: delta(self.hw_rx_bytes, prev.hw_rx_bytes),
+            hw_tx_bytes: delta(self.hw_tx_bytes, prev.hw_tx_bytes),
+            hw_rx_packets: delta(self.hw_rx_packets, prev.hw_rx_packets),
+            hw_tx_packets: delta(self.hw_tx_packets, prev.hw_tx_packets),
+        }
+    }
+
+    /// 累计流量保留各通道重置后已产生的增量。
+    pub fn increments_since(&self, prev: &Self) -> Self {
+        self.deltas(prev, |now, old| now.checked_sub(old).unwrap_or(now))
+    }
+
+    // 速率和断流检测只使用可在完整采样窗口内差分的计数。
+    fn interval_since(&self, prev: &Self) -> Self {
+        self.deltas(prev, u64::saturating_sub)
     }
 }
 #[derive(Default)]
@@ -226,16 +307,23 @@ impl Meter {
             .replace((c, now))
             .unwrap_or((Counters::default(), now));
         let dt = now.saturating_sub(at).as_micros();
-        let delta = |n: u64, old: u64| n.checked_sub(old).unwrap_or(n);
-        let rate = |n: u64, old: u64| {
-            (n.saturating_sub(old) as u128 * 8_000_000)
+        let rate = |bytes: u64| {
+            (u128::from(bytes) * 8_000_000)
                 .checked_div(dt)
-                .unwrap_or_default() as u64
+                .unwrap_or_default()
+                .min(u128::from(u64::MAX)) as u64
         };
-        self.totals.downlink_bytes += delta(c.rx_bytes, prev.rx_bytes);
-        self.totals.uplink_bytes += delta(c.tx_bytes, prev.tx_bytes);
-        self.totals.downlink_bps = rate(c.rx_bytes, prev.rx_bytes);
-        self.totals.uplink_bps = rate(c.tx_bytes, prev.tx_bytes);
+        let increment = c.increments_since(&prev);
+        let interval = c.interval_since(&prev);
+        let totals = &mut self.totals;
+        totals.downlink_bytes = totals
+            .downlink_bytes
+            .saturating_add(increment.total_rx_bytes());
+        totals.uplink_bytes = totals
+            .uplink_bytes
+            .saturating_add(increment.total_tx_bytes());
+        totals.downlink_bps = rate(interval.total_rx_bytes());
+        totals.uplink_bps = rate(interval.total_tx_bytes());
         self.totals.clone()
     }
 }
@@ -250,10 +338,8 @@ impl StallDetector {
         let Some(last) = self.last.replace(c) else {
             return false;
         };
-        if c.tx_packets.saturating_sub(last.tx_packets) < 8
-            || c.rx_packets != last.rx_packets
-            || probe()
-        {
+        let interval = c.interval_since(&last);
+        if interval.total_tx_packets() < 8 || interval.total_rx_packets() != 0 || probe() {
             self.strikes = 0;
             return false;
         }
@@ -287,7 +373,7 @@ pub fn probe(d: &dyn Device, c: Counters, settings: &[Settings; 2]) -> bool {
             .chain(["223.5.5.5", "119.29.29.29"])
             .any(|a| ping("-4", a))
         || settings[1].ipv6.is_some() && ping("-6", v6.as_deref().unwrap_or("2400:3200::1"))
-        || Counters::read(d).is_some_and(|p| p.rx_packets > c.rx_packets)
+        || Counters::read(d).is_some_and(|p| p.total_rx_packets() > c.total_rx_packets())
 }
 
 #[cfg(test)]
@@ -356,6 +442,97 @@ mod tests {
         d.put("fail:ip", "");
         assert!(!clear_wan(&d));
     }
+    fn rmnet() -> crate::mock::Fake {
+        let d = crate::mock::Fake::default();
+        for (key, value) in [
+            ("rx_bytes", "100"),
+            ("tx_bytes", "200"),
+            ("rx_packets", "10"),
+            ("tx_packets", "20"),
+        ] {
+            d.put(
+                &format!("/sys/class/net/rmnet_data0/statistics/{key}"),
+                value,
+            );
+        }
+        d
+    }
+
+    #[test]
+    fn missing_tethering_stats_preserve_rmnet_counters() {
+        let c = Counters::read(&rmnet()).unwrap();
+        assert_eq!((c.hw_rx_bytes, c.hw_tx_bytes), (0, 0));
+        assert_eq!((c.hw_rx_packets, c.hw_tx_packets), (0, 0));
+        assert_eq!((c.total_rx_bytes(), c.total_tx_bytes()), (100, 200));
+        assert_eq!((c.total_rx_packets(), c.total_tx_packets()), (10, 20));
+    }
+
+    #[test]
+    fn tethering_counts_both_ip_families_across_q6_clients() {
+        let d = rmnet();
+        let before = Counters::read(&d).unwrap();
+        d.put(
+            "/sys/kernel/debug/ipa/hw_stats/tethering",
+            "num_ipv4_bytes=999
+             IPA_CLIENT_A5_WLAN_AMPDU_PROD->IPA_CLIENT_Q6_UL_NLO_DATA_CONS:
+             num_ipv4_bytes=1234
+             num_ipv6_bytes=2366
+             num_ipv4_pkts=4
+             num_ipv6_pkts=8
+
+             IPA_CLIENT_Q6_DL_NLO_DATA_PROD->IPA_CLIENT_WLAN2_CONS:
+             num_ipv4_bytes=242756642
+             num_ipv6_bytes=1967574
+             num_ipv4_pkts=324155
+             num_ipv6_pkts=1459
+
+             IPA_CLIENT_WLAN_PROD->IPA_CLIENT_USB_CONS:
+             num_ipv4_bytes=999
+             num_ipv4_pkts=999
+             IPA_CLIENT_Q6_DL_PROD -> IPA_CLIENT_USB_CONS:
+             num_ipv4_bytes=784
+             num_ipv6_pkts=6
+             num_ipv4_pkts=invalid
+             num_ipv4_drops=999
+             IPA_CLIENT_USB_PROD -> IPA_CLIENT_Q6_UL_CONS:
+             num_ipv6_bytes=400
+             num_ipv4_pkts=8
+             IPA_CLIENT_Q6_DL_PROD->IPA_CLIENT_Q6_UL_CONS:
+             num_ipv6_bytes=999
+             num_ipv6_pkts=999",
+        );
+        let c = Counters::read(&d).unwrap();
+        assert_eq!((c.hw_rx_bytes, c.hw_rx_packets), (244_725_000, 325_620));
+        assert_eq!((c.hw_tx_bytes, c.hw_tx_packets), (4_000, 20));
+        assert_eq!(
+            (c.total_rx_bytes(), c.total_tx_bytes()),
+            (244_725_100, 4_200)
+        );
+        assert_eq!((c.total_rx_packets(), c.total_tx_packets()), (325_630, 40));
+        let settings = [Settings::default(), Settings::default()];
+        assert!(probe(&d, before, &settings));
+        assert!(!probe(&d, c, &settings));
+    }
+
+    #[test]
+    fn tethering_and_combined_totals_saturate() {
+        let d = rmnet();
+        d.put(
+            "/sys/kernel/debug/ipa/hw_stats/tethering",
+            "IPA_CLIENT_Q6_DL_PROD->IPA_CLIENT_WLAN2_CONS:
+             num_ipv4_bytes=18446744073709551615
+             num_ipv6_bytes=1
+             num_ipv4_pkts=18446744073709551615
+             num_ipv6_pkts=1",
+        );
+        let c = Counters::read(&d).unwrap();
+        assert_eq!((c.hw_rx_bytes, c.hw_rx_packets), (u64::MAX, u64::MAX));
+        assert_eq!(
+            (c.total_rx_bytes(), c.total_rx_packets()),
+            (u64::MAX, u64::MAX)
+        );
+    }
+
     #[test]
     fn passive_stall() {
         let mut st = StallDetector::default();
@@ -374,6 +551,65 @@ mod tests {
         }
         assert!(!st.check(c(99, 1), || panic!()));
     }
+    #[test]
+    fn stall_detection_tracks_packets_across_independent_resets() {
+        let mut st = StallDetector::default();
+        let c = |rx_packets, tx_packets, hw_rx_packets, hw_tx_packets| Counters {
+            rx_packets,
+            tx_packets,
+            hw_rx_packets,
+            hw_tx_packets,
+            ..Default::default()
+        };
+        for sample in [
+            c(100, 80, 400, 40),
+            c(100, 88, 401, 40), // 只有 IPA 收包
+            c(0, 0, 501, 48),    // rmnet 清零，总收包数不变
+            c(501, 8, 0, 0),     // IPA 清零，总收包数不变
+        ] {
+            assert!(!st.check(sample, || panic!("unexpected probe")));
+        }
+        // 软件和硬件合计达到上行阈值，随后只有硬件继续上行。
+        for i in 0..3 {
+            assert_eq!(st.check(c(501, 12, 0, 4 + 8 * i), || false), i == 2);
+        }
+    }
+
+    #[test]
+    fn meter_tracks_offload_rates_and_independent_resets() {
+        let mut meter = Meter::default();
+        let mut step = |ms, rx_bytes, tx_bytes, hw_rx_bytes, hw_tx_bytes| {
+            meter.update(
+                Counters {
+                    rx_bytes,
+                    tx_bytes,
+                    hw_rx_bytes,
+                    hw_tx_bytes,
+                    ..Default::default()
+                },
+                Duration::from_millis(ms),
+            )
+        };
+        let first = step(500, 120, 80, 10_000_000, 1_000_000);
+        assert_eq!((first.downlink_bps, first.uplink_bps), (0, 0));
+        assert_eq!(
+            (first.downlink_bytes, first.uplink_bytes),
+            (10_000_120, 1_000_080)
+        );
+        let hw = step(1_000, 120, 80, 10_125_000, 1_000_000);
+        assert_eq!((hw.downlink_bps, hw.uplink_bps), (2_000_000, 0));
+        let sw_reset = step(2_000, 0, 0, 10_125_100, 1_000_050);
+        assert_eq!((sw_reset.downlink_bps, sw_reset.uplink_bps), (800, 400));
+        let hw_reset = step(3_000, 30, 20, 0, 0);
+        assert_eq!((hw_reset.downlink_bps, hw_reset.uplink_bps), (240, 160));
+        assert_eq!(
+            (hw_reset.downlink_bytes, hw_reset.uplink_bytes),
+            (10_125_250, 1_000_150)
+        );
+        let both = step(4_000, 40, 25, 100, 50);
+        assert_eq!((both.downlink_bps, both.uplink_bps), (880, 440));
+    }
+
     #[test]
     fn rates_survive_ssr() {
         let mut meter = Meter::default();

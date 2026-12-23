@@ -35,6 +35,7 @@ pub struct Controller {
     wifi_channel: u16,
     wifi_bandwidth: WifiBandwidth,
     traffic_history: Option<TrafficHistory>,
+    last_traffic_bytes: Option<(u64, u64)>,
     device_identity: Option<DeviceIdentity>,
     refresh_pending: bool,
     sms_refresh_pending: bool,
@@ -67,6 +68,7 @@ impl Default for Controller {
             wifi_channel: 149,
             wifi_bandwidth: WifiBandwidth::Eht80,
             traffic_history: None,
+            last_traffic_bytes: None,
             device_identity: None,
             refresh_pending: false,
             sms_refresh_pending: false,
@@ -537,6 +539,7 @@ impl Controller {
         self.sleeping = sleeping;
         if sleeping {
             self.hide_secrets(ui);
+            self.last_traffic_bytes = None;
         }
         if !ui.get_online() {
             return vec![];
@@ -545,7 +548,10 @@ impl Controller {
             vec![IpcRequest::Unsubscribe]
         } else {
             self.sms_event_seen = false;
-            initial_requests(self.slot).into()
+            self.last_traffic_bytes = None;
+            let mut requests: Vec<IpcRequest> = initial_requests(self.slot).into();
+            requests.push(IpcRequest::GetTrafficHistory);
+            requests
         }
     }
 
@@ -581,6 +587,7 @@ impl Controller {
             Connected(online) => {
                 ui.set_online(online);
                 if !online {
+                    self.last_traffic_bytes = None;
                     ui.set_confirm(-1);
                     ui.set_apn_picker(false);
                     ui.set_block_confirm_index(-1);
@@ -595,6 +602,7 @@ impl Controller {
                     self.wifi_clients.clear();
                     self.wifi_blacklist.clear();
                     self.traffic_history = None;
+                    self.last_traffic_bytes = None;
                     self.waveform.clear();
                     let accent = wallpaper::theme(self.wallpaper_id).accent;
                     ui.set_waveform(self.waveform.render(accent));
@@ -643,6 +651,24 @@ impl Controller {
                 let accent = wallpaper::theme(self.wallpaper_id).accent;
                 ui.set_waveform(self.waveform.render(accent));
                 model::telemetry_with_history_flag(ui, &snapshot, self.traffic_history.is_some());
+                let cur = (
+                    snapshot.traffic.downlink_bytes,
+                    snapshot.traffic.uplink_bytes,
+                );
+                if let Some((prev_rx, prev_tx)) = self.last_traffic_bytes {
+                    let drx = cur.0.saturating_sub(prev_rx);
+                    let dtx = cur.1.saturating_sub(prev_tx);
+                    if let Some(ref mut history) = self.traffic_history {
+                        if drx > 0 || dtx > 0 {
+                            history.total_rx_bytes = history.total_rx_bytes.saturating_add(drx);
+                            history.total_tx_bytes = history.total_tx_bytes.saturating_add(dtx);
+                            history.today_rx_bytes = history.today_rx_bytes.saturating_add(drx);
+                            history.today_tx_bytes = history.today_tx_bytes.saturating_add(dtx);
+                            model::traffic_totals(ui, history);
+                        }
+                    }
+                }
+                self.last_traffic_bytes = Some(cur);
                 if let Some(slot) = snapshot.modem.sim_slot {
                     let requests = self.select(ui, slot);
                     self.sync_sim_state(ui);

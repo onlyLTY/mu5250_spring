@@ -418,7 +418,7 @@ fn traffic_bar_percent(bytes: u64) -> i32 {
     }
 }
 
-pub fn traffic_history(ui: &MainWindow, history: &TrafficHistory, accent: [u8; 3]) {
+pub fn traffic_totals(ui: &MainWindow, history: &TrafficHistory) {
     let total_bytes = history
         .total_rx_bytes
         .saturating_add(history.total_tx_bytes);
@@ -430,6 +430,10 @@ pub fn traffic_history(ui: &MainWindow, history: &TrafficHistory, accent: [u8; 3
     ui.set_traffic_rx_total(format_bytes(history.total_rx_bytes).into());
     ui.set_traffic_tx_total(format_bytes(history.total_tx_bytes).into());
     ui.set_traffic_today(format_bytes(today_bytes).into());
+}
+
+pub fn traffic_history(ui: &MainWindow, history: &TrafficHistory, accent: [u8; 3]) {
+    traffic_totals(ui, history);
 
     let mut ordered: Vec<&DailyTraffic> = history.daily.iter().collect();
     ordered.sort_by(|a, b| a.date.cmp(&b.date));

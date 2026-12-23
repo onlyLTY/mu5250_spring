@@ -1,4 +1,4 @@
-//! rmnet_data0 账本。按当地自然日裁剪明细，累计值与明细保留期无关。
+//! rmnet_data0 与 IPA 卸载流量账本。按当地自然日裁剪明细，累计值与明细保留期无关。
 use super::{save_private, Device, Linux};
 use anyhow::Result;
 use chrono::{DateTime, Days, NaiveDate};
@@ -47,7 +47,7 @@ pub fn today() -> NaiveDate {
 pub struct Ledger {
     path: PathBuf,
     history: TrafficHistory,
-    last: Option<(u64, u64)>,
+    last: Option<Counters>,
     date: Option<NaiveDate>,
     dirty: bool,
     last_flush: Instant,
@@ -102,11 +102,11 @@ impl Ledger {
         self.roll_day(date);
         let Some(c) = counters else { return };
         // 新进程首次读取只建立基线，避免重复计入同一接口此前的流量。
-        let Some((prev_rx, prev_tx)) = self.last.replace((c.rx_bytes, c.tx_bytes)) else {
+        let Some(prev) = self.last.replace(c) else {
             return;
         };
-        let rx = c.rx_bytes.checked_sub(prev_rx).unwrap_or(c.rx_bytes);
-        let tx = c.tx_bytes.checked_sub(prev_tx).unwrap_or(c.tx_bytes);
+        let increment = c.increments_since(&prev);
+        let (rx, tx) = (increment.total_rx_bytes(), increment.total_tx_bytes());
         if rx == 0 && tx == 0 {
             return;
         }
@@ -199,6 +199,42 @@ mod tests {
         l.flush().unwrap();
         assert_eq!(Ledger::open(path).unwrap().snapshot(next), h);
         assert_eq!(fs::read_dir(dir.path().join("state")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn independent_rmnet_and_ipa_resets_preserve_daily_and_lifetime_traffic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traffic_history.json");
+        let mut ledger = Ledger::open(path.clone()).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let next = date + Days::new(1);
+        let sample = |rx_bytes, tx_bytes, hw_rx_bytes, hw_tx_bytes| {
+            Some(Counters {
+                rx_bytes,
+                tx_bytes,
+                hw_rx_bytes,
+                hw_tx_bytes,
+                ..Default::default()
+            })
+        };
+        ledger.sample(date, sample(100, 200, 1_000, 2_000));
+        assert_eq!(ledger.snapshot(date), TrafficHistory::default());
+        ledger.sample(date, sample(110, 220, 1_100, 2_200));
+        ledger.sample(date, sample(3, 5, 1_150, 2_280)); // rmnet 重置
+        let h = ledger.snapshot(date);
+        assert_eq!((h.today_rx_bytes, h.today_tx_bytes), (163, 305));
+        assert_eq!((h.total_rx_bytes, h.total_tx_bytes), (163, 305));
+
+        ledger.sample(next, sample(13, 25, 7, 11)); // IPA 重置
+        ledger.sample(next, sample(14, 26, 10, 15));
+        let h = ledger.snapshot(next);
+        assert_eq!((h.today_rx_bytes, h.today_tx_bytes), (21, 36));
+        assert_eq!((h.total_rx_bytes, h.total_tx_bytes), (184, 341));
+        assert_eq!((h.daily[1].rx_bytes, h.daily[1].tx_bytes), (21, 36));
+        ledger.flush().unwrap();
+        let mut restarted = Ledger::open(path).unwrap();
+        restarted.sample(next, sample(14, 26, 10, 15));
+        assert_eq!(restarted.snapshot(next), h);
     }
 
     #[test]

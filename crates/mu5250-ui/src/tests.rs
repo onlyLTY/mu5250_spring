@@ -620,6 +620,101 @@ fn traffic_history_30_day_chart_and_ledger_rendering() {
 }
 
 #[test]
+fn telemetry_updates_traffic_totals_live_and_handles_counter_reset() {
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    let mut c = Controller::default();
+    assert_eq!(c.update(ui, Update::Connected(true)), vec![IpcRequest::GetTrafficHistory]);
+    assert_eq!(ui.get_subpage(), 0);
+
+    // Load initial authoritative TrafficHistory without ever opening subpage 4
+    c.update(
+        ui,
+        Update::Reply(
+            IpcRequest::GetTrafficHistory,
+            IpcResponse::TrafficHistory {
+                history: TrafficHistory {
+                    total_rx_bytes: 1_000_000_000,
+                    total_tx_bytes: 200_000_000,
+                    today_rx_bytes: 100_000_000,
+                    today_tx_bytes: 50_000_000,
+                    daily: vec![],
+                },
+            },
+        ),
+    );
+    assert_eq!(ui.get_total(), "1.20 GB");
+    assert_eq!(ui.get_traffic_rx_total(), "1.00 GB");
+    assert_eq!(ui.get_traffic_tx_total(), "200.0 MB");
+    assert_eq!(ui.get_traffic_today(), "150.0 MB");
+
+    let send_telemetry = |c: &mut Controller, rx: u64, tx: u64| {
+        let mut snap = TelemetrySnapshot::default();
+        snap.traffic.downlink_bytes = rx;
+        snap.traffic.uplink_bytes = tx;
+        c.update(
+            ui,
+            Update::Event(IpcEvent::Telemetry {
+                snapshot: Box::new(snap),
+            }),
+        );
+    };
+
+    // First telemetry establishes session baseline without double-counting into history
+    send_telemetry(&mut c, 50_000_000, 10_000_000);
+    assert_eq!(ui.get_total(), "1.20 GB");
+    assert_eq!(ui.get_traffic_rx_total(), "1.00 GB");
+    assert_eq!(ui.get_traffic_tx_total(), "200.0 MB");
+    assert_eq!(ui.get_traffic_today(), "150.0 MB");
+
+    // Subsequent telemetry increments update Home/ledger totals live without opening subpage 4
+    send_telemetry(&mut c, 350_000_000, 110_000_000);
+    assert_eq!(ui.get_subpage(), 0);
+    assert_eq!(ui.get_total(), "1.60 GB");
+    assert_eq!(ui.get_traffic_rx_total(), "1.30 GB");
+    assert_eq!(ui.get_traffic_tx_total(), "300.0 MB");
+    assert_eq!(ui.get_traffic_today(), "550.0 MB");
+
+    // Session counter reset (cur < prev) resets baseline without double-counting
+    send_telemetry(&mut c, 80_000_000, 20_000_000);
+    assert_eq!(ui.get_total(), "1.60 GB");
+    assert_eq!(ui.get_traffic_rx_total(), "1.30 GB");
+    assert_eq!(ui.get_traffic_tx_total(), "300.0 MB");
+    assert_eq!(ui.get_traffic_today(), "550.0 MB");
+
+    // Further increments after reset accumulate smoothly from the new baseline
+    send_telemetry(&mut c, 280_000_000, 70_000_000);
+    assert_eq!(ui.get_total(), "1.85 GB");
+    assert_eq!(ui.get_traffic_rx_total(), "1.50 GB");
+    assert_eq!(ui.get_traffic_tx_total(), "350.0 MB");
+    assert_eq!(ui.get_traffic_today(), "800.0 MB");
+
+    // Sleep -> wake requests GetTrafficHistory and resets baseline so waking does not double-count
+    assert_eq!(c.sleep(ui, true), vec![IpcRequest::Unsubscribe]);
+    let wake_reqs = c.sleep(ui, false);
+    assert!(wake_reqs.contains(&IpcRequest::GetTrafficHistory));
+    send_telemetry(&mut c, 500_000_000, 100_000_000);
+    assert_eq!(ui.get_total(), "1.85 GB");
+    c.update(
+        ui,
+        Update::Reply(
+            IpcRequest::GetTrafficHistory,
+            IpcResponse::TrafficHistory {
+                history: TrafficHistory {
+                    total_rx_bytes: 2_000_000_000,
+                    total_tx_bytes: 500_000_000,
+                    today_rx_bytes: 20_000_000,
+                    today_tx_bytes: 5_000_000,
+                    daily: vec![],
+                },
+            },
+        ),
+    );
+    assert_eq!(ui.get_total(), "2.50 GB");
+    assert_eq!(ui.get_traffic_today(), "25.0 MB");
+}
+
+#[test]
 fn wifi_client_blocking_unblocking_and_wifi_config_preserves_passphrase() {
     let mut screen = Screen::new().unwrap();
     let mut c = Controller::default();
@@ -1536,7 +1631,9 @@ fn events_and_commands_follow_active_slot_and_response_ids() {
         }),
     );
     assert_eq!(ui.get_brightness(), 39);
-    assert_eq!(c.sleep(ui, false), ipc_client::initial_requests(slot));
+    let mut expected_wake: Vec<IpcRequest> = ipc_client::initial_requests(slot).into();
+    expected_wake.push(IpcRequest::GetTrafficHistory);
+    assert_eq!(c.sleep(ui, false), expected_wake);
     c.update(ui, Update::Connected(false));
     assert!(c.action(ui, Action::Poweroff, 0).is_none());
 }
