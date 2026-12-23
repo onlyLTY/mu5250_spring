@@ -12,10 +12,11 @@ use mu5250_qmi::{
     nas::{self, CellLocation, NrCa, Registration},
     uim::Uim,
     wds::{DialOptions, PacketStatus, Settings, WdsDialer},
-    wms::{pdu, Incoming, Wms},
+    wms::{assemble, pdu, Incoming, Part, SmsRecord, Wms},
 };
 use mu5250_sys::ipa;
-use tokio::sync::broadcast::error::TryRecvError;
+use std::collections::VecDeque;
+use tokio::{sync::broadcast::error::TryRecvError, time::Instant};
 
 mod sms;
 pub(super) use sms::Sms;
@@ -321,7 +322,160 @@ pub async fn command(app: &App, id: u64, req: IpcRequest) -> Result<IpcResponse>
     Ok(value)
 }
 
-async fn incoming(app: &App) -> Result<()> {
+const CONCAT_WAIT: Duration = Duration::from_secs(5);
+
+enum SmsArrival {
+    Stored(SmsRecord),
+    Transfer(Part),
+}
+
+struct PendingConcat {
+    deadline: Instant,
+    stored: bool,
+    parts: Vec<Part>,
+}
+
+#[derive(Default)]
+struct PendingSms {
+    groups: VecDeque<PendingConcat>,
+    // 同一批 Stored 通知可能在第一次 list 时就都已入库。
+    recent: VecDeque<(Instant, SmsRecord)>,
+}
+
+impl PendingSms {
+    fn complete_stored(&mut self, r: SmsRecord) -> Option<SmsMessage> {
+        if r.ids.len() == 1 {
+            return Some(r.message);
+        }
+        self.groups.retain(|group| {
+            !group.stored
+                || group.parts[0].message.slot != r.message.slot
+                || !group.parts.iter().any(|p| r.ids.contains(&p.message.id))
+        });
+        let now = Instant::now();
+        if self.recent.iter().any(|(until, prev)| {
+            *until > now
+                && prev.ids == r.ids
+                && prev.message.slot == r.message.slot
+                && prev.message.number == r.message.number
+                && prev.message.timestamp_ms == r.message.timestamp_ms
+                && prev.message.text == r.message.text
+        }) {
+            return None;
+        }
+        let message = r.message.clone();
+        self.recent.push_back((now + CONCAT_WAIT, r));
+        Some(message)
+    }
+
+    fn push(&mut self, arrival: SmsArrival) -> Option<SmsMessage> {
+        let stored = matches!(arrival, SmsArrival::Stored(_));
+        let part = match arrival {
+            SmsArrival::Stored(r) if r.complete => return self.complete_stored(r),
+            SmsArrival::Stored(r) => Part {
+                message: r.message,
+                concat: r.concat,
+            },
+            SmsArrival::Transfer(p) => p,
+        };
+        let Some(concat) = part.concat.filter(|c| c.total > 1) else {
+            return Some(part.message);
+        };
+        let Some(index) = self
+            .groups
+            .iter()
+            .position(|g| g.stored == stored && g.parts[0].same_concat(&part))
+        else {
+            self.groups.push_back(PendingConcat {
+                deadline: Instant::now() + CONCAT_WAIT,
+                stored,
+                parts: vec![part],
+            });
+            return None;
+        };
+        let parts = &mut self.groups[index].parts;
+        if parts.iter().any(|p| p.concat == part.concat) {
+            return None;
+        }
+        parts.push(part);
+        if parts.len() != usize::from(concat.total) {
+            return None;
+        }
+        let group = self.groups.remove(index).unwrap();
+        assemble(group.parts).pop().map(|r| r.message)
+    }
+
+    // 等待 QMI 和重连时继续处理超时，避免取消正在进行的读取或丢弃暂存分片。
+    async fn wait_for<T>(
+        &mut self,
+        future: impl std::future::Future<Output = T>,
+        mut emit: impl FnMut(SmsMessage),
+    ) -> T {
+        tokio::pin!(future);
+        while let Some(deadline) = self
+            .groups
+            .front()
+            .map(|g| g.deadline)
+            .into_iter()
+            .chain(self.recent.front().map(|(until, _)| *until))
+            .min()
+        {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {}
+                result = &mut future => return result,
+            }
+            if self
+                .recent
+                .front()
+                .is_some_and(|(until, _)| *until == deadline)
+            {
+                self.recent.pop_front();
+                continue;
+            }
+            let mut group = self.groups.pop_front().unwrap();
+            group.parts.sort_by_key(|p| p.concat.unwrap().part);
+            for part in group.parts {
+                emit(part.message);
+            }
+        }
+        future.await
+    }
+}
+
+async fn next_sms(wms: &Wms, events: &mut broadcast::Receiver<Frame>) -> Result<SmsArrival> {
+    loop {
+        let frame = events.recv().await?;
+        let Ok(event) = Incoming::parse(&frame) else {
+            continue;
+        };
+        let slot = active().await?;
+        match event {
+            Incoming::Stored(id) => {
+                if let Some(r) = wms
+                    .list(slot)
+                    .await?
+                    .into_iter()
+                    .find(|r| r.ids.contains(&id))
+                {
+                    return Ok(SmsArrival::Stored(r));
+                }
+            }
+            Incoming::Transfer {
+                transaction, pdu, ..
+            } => {
+                return Ok(SmsArrival::Transfer(Part::from_decoded(
+                    slot,
+                    transaction,
+                    pdu::decode(&pdu)?,
+                    false,
+                )));
+            }
+        }
+    }
+}
+
+async fn incoming(app: &App, pending: &mut PendingSms) -> Result<()> {
     let wms = Wms::connect().await?;
     let mut events = wms.subscribe();
     if app.takeover() {
@@ -329,45 +483,25 @@ async fn incoming(app: &App) -> Result<()> {
     }
     wms.set_event_report(true).await?;
     loop {
-        let frame = events.recv().await?;
-        let Ok(event) = Incoming::parse(&frame) else {
-            continue;
-        };
-        let slot = active().await?;
-        let message = match event {
-            Incoming::Stored(id) => {
-                let Some(r) = wms
-                    .list(slot)
-                    .await?
-                    .into_iter()
-                    .find(|r| r.ids.contains(&id))
-                else {
-                    continue;
-                };
-                r.message
-            }
-            Incoming::Transfer {
-                transaction, pdu, ..
-            } => {
-                let p = pdu::decode(&pdu)?;
-                SmsMessage {
-                    slot,
-                    id: transaction,
-                    direction: p.direction,
-                    number: p.number,
-                    text: p.text,
-                    timestamp_ms: p.timestamp_ms,
-                    read: false,
-                }
-            }
-        };
-        app.received_sms(message);
+        let arrival = pending
+            .wait_for(next_sms(&wms, &mut events), |m| app.received_sms(m))
+            .await?;
+        if let Some(message) = pending.push(arrival) {
+            app.received_sms(message);
+        }
     }
 }
 pub async fn sms_events(app: App) {
+    let mut pending = PendingSms::default();
     loop {
-        let _ = incoming(&app).await;
-        tokio::time::sleep(Duration::from_secs(5)).await
+        if let Err(e) = incoming(&app, &mut pending).await {
+            tracing::warn!("WMS 短信监听重连，{e:#}");
+        }
+        pending
+            .wait_for(tokio::time::sleep(Duration::from_secs(5)), |m| {
+                app.received_sms(m)
+            })
+            .await;
     }
 }
 
@@ -566,6 +700,144 @@ pub async fn observe_signal(app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 用 SMS-DELIVER 的号码和时间戳替换 SUBMIT 头，保留编码器生成的 UDH 和正文。
+    fn delivery(text: &str, reference: u8) -> Vec<Vec<u8>> {
+        pdu::encode_submit("12", text, reference)
+            .unwrap()
+            .into_iter()
+            .map(|submit| {
+                let mut data = hex::decode("0000028121000842101000000023").unwrap();
+                data[1] = submit[1] & 0x40;
+                data.extend_from_slice(&submit[8..]);
+                data
+            })
+            .collect()
+    }
+
+    fn arrival(stored: bool, pdus: &[Vec<u8>], order: &[usize]) -> SmsArrival {
+        let part = |i: usize| {
+            Part::from_decoded(
+                SimSlot::Slot1,
+                0x8000_0004 + i as u32,
+                pdu::decode(&pdus[i]).unwrap(),
+                false,
+            )
+        };
+        let latest = part(*order.last().unwrap());
+        if !stored {
+            return SmsArrival::Transfer(latest);
+        }
+        let records = assemble(order.iter().copied().map(part).collect());
+        SmsArrival::Stored(
+            records
+                .into_iter()
+                .find(|r| r.ids.contains(&latest.message.id))
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_sms_is_immediate_even_while_waiting_for_another() {
+        for stored in [true, false] {
+            let mut pending = PendingSms::default();
+            let long = delivery(&"甲".repeat(72), 7);
+            assert!(pending.push(arrival(stored, &long, &[0])).is_none());
+            let single = delivery("验证码", 8);
+            let start = Instant::now();
+            let ready = pending
+                .wait_for(async { arrival(stored, &single, &[0]) }, |_| panic!())
+                .await;
+            assert_eq!(pending.push(ready).unwrap().text, "验证码");
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(
+                pending.push(arrival(stored, &long, &[0, 1])).unwrap().text,
+                "甲".repeat(72)
+            );
+            pending
+                .wait_for(tokio::time::sleep(CONCAT_WAIT), |_| panic!())
+                .await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multipart_sms_emits_once_on_the_last_part() {
+        for stored in [true, false] {
+            for (text, order) in [
+                ("甲".repeat(67) + "最后五个字", &[0, 1][..]),
+                ("甲".repeat(67) + &"乙".repeat(67) + "丙", &[2, 0, 1][..]),
+            ] {
+                let mut pending = PendingSms::default();
+                let pdus = delivery(&text, 42);
+                assert_eq!(pdus.len(), order.len());
+                for n in 1..order.len() {
+                    assert!(pending.push(arrival(stored, &pdus, &order[..n])).is_none());
+                    tokio::time::advance(Duration::from_millis(500)).await;
+                }
+                let message = pending.push(arrival(stored, &pdus, order)).unwrap();
+                assert_eq!(message.text, text);
+                assert_eq!(message.id, 2147483652);
+                if stored {
+                    // 多个 Stored 通知读到相同的完整列表。
+                    assert!(pending.push(arrival(true, &pdus, order)).is_none());
+                }
+                pending
+                    .wait_for(tokio::time::sleep(CONCAT_WAIT * 2), |_| panic!())
+                    .await;
+                assert!(pending.recent.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_sms_expires_once_five_seconds_after_first_part() {
+        for stored in [true, false] {
+            let mut pending = PendingSms::default();
+            let pdus = delivery(&"甲".repeat(72), 9);
+            let start = Instant::now();
+            assert!(pending.push(arrival(stored, &pdus, &[0])).is_none());
+            pending
+                .wait_for(
+                    tokio::time::sleep(Duration::from_millis(4999)),
+                    |_| panic!(),
+                )
+                .await;
+            assert!(pending.push(arrival(stored, &pdus, &[0])).is_none());
+            let mut sent = Vec::new();
+            pending
+                .wait_for(tokio::time::sleep(CONCAT_WAIT), |m| {
+                    sent.push((start.elapsed(), m.text))
+                })
+                .await;
+            assert_eq!(sent, [(Duration::from_secs(5), "甲".repeat(67))]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interleaved_transfers_keep_separate_deadlines_and_references() {
+        let mut pending = PendingSms::default();
+        let a = delivery(&("甲".repeat(134) + "尾"), 10);
+        let b = delivery(&("乙".repeat(134) + "结尾部分"), 11);
+        assert!(pending.push(arrival(false, &a, &[2])).is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(pending.push(arrival(false, &b, &[0])).is_none());
+        assert!(pending.push(arrival(false, &b, &[2])).is_none());
+        assert!(pending.push(arrival(false, &a, &[0])).is_none());
+        let mut sent = Vec::new();
+        pending
+            .wait_for(tokio::time::sleep(Duration::from_millis(4500)), |m| {
+                sent.push(m.text)
+            })
+            .await;
+        assert_eq!(sent, ["甲".repeat(67), "尾".into()]);
+        assert_eq!(
+            pending.push(arrival(false, &b, &[1])).unwrap().text,
+            "乙".repeat(134) + "结尾部分"
+        );
+        pending
+            .wait_for(tokio::time::sleep(CONCAT_WAIT), |_| panic!())
+            .await;
+    }
 
     #[test]
     fn identity_uses_trimmed_usb_serial_and_falls_back_to_wlan0() {

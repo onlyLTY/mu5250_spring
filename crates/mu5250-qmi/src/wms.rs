@@ -53,11 +53,41 @@ impl Incoming {
 pub struct SmsRecord {
     pub message: SmsMessage,
     pub ids: Vec<u32>,
+    pub complete: bool,
+    /// 未拼齐时保留当前分片的 UDH，供接收端暂存。
+    pub concat: Option<pdu::Concat>,
 }
 #[derive(Debug)]
 pub struct Part {
     pub message: SmsMessage,
     pub concat: Option<pdu::Concat>,
+}
+impl Part {
+    pub fn from_decoded(slot: SimSlot, id: u32, d: pdu::Decoded, read: bool) -> Self {
+        Self {
+            concat: d.concat,
+            message: SmsMessage {
+                id,
+                slot,
+                number: d.number,
+                direction: d.direction,
+                text: d.text,
+                timestamp_ms: d.timestamp_ms,
+                read,
+            },
+        }
+    }
+
+    pub fn same_concat(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (self.concat, other.concat) else {
+            return false;
+        };
+        a.reference == b.reference
+            && a.total == b.total
+            && self.message.slot == other.message.slot
+            && self.message.direction == other.message.direction
+            && self.message.number == other.message.number
+    }
 }
 pub fn assemble(mut parts: Vec<Part>) -> Vec<SmsRecord> {
     let mut out = vec![];
@@ -68,12 +98,8 @@ pub fn assemble(mut parts: Vec<Part>) -> Vec<SmsRecord> {
                 if part == key.part {
                     continue;
                 }
-                let m = &set[0].message;
                 if let Some(i) = parts.iter().position(|p| {
-                    p.concat == Some(pdu::Concat { part, ..key })
-                        && p.message.slot == m.slot
-                        && p.message.direction == m.direction
-                        && p.message.number == m.number
+                    p.concat.is_some_and(|c| c.part == part) && p.same_concat(&set[0])
                 }) {
                     set.push(parts.remove(i));
                 }
@@ -84,6 +110,8 @@ pub fn assemble(mut parts: Vec<Part>) -> Vec<SmsRecord> {
                     out.push(SmsRecord {
                         ids: vec![p.message.id],
                         message: p.message,
+                        complete: false,
+                        concat: p.concat,
                     })
                 }
                 continue;
@@ -95,7 +123,12 @@ pub fn assemble(mut parts: Vec<Part>) -> Vec<SmsRecord> {
             message.text += &part.message.text;
             message.read &= part.message.read
         }
-        out.push(SmsRecord { message, ids });
+        out.push(SmsRecord {
+            message,
+            ids,
+            complete: true,
+            concat: None,
+        });
     }
     out.sort_by_key(|r| std::cmp::Reverse(r.message.timestamp_ms));
     out
@@ -164,18 +197,7 @@ impl Wms {
                     continue;
                 }
                 let Ok(d) = pdu::decode(&data) else { continue };
-                parts.push(Part {
-                    concat: d.concat,
-                    message: SmsMessage {
-                        id,
-                        slot,
-                        number: d.number,
-                        direction: d.direction,
-                        text: d.text,
-                        timestamp_ms: d.timestamp_ms,
-                        read: tag != 1,
-                    },
-                });
+                parts.push(Part::from_decoded(slot, id, d, tag != 1));
             }
         }
         Ok(assemble(parts))
@@ -285,28 +307,42 @@ mod tests {
             Incoming::Stored(0x80000003)
         ));
         let s = "短信".repeat(100);
-        let parts = pdu::encode_submit("1234", &s, 7)
-            .unwrap()
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let d = pdu::decode(p).unwrap();
-                Part {
-                    concat: d.concat,
-                    message: SmsMessage {
-                        id: i as u32,
-                        slot: SimSlot::Slot1,
-                        direction: d.direction,
-                        text: d.text,
-                        number: d.number,
-                        read: false,
-                        timestamp_ms: None,
-                    },
-                }
-            })
-            .collect();
-        let result = assemble(parts);
+        let parts = |text: &str| {
+            pdu::encode_submit("1234", text, 7)
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    Part::from_decoded(SimSlot::Slot1, i as u32, pdu::decode(p).unwrap(), false)
+                })
+                .collect::<Vec<_>>()
+        };
+        let single = assemble(parts("短消息"));
+        assert_eq!(single.len(), 1);
+        assert!(single[0].complete);
+        assert_eq!(single[0].concat, None);
+
+        let mut missing_middle = parts(&s);
+        missing_middle.remove(1);
+        let partial = assemble(missing_middle);
+        assert_eq!(partial.len(), 2);
+        for (r, part) in partial.iter().zip([1, 3]) {
+            assert!(!r.complete);
+            assert_eq!(r.ids, [u32::from(part) - 1]);
+            assert_eq!(
+                r.concat,
+                Some(pdu::Concat {
+                    reference: 7,
+                    total: 3,
+                    part
+                })
+            );
+        }
+
+        let result = assemble(parts(&s));
         assert_eq!(result.len(), 1);
+        assert!(result[0].complete);
+        assert_eq!(result[0].concat, None);
         assert_eq!(result[0].message.text, s);
         assert_eq!(result[0].ids, [0, 1, 2]);
     }
