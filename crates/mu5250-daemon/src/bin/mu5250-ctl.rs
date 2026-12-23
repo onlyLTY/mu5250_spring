@@ -10,10 +10,10 @@ use serde::de::DeserializeOwned;
 use std::{env, path::PathBuf, process::ExitCode};
 
 const HELP: &str = "mu5250-ctl [--socket <path>] [--json] <command>
-  status | redial | mode auto|4g|5g|prefer_5g
+  status | traffic | identity | redial | mode auto|4g|5g|prefer_5g
   modem roaming on|off | modem apn <name|auto>
   lock-bands <LTE列表|-> <NR列表|-> | unlock-bands
-  wifi on|off | wifi config '<JSON>'
+  wifi on|off | wifi config '<JSON>' | wifi block <mac> | wifi unblock <mac>
   charge normal|limited|bypass|0|1|2
   proxy start [mihomo|sing-box] | proxy stop | proxy mode direct|rule|global | proxy status
   sms list <槽位> | sms send <槽位> <号码> <正文> | sms delete <槽位> <ID>
@@ -62,6 +62,8 @@ fn parse(args: &[&str]) -> Result<IpcRequest> {
     use IpcRequest::*;
     let req = match args {
         ["status"] | ["proxy", "status"] => GetStatus,
+        ["traffic"] => GetTrafficHistory,
+        ["identity"] => GetDeviceIdentity,
         ["redial"] => Redial,
         ["modem", "roaming", s] => SetDataRoaming {
             enabled: switch(s)?,
@@ -82,6 +84,12 @@ fn parse(args: &[&str]) -> Result<IpcRequest> {
         },
         ["wifi", "config", json] => SetWifiConfig {
             config: serde_json::from_str(json)?,
+        },
+        ["wifi", "block", mac] => BlockWifiClient {
+            mac: mac.to_string(),
+        },
+        ["wifi", "unblock", mac] => UnblockWifiClient {
+            mac: mac.to_string(),
         },
         ["charge", s] => SetChargePolicy {
             policy: match *s {
@@ -208,6 +216,25 @@ fn main() -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_identity_and_client_commands() {
+        assert_eq!(parse(&["traffic"]).unwrap(), IpcRequest::GetTrafficHistory);
+        assert_eq!(parse(&["identity"]).unwrap(), IpcRequest::GetDeviceIdentity);
+        let mac = "02:00:aa:BB:12:34";
+        assert_eq!(
+            parse(&["wifi", "block", mac]).unwrap(),
+            IpcRequest::BlockWifiClient { mac: mac.into() }
+        );
+        assert_eq!(
+            parse(&["wifi", "unblock", mac]).unwrap(),
+            IpcRequest::UnblockWifiClient { mac: mac.into() }
+        );
+        for action in ["block", "unblock"] {
+            assert!(parse(&["wifi", action, "00:00:00:00:00:00"]).is_err());
+            assert!(parse(&["wifi", action, "xx"]).is_err());
+            assert!(parse(&["wifi", action]).is_err());
+        }
+    }
     #[test]
     fn modem_settings() {
         for (s, enabled) in [("on", true), ("off", false)] {

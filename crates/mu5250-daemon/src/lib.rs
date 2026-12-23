@@ -18,6 +18,7 @@ mod auth;
 pub mod http;
 pub mod ipc;
 mod modem;
+mod traffic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -44,6 +45,8 @@ pub struct Inner {
     stop: watch::Sender<Option<Action>>,
     ready: watch::Sender<bool>,
     state: Mutex<Runtime>,
+    traffic: Mutex<traffic::Ledger>,
+    wifi_device: Box<dyn Device>,
     // 长时间拨号或下载 Profile 时仍需响应拔电、温度变化和限充阈值。
     tuning: Mutex<power::Tuning>,
     charging: Mutex<power::Charging>,
@@ -75,12 +78,23 @@ fn sync_modem_settings(snapshot: &mut TelemetrySnapshot, c: &ModemConfig) {
 }
 
 impl App {
-    pub fn new(mode: Mode, path: PathBuf, mut config: AppConfig) -> Result<Self> {
+    pub fn new(mode: Mode, path: PathBuf, config: AppConfig) -> Result<Self> {
+        Self::new_with_wifi(mode, path, config, Box::new(Linux))
+    }
+    fn new_with_wifi(
+        mode: Mode,
+        path: PathBuf,
+        mut config: AppConfig,
+        wifi_device: Box<dyn Device>,
+    ) -> Result<Self> {
         if mode == Mode::Takeover {
-            wifi::Factory::read(&Linux, config.wifi.band).migrate(&mut config.wifi);
+            wifi::Factory::read(&*wifi_device, config.wifi.band).migrate(&mut config.wifi);
         }
         config.validate()?;
         let mut snapshot = TelemetrySnapshot::default();
+        if mode == Mode::Takeover {
+            snapshot.wifi.blacklist.clone_from(&config.wifi.blacklist);
+        }
         sync_modem_settings(&mut snapshot, &config.modem);
         snapshot.system.boot_mode = if mode == Mode::Takeover {
             RunningMode::Custom
@@ -90,6 +104,10 @@ impl App {
         Ok(Self(Arc::new(Inner {
             mode,
             auth: auth::Auth::load(path.with_file_name("state").join("admin_password"))?,
+            traffic: Mutex::new(traffic::Ledger::open(
+                path.with_file_name("state").join("traffic_history.json"),
+            )?),
+            wifi_device,
             path,
             config: watch::channel(config).0,
             snapshot: watch::channel(snapshot).0,
@@ -254,7 +272,15 @@ impl App {
                     tracing::warn!("充电策略应用失败，{e:#}");
                 }
             }
-            let traffic = net::Counters::read(&Linux).map(|c| meter.update(c, start.elapsed()));
+            let counters = net::Counters::read(&Linux);
+            {
+                let mut ledger = self.traffic.lock().await;
+                ledger.sample(traffic::today(), counters);
+                if let Err(e) = ledger.flush_if_due() {
+                    tracing::warn!("保存流量历史失败，{e:#}");
+                }
+            }
+            let traffic = counters.map(|c| meter.update(c, start.elapsed()));
             self.snapshot.send_modify(|s| {
                 sync_modem_settings(s, &self.config.borrow().modem);
                 s.timestamp_ms = SystemTime::now()
@@ -317,6 +343,13 @@ impl App {
         }
     }
     pub async fn cleanup(&self, action: Action) -> Result<()> {
+        {
+            let mut ledger = self.traffic.lock().await;
+            ledger.sample(traffic::today(), net::Counters::read(&Linux));
+            if let Err(e) = ledger.flush() {
+                tracing::error!("退出时保存流量历史失败，{e:#}");
+            }
+        }
         let mut rt = self.state.lock().await;
         let power_result =
             if self.takeover() || self.charging.lock().await.active() || action != Action::Exit {
@@ -382,6 +415,28 @@ impl App {
                 snapshot: Box::new(self.status()),
             };
         }
+        if matches!(req, IpcRequest::GetTrafficHistory) {
+            return IpcResponse::TrafficHistory {
+                history: self.traffic.lock().await.snapshot(traffic::today()),
+            };
+        }
+        if matches!(req, IpcRequest::GetDeviceIdentity) {
+            return IpcResponse::DeviceIdentity {
+                identity: modem::device_identity(&Linux).await,
+            };
+        }
+        if matches!(req, IpcRequest::GetWifiCredentials) {
+            let mut cfg = self.config().wifi;
+            wifi::Factory::read(&*self.wifi_device, cfg.band).migrate(&mut cfg);
+            return IpcResponse::WifiCredentials {
+                ssid: cfg.ssid,
+                passphrase: cfg.passphrase.map(|s| s.expose().to_owned()),
+                band: cfg.band,
+                channel: cfg.channel,
+                bandwidth: cfg.bandwidth,
+                enabled: cfg.enabled,
+            };
+        }
         if matches!(
             req,
             IpcRequest::Subscribe { .. } | IpcRequest::Unsubscribe | IpcRequest::RegisterScreen
@@ -399,6 +454,8 @@ impl App {
                     | IpcRequest::SetScreenPower { .. }
                     | IpcRequest::SetWifiEnabled { .. }
                     | IpcRequest::SetWifiConfig { .. }
+                    | IpcRequest::BlockWifiClient { .. }
+                    | IpcRequest::UnblockWifiClient { .. }
                     | IpcRequest::StartProxy { .. }
                     | IpcRequest::StopProxy
                     | IpcRequest::SetProxyMode { .. }
@@ -631,11 +688,11 @@ impl Runtime {
         }
         if c.wifi.enabled && !self.services.running("hostapd") {
             self.wifi = wifi::AccessPoint::default();
-            if let Err(e) = wifi::start(&Linux, &mut self.services, &c.wifi) {
+            if let Err(e) = wifi::start(&*app.wifi_device, &mut self.services, &c.wifi) {
                 tracing::warn!("Wi-Fi 启动失败，{e:#}")
             }
         }
-        let wifi = self.wifi.status(&Linux, &c.wifi);
+        let wifi = self.wifi.status(&*app.wifi_device, &c.wifi);
         self.supervise_ipacm(&Linux, wifi.enabled, Instant::now());
         app.snapshot.send_modify(|s| s.wifi = wifi);
         self.tick_link(app, &c.modem).await
@@ -726,8 +783,8 @@ impl Runtime {
             }
             .validate()?;
         }
-        if next.wifi.enabled && next.wifi != old.wifi {
-            let f = wifi::Factory::read(&Linux, next.wifi.band);
+        if next.wifi.enabled && radio_changed(&old.wifi, &next.wifi) {
+            let f = wifi::Factory::read(&*app.wifi_device, next.wifi.band);
             wifi::hostapd(&next.wifi, f.country.as_deref().unwrap_or("CN"))?;
         }
         if old.lan != next.lan {
@@ -763,8 +820,13 @@ impl Runtime {
             }
         } else {
             app.config.send_replace(next);
-            app.snapshot
-                .send_modify(|s| sync_modem_settings(s, &app.config.borrow().modem));
+            app.snapshot.send_modify(|s| {
+                let config = app.config.borrow();
+                sync_modem_settings(s, &config.modem);
+                if app.takeover() {
+                    s.wifi.blacklist.clone_from(&config.wifi.blacklist);
+                }
+            });
         }
         result
     }
@@ -812,9 +874,23 @@ impl Runtime {
             }
             lan::dns(&Linux, &mut self.services, &next.lan)?;
         }
-        if next.wifi != old.wifi {
-            wifi::start(&Linux, &mut self.services, &next.wifi)?;
+        if radio_changed(&old.wifi, &next.wifi) {
+            wifi::start(&*app.wifi_device, &mut self.services, &next.wifi)?;
             self.wifi = wifi::AccessPoint::default();
+        } else if old.wifi.blacklist != next.wifi.blacklist {
+            let unique = |list: &[String]| {
+                list.iter()
+                    .map(|mac| mac.to_ascii_lowercase())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let old_list = unique(&old.wifi.blacklist);
+            let new_list = unique(&next.wifi.blacklist);
+            for mac in new_list.difference(&old_list) {
+                wifi::block_client(&*app.wifi_device, &next.wifi, mac)?;
+            }
+            for mac in old_list.difference(&new_list) {
+                wifi::unblock_client(&*app.wifi_device, &next.wifi, mac)?;
+            }
         }
         if old.proxy != next.proxy {
             self.proxy(
@@ -857,7 +933,15 @@ impl Runtime {
                 c.modem.bands = BandSelection::default()
             }
             SetWifiEnabled { enabled } => c.wifi.enabled = enabled,
-            SetWifiConfig { config } => c.wifi = config,
+            SetWifiConfig { mut config } => {
+                // 旧版配网客户端省略 blacklist，改 SSID 时保留现有访问控制。
+                if config.blacklist.is_empty() {
+                    config.blacklist = c.wifi.blacklist;
+                }
+                c.wifi = config;
+            }
+            BlockWifiClient { mac } => c.wifi.set_blocked(&mac, true)?,
+            UnblockWifiClient { mac } => c.wifi.set_blocked(&mac, false)?,
             SetChargePolicy { policy } => {
                 if policy == c.power.policy {
                     sync_charge(&mut *app.charging.lock().await, policy)?
@@ -920,7 +1004,13 @@ impl Runtime {
                 app.request_exit(action);
                 return Ok(IpcResponse::Ok);
             }
-            GetStatus | RegisterScreen | Subscribe { .. } | Unsubscribe => unreachable!(),
+            GetStatus
+            | GetTrafficHistory
+            | GetDeviceIdentity
+            | GetWifiCredentials
+            | RegisterScreen
+            | Subscribe { .. }
+            | Unsubscribe => unreachable!(),
             ListSms { .. }
             | SendSms { .. }
             | DeleteSms { .. }
@@ -938,6 +1028,15 @@ impl Runtime {
         self.update(app, c, save_modem).await?;
         Ok(IpcResponse::Ok)
     }
+}
+
+fn radio_changed(old: &WifiConfig, next: &WifiConfig) -> bool {
+    old.enabled != next.enabled
+        || old.ssid != next.ssid
+        || old.passphrase != next.passphrase
+        || old.band != next.band
+        || old.channel != next.channel
+        || old.bandwidth != next.bandwidth
 }
 
 #[cfg(test)]

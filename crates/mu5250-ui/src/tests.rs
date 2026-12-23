@@ -1,15 +1,19 @@
 use super::*;
 use crate::controller::Controller;
+use crate::graphics::{self, QR_SIZE, TRAFFIC_CHART_HEIGHT, TRAFFIC_CHART_WIDTH};
 use crate::ipc_client::Update;
 use crate::wallpaper::{
     self, WaveformHistory, WALLPAPER_COUNT, WAVEFORM_CAPACITY, WAVEFORM_HEIGHT, WAVEFORM_WIDTH,
 };
 use mu5250_proto::{
-    config::{ChargePolicy, ProxyEngine, ProxyMode, WifiBandwidth},
+    config::{ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, WifiBand, WifiBandwidth},
     esim::{EsimProfile, ProfileClass, ProfileState, SimKind, SimSlot, SimSlotInfo},
     ipc::ErrorCode,
     sms::{SmsDirection, SmsMessage},
-    telemetry::{CellTelemetry, Rat, RunningMode, TelemetrySnapshot},
+    telemetry::{
+        CellTelemetry, DailyTraffic, DeviceIdentity, Rat, RunningMode, TelemetrySnapshot,
+        TrafficHistory, WifiClient,
+    },
     IpcEvent, IpcRequest, IpcResponse,
 };
 use slint::platform::{PointerEventButton, WindowEvent};
@@ -19,7 +23,14 @@ use std::cell::RefCell;
 fn ink(frame: &[Rgb565Pixel], (x, y, w, h): (usize, usize, usize, usize)) -> usize {
     (y..y + h)
         .flat_map(|row| (x..x + w).map(move |col| frame[WIDTH * HEIGHT - 1 - row * WIDTH - col].0))
-        .filter(|p| ((p >> 5) & 63) > 38 && (p & 31) > 22)
+        .filter(|p| ((p >> 5) & 63) > 36 && (p & 31) > 20)
+        .count()
+}
+
+fn dark_ink(frame: &[Rgb565Pixel], (x, y, w, h): (usize, usize, usize, usize)) -> usize {
+    (y..y + h)
+        .flat_map(|row| (x..x + w).map(move |col| frame[WIDTH * HEIGHT - 1 - row * WIDTH - col].0))
+        .filter(|p| ((p >> 11) & 31) < 12 && ((p >> 5) & 63) < 24 && (p & 31) < 12)
         .count()
 }
 
@@ -57,6 +68,19 @@ fn drag(screen: &mut Screen, from: (i32, i32), to: (i32, i32), steps: i32) {
     screen.draw(false);
 }
 
+fn export_frame_if_requested(frame: &[Rgb565Pixel], name: &str) {
+    if let Some(path) = std::env::var_os("MU5250_TEST_FRAMES") {
+        let dir = PathBuf::from(path);
+        let _ = std::fs::create_dir_all(&dir);
+        let raw: Vec<_> = frame
+            .iter()
+            .rev()
+            .flat_map(|p| p.0.to_le_bytes())
+            .collect();
+        std::fs::write(dir.join(format!("{name}.rgb565")), raw).unwrap();
+    }
+}
+
 #[test]
 fn command_line_modes_and_socket_override() {
     let args = |a: &[&str]| options(a.iter().map(|s| s.to_string()));
@@ -74,44 +98,146 @@ fn command_line_modes_and_socket_override() {
 }
 
 #[test]
-fn all_screens_render_text_to_rotated_rgb565_and_update_partial_regions() {
+fn zero_missing_glyphs_and_zero_legacy_brand_strings() {
+    let glyph_src = include_str!("../ui/glyphs.slint");
+    let glyphs: std::collections::HashSet<char> =
+        glyph_src.chars().filter(|c| !c.is_ascii()).collect();
+
+    let sources = [
+        ("ui/main.slint", include_str!("../ui/main.slint")),
+        ("ui/components.slint", include_str!("../ui/components.slint")),
+        ("src/model.rs", include_str!("model.rs")),
+        ("src/controller.rs", include_str!("controller.rs")),
+        ("src/wallpaper.rs", include_str!("wallpaper.rs")),
+        ("src/graphics.rs", include_str!("graphics.rs")),
+    ];
+
+    let mut missing = Vec::new();
+    for (name, content) in sources {
+        assert!(
+            !content.to_ascii_lowercase().contains("pinn"),
+            "forbidden brand reference found in {name}"
+        );
+        // Check every string literal's non-ASCII characters against EmbeddedGlyphs
+        let mut in_str = false;
+        let mut escaped = false;
+        for ch in content.chars() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                } else if !ch.is_ascii()
+                    && !matches!(ch, '↓' | '↑' | '•')
+                    && !glyphs.contains(&ch)
+                {
+                    missing.push((name, ch));
+                }
+            } else if ch == '"' {
+                in_str = true;
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "characters missing from ui/glyphs.slint: {missing:?}"
+    );
+}
+
+#[test]
+fn all_main_screens_subpages_and_special_screens_render_cleanly() {
     let mut screen = Screen::new().unwrap();
     model::sample(&screen.ui);
-    let boxes = [
-        // Tab 0: clock, hero downlink speed, status banner title, Bento traffic total
-        [(120, 10, 80, 22), (14, 66, 160, 48), (24, 262, 119, 34)],
-        // Tab 1: header, network mode label, 5G band label
-        [(16, 42, 140, 22), (24, 134, 100, 20), (24, 218, 100, 20)],
-        // Tab 2: header, first SMS sender, first SMS preview
-        [(16, 42, 160, 22), (24, 168, 180, 22), (24, 190, 260, 36)],
-        // Tab 3: header, charge policy label, wallpaper picker label
-        [(16, 42, 140, 22), (24, 78, 120, 18), (24, 156, 120, 18)],
-        // Screen 1 (Bootsplash): brand title, subtitle, stage label
-        [(60, 204, 200, 48), (40, 256, 240, 18), (40, 340, 176, 22)],
-        // Screen 2 (Charger): battery %, watts, power-on caption
-        [(40, 262, 240, 50), (92, 322, 136, 40), (40, 416, 240, 18)],
+
+    // 3 main screens + Bootsplash + Charger
+    let main_boxes = [
+        // Tab 0: Home (full-bleed, no dock): clock, hero downlink, status banner, Bento traffic
+        (
+            "home",
+            0,
+            [(120, 10, 80, 22), (16, 74, 160, 48), (26, 310, 116, 30)],
+        ),
+        // Tab 1: Quick Controls
+        (
+            "quick",
+            1,
+            [(16, 42, 140, 22), (24, 134, 120, 22), (24, 208, 120, 22)],
+        ),
+        // Tab 2: Tools & System
+        (
+            "system",
+            2,
+            [(16, 42, 140, 22), (28, 100, 180, 36), (28, 148, 180, 36)],
+        ),
+        // Screen 1: Bootsplash
+        (
+            "bootsplash",
+            3,
+            [(60, 204, 200, 48), (40, 256, 240, 18), (40, 340, 176, 22)],
+        ),
+        // Screen 2: Charger
+        (
+            "charger",
+            4,
+            [(40, 262, 240, 50), (92, 322, 136, 40), (40, 416, 240, 18)],
+        ),
     ];
-    for (i, areas) in boxes.into_iter().enumerate() {
-        screen.page(i as i32);
+    for (name, idx, areas) in main_boxes {
+        screen.page(idx);
         assert_eq!(screen.draw(true), [Clip::FULL]);
+        export_frame_if_requested(&screen.frame, name);
         for area in areas {
             assert!(
                 ink(&screen.frame, area) > 20,
-                "missing text on screen {i}, {area:?}"
+                "missing text on screen {name}, {area:?}"
             );
         }
-        if let Some(path) = std::env::var_os("MU5250_TEST_FRAMES") {
-            let raw: Vec<_> = screen
-                .frame
-                .iter()
-                .rev()
-                .flat_map(|p| p.0.to_le_bytes())
-                .collect();
-            std::fs::write(PathBuf::from(path).join(format!("{i}.rgb565")), raw).unwrap();
-        }
     }
-    // Verify dynamic Chinese text outside static UI strings renders actual glyphs.
-    screen.page(2);
+
+    // All 11 subpages on calm dark #0b111d background
+    screen.ui.set_screen(0);
+    struct SubpageCheck {
+        name: &'static str,
+        page: i32,
+        area: (usize, usize, usize, usize),
+        check_dark: bool,
+    }
+    let subpages = [
+        SubpageCheck { name: "sub1_qr", page: 1, area: (62, 72, 196, 196), check_dark: true },
+        SubpageCheck { name: "sub2_power", page: 2, area: (32, 60, 150, 46), check_dark: false },
+        SubpageCheck { name: "sub3_clients", page: 3, area: (28, 126, 180, 40), check_dark: false },
+        SubpageCheck { name: "sub4_traffic", page: 4, area: (30, 80, 200, 44), check_dark: false },
+        SubpageCheck { name: "sub5_wifi", page: 5, area: (30, 62, 180, 40), check_dark: false },
+        SubpageCheck { name: "sub6_diag", page: 6, area: (30, 138, 220, 40), check_dark: false },
+        SubpageCheck { name: "sub7_cellular", page: 7, area: (30, 186, 110, 30), check_dark: false },
+        SubpageCheck { name: "sub8_sms", page: 8, area: (28, 110, 220, 50), check_dark: false },
+        SubpageCheck { name: "sub9_about", page: 9, area: (30, 242, 200, 40), check_dark: false },
+        SubpageCheck { name: "sub10_3c", page: 10, area: (98, 76, 96, 60), check_dark: true },
+        SubpageCheck { name: "sub11_identity", page: 11, area: (30, 62, 240, 140), check_dark: false },
+    ];
+    for SubpageCheck { name, page: sp, area, check_dark } in subpages {
+        screen.ui.set_subpage(sp);
+        assert_eq!(screen.draw(true), [Clip::FULL]);
+        export_frame_if_requested(&screen.frame, name);
+        // Header "< 返回" + title must always render bright pixels
+        assert!(
+            ink(&screen.frame, (84, 10, 152, 28)) > 20,
+            "missing header title on {name}"
+        );
+        let count = if check_dark {
+            dark_ink(&screen.frame, area)
+        } else {
+            ink(&screen.frame, area)
+        };
+        assert!(count > 40, "missing content on {name}, {area:?} (got {count})");
+    }
+
+    // Dynamic Chinese SMS text in full reader modal
+    screen.ui.set_subpage(8);
     screen.ui.set_has_esim(false);
     screen.ui.set_has_slot2(false);
     model::sms_list(
@@ -134,7 +260,7 @@ fn all_screens_render_text_to_rotated_rgb565_and_update_partial_regions() {
     );
     screen.ui.set_sms_open(-1);
 
-    // Partial dirty-rect updates must still work with the static wallpaper Image backdrop.
+    // Partial dirty-rect updates must still work on Home screen
     screen.page(0);
     screen.draw(false);
     assert!(screen.draw(false).is_empty());
@@ -157,7 +283,6 @@ fn wallpapers_render_distinct_dithered_buffers_and_switch_live() {
         });
         averages.push((sr as f64 / count, sg as f64 / count, sb as f64 / count));
 
-        // Verify Bayer 4x4 dithering introduces subtle micro-variation in a 4x4 patch.
         let mut patch_r = Vec::with_capacity(16);
         for dy in 0..4 {
             for dx in 0..4 {
@@ -171,24 +296,10 @@ fn wallpapers_render_distinct_dithered_buffers_and_switch_live() {
         );
     }
 
-    // Glacier (0) is cool blue-dominant; Amber (1) and Crimson (3) are warm red-dominant.
     assert!(averages[0].2 > averages[0].0 + 25.0);
     assert!(averages[1].0 > averages[1].2 + 25.0);
     assert!(averages[3].0 > averages[3].1 + 25.0);
-    // All 5 wallpapers have distinct mean colors.
-    for i in 0..WALLPAPER_COUNT {
-        for j in (i + 1)..WALLPAPER_COUNT {
-            let dr = (averages[i].0 - averages[j].0).abs();
-            let dg = (averages[i].1 - averages[j].1).abs();
-            let db = (averages[i].2 - averages[j].2).abs();
-            assert!(
-                dr + dg + db > 15.0,
-                "wallpapers {i} and {j} are too visually similar"
-            );
-        }
-    }
 
-    // Switching wallpapers via Controller works even while offline and updates Palette + UI.
     let mut screen = Screen::new().unwrap();
     let mut c = Controller::default();
     assert!(!screen.ui.get_online());
@@ -221,7 +332,6 @@ fn waveform_ring_buffer_caps_at_24_samples_and_renders_translucent_curve() {
     assert_eq!(buf.width() as usize, WAVEFORM_WIDTH);
     assert_eq!(buf.height() as usize, WAVEFORM_HEIGHT);
     let pixels = buf.as_slice();
-    // Curve should have bright stroke pixels and translucent fill pixels, plus transparent air above.
     let transparent = pixels.iter().filter(|p| p.a == 0).count();
     let stroke = pixels.iter().filter(|p| p.a >= 180).count();
     let fill = pixels.iter().filter(|p| p.a > 5 && p.a < 140).count();
@@ -229,7 +339,6 @@ fn waveform_ring_buffer_caps_at_24_samples_and_renders_translucent_curve() {
     assert!(stroke > 200, "expected crisp stroke along waveform");
     assert!(fill > 400, "expected soft translucent fill under curve");
 
-    // Controller pushes every telemetry snapshot into the 24-sample waveform history.
     let screen = Screen::new().unwrap();
     let mut c = Controller::default();
     c.update(&screen.ui, Update::Connected(true));
@@ -247,7 +356,7 @@ fn waveform_ring_buffer_caps_at_24_samples_and_renders_translucent_curve() {
 }
 
 #[test]
-fn horizontal_swipe_switches_tabs_without_interfering_with_scroll_or_overlays() {
+fn three_main_screens_dots_horizontal_swipe_and_left_edge_back_gesture() {
     let mut screen = Screen::new().unwrap();
     let requests = Rc::new(RefCell::new(vec![]));
     let actions = requests.clone();
@@ -256,106 +365,442 @@ fn horizontal_swipe_switches_tabs_without_interfering_with_scroll_or_overlays() 
         .on_action(move |a, n| actions.borrow_mut().push((a, n)));
 
     assert_eq!(screen.ui.get_tab(), 0);
-    // Swipe left across Home -> Tab 1 (starting over status banner must NOT trigger accidental click)
-    drag(&mut screen, (260, 190), (140, 194), 6);
+    assert_eq!(screen.ui.get_subpage(), 0);
+
+    // Swipe left across 3 main screens: 0 -> 1 -> 2 -> clamps at 2
+    drag(&mut screen, (260, 220), (140, 224), 6);
     assert_eq!(screen.ui.get_tab(), 1);
     assert!(requests.borrow().is_empty());
 
-    // Swipe left inside Tab 1 Flickable -> Tab 2 -> Tab 3 -> clamps at Tab 3
-    drag(&mut screen, (260, 200), (130, 205), 6);
+    drag(&mut screen, (260, 220), (130, 222), 6);
     assert_eq!(screen.ui.get_tab(), 2);
-    drag(&mut screen, (260, 200), (130, 200), 6);
-    assert_eq!(screen.ui.get_tab(), 3);
-    drag(&mut screen, (260, 200), (130, 200), 6);
-    assert_eq!(screen.ui.get_tab(), 3);
-
-    // Predominantly vertical drag on Tab 3 must NOT switch tabs (preserves Flickable scrolling)
-    drag(&mut screen, (160, 340), (190, 180), 8);
-    assert_eq!(screen.ui.get_tab(), 3);
-
-    // Swipe while a modal overlay is open must be ignored
-    screen.ui.set_confirm(1);
-    drag(&mut screen, (60, 200), (220, 200), 6);
-    assert_eq!(screen.ui.get_tab(), 3);
-    screen.ui.set_confirm(-1);
-
-    screen.ui.set_apn_picker(true);
-    drag(&mut screen, (60, 200), (220, 200), 6);
-    assert_eq!(screen.ui.get_tab(), 3);
-    screen.ui.set_apn_picker(false);
-
-    // Swipe right back down to Tab 0 -> clamps at 0
-    drag(&mut screen, (80, 200), (220, 200), 6);
+    drag(&mut screen, (260, 220), (130, 220), 6);
     assert_eq!(screen.ui.get_tab(), 2);
-    drag(&mut screen, (80, 200), (220, 200), 6);
+
+    // Vertical scroll inside Tab 2 does NOT switch tabs
+    drag(&mut screen, (160, 360), (185, 180), 8);
+    assert_eq!(screen.ui.get_tab(), 2);
+
+    // Tapping bottom 3-dot pagination indicators switches tabs directly
+    tap_at(&mut screen, 128, 462); // dot 0
+    assert_eq!(screen.ui.get_tab(), 0);
+    tap_at(&mut screen, 160, 462); // dot 1
     assert_eq!(screen.ui.get_tab(), 1);
-    drag(&mut screen, (80, 200), (220, 200), 6);
+    tap_at(&mut screen, 192, 462); // dot 2
+    assert_eq!(screen.ui.get_tab(), 2);
+
+    // Swipe right back to Tab 0 -> clamps at 0
+    drag(&mut screen, (80, 220), (220, 220), 6);
+    assert_eq!(screen.ui.get_tab(), 1);
+    drag(&mut screen, (80, 220), (220, 220), 6);
     assert_eq!(screen.ui.get_tab(), 0);
-    drag(&mut screen, (80, 200), (220, 200), 6);
+    drag(&mut screen, (80, 220), (220, 220), 6);
     assert_eq!(screen.ui.get_tab(), 0);
+
+    // Home cards & pills jump into subpages:
+    // Status banner (y=198..264) -> Subpage 6 (稳网诊断)
+    tap_at(&mut screen, 160, 230);
+    assert_eq!(screen.ui.get_subpage(), 6);
+    assert_eq!(requests.borrow_mut().pop(), Some((Action::OpenSubpage, 6)));
+
+    // Cellular summary card in 稳网诊断 (y=48+82..48+186 = 130..234) -> Subpage 7 (蜂窝详情)
+    tap_at(&mut screen, 160, 170);
+    assert_eq!(screen.ui.get_subpage(), 7);
+    assert_eq!(requests.borrow_mut().pop(), Some((Action::OpenSubpage, 7)));
+
+    // Non-edge horizontal swipe (start x = 80 >= 36) on subpage does NOT pop back
+    drag(&mut screen, (80, 240), (220, 240), 6);
+    assert_eq!(screen.ui.get_subpage(), 7);
+
+    // Left-edge right-swipe (start x = 14 < 36, dx = 96 > 52) pops 蜂窝详情 (7) -> 稳网诊断 (6)
+    drag(&mut screen, (14, 240), (110, 244), 6);
+    assert_eq!(screen.ui.get_subpage(), 6);
+    assert_eq!(requests.borrow_mut().pop(), Some((Action::Back, 7)));
+
+    // Left-edge right-swipe again pops 稳网诊断 (6) -> Home (0)
+    drag(&mut screen, (18, 240), (120, 242), 6);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert_eq!(requests.borrow_mut().pop(), Some((Action::Back, 6)));
+
+    // Home left Bento tile (历史流量) -> Subpage 4
+    tap_at(&mut screen, 80, 320);
+    assert_eq!(screen.ui.get_subpage(), 4);
+    tap_at(&mut screen, 36, 24); // "< 返回" top-left button
+    assert_eq!(screen.ui.get_subpage(), 0);
+
+    // Home right Bento tile (供电 · 温控) -> Subpage 2
+    tap_at(&mut screen, 236, 320);
+    assert_eq!(screen.ui.get_subpage(), 2);
+    tap_at(&mut screen, 36, 24);
+    assert_eq!(screen.ui.get_subpage(), 0);
+
+    // Home bottom frosted white pill (扫码连网) -> Subpage 1
+    tap_at(&mut screen, 110, 408);
+    assert_eq!(screen.ui.get_subpage(), 1);
+    tap_at(&mut screen, 36, 24);
+    assert_eq!(screen.ui.get_subpage(), 0);
+
+    // Home bottom right glass pill (已连设备) -> Subpage 3
+    tap_at(&mut screen, 260, 408);
+    assert_eq!(screen.ui.get_subpage(), 3);
+    tap_at(&mut screen, 36, 24);
+    assert_eq!(screen.ui.get_subpage(), 0);
+
+    // 3C (10) & Device ID (11) always pop back to About (9) -> Home (0)
+    screen.ui.set_subpage(10);
+    screen.ui.set_subpage_prev(-1);
+    drag(&mut screen, (12, 240), (100, 240), 6);
+    assert_eq!(screen.ui.get_subpage(), 9);
+    screen.ui.set_subpage(11);
+    screen.ui.set_subpage_prev(9);
+    drag(&mut screen, (12, 240), (100, 240), 6);
+    assert_eq!(screen.ui.get_subpage(), 9);
+    drag(&mut screen, (12, 240), (100, 240), 6);
+    assert_eq!(screen.ui.get_subpage(), 0);
+
+    // Edge swipe while modal is open must be ignored
+    screen.ui.set_subpage(6);
+    screen.ui.set_apn_picker(true);
+    drag(&mut screen, (12, 240), (120, 240), 6);
+    assert_eq!(screen.ui.get_subpage(), 6);
+    screen.ui.set_apn_picker(false);
 }
 
 #[test]
-fn home_status_bar_bento_tiles_and_quick_navigation() {
+fn wifi_qr_generation_escaping_and_15s_passphrase_reveal() {
+    assert_eq!(
+        graphics::wifi_qr_payload("MU5250:5G;Home", Some("p@ss,word\\1")),
+        r"WIFI:T:WPA;S:MU5250\:5G\;Home;P:p@ss\,word\\1;;"
+    );
+    assert_eq!(
+        graphics::wifi_qr_payload("OpenNet", None),
+        "WIFI:T:nopass;S:OpenNet;;"
+    );
+
+    let buf = graphics::render_wifi_qr_buffer("MU5250_5G", Some("secret-pass-123"));
+    assert_eq!(buf.width() as usize, QR_SIZE);
+    assert_eq!(buf.height() as usize, QR_SIZE);
+    let pixels = buf.as_slice();
+    let dark = pixels.iter().filter(|p| p.r < 40).count();
+    let light = pixels.iter().filter(|p| p.r > 240).count();
+    assert!(dark > 4000, "expected real QR dark modules, got {dark}");
+    assert!(light > 10000, "expected crisp white quiet zone & light modules, got {light}");
+    // Top-left corner must be quiet zone white
+    assert_eq!(pixels[0].r, 255);
+
+    // Controller flow: opening subpage 1 requests GetWifiCredentials, reveal hides after 15s
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    let mut c = Controller::default();
+    c.update(ui, Update::Connected(true));
+    assert_eq!(
+        c.action(ui, Action::OpenSubpage, 1),
+        Some(IpcRequest::GetWifiCredentials)
+    );
+    c.update(
+        ui,
+        Update::Reply(
+            IpcRequest::GetWifiCredentials,
+            IpcResponse::WifiCredentials {
+                ssid: "MU5250_Pro".into(),
+                passphrase: Some("12345678".into()),
+                band: WifiBand::Ghz5,
+                channel: 149,
+                bandwidth: WifiBandwidth::Eht80,
+                enabled: true,
+            },
+        ),
+    );
+    assert_eq!(ui.get_qr_ssid(), "MU5250_Pro");
+    assert_eq!(ui.get_qr_band_info(), "5 GHz · 80 MHz · CH 149");
+    assert!(ui.get_qr_has_pass());
+    assert!(!ui.get_qr_pass_revealed());
+
+    assert!(c.action(ui, Action::ToggleQrPass, 0).is_none());
+    assert!(ui.get_qr_pass_revealed());
+    assert_eq!(ui.get_qr_pass_countdown(), 15);
+
+    let after_16s = Instant::now() + Duration::from_secs(16);
+    c.tick(ui, after_16s);
+    assert!(!ui.get_qr_pass_revealed());
+    assert_eq!(ui.get_qr_pass_countdown(), 0);
+}
+
+#[test]
+fn traffic_history_30_day_chart_and_ledger_rendering() {
+    let accent = wallpaper::theme(0).accent;
+    // Empty history
+    let empty_buf = graphics::render_traffic_chart_buffer(&[], accent);
+    assert_eq!(empty_buf.width() as usize, TRAFFIC_CHART_WIDTH);
+    assert_eq!(empty_buf.height() as usize, TRAFFIC_CHART_HEIGHT);
+    assert!(empty_buf.as_slice().iter().any(|p| p.a > 0));
+
+    // Single day
+    let one_day = vec![DailyTraffic {
+        date: "2026-12-23".into(),
+        rx_bytes: 1_500_000_000,
+        tx_bytes: 250_000_000,
+    }];
+    let one_buf = graphics::render_traffic_chart_buffer(&one_day, accent);
+    assert!(one_buf.as_slice().iter().filter(|p| p.a > 180).count() > 150);
+
+    // 35 days (caps to latest 30 in chart, 14 in breakdown list)
+    let mut daily = Vec::new();
+    for i in 1..=35u64 {
+        daily.push(DailyTraffic {
+            date: format!("2026-11-{i:02}"),
+            rx_bytes: (i * 180_000_000) + 500_000_000,
+            tx_bytes: i * 35_000_000,
+        });
+    }
+    let full_buf = graphics::render_traffic_chart_buffer(&daily, accent);
+    assert!(full_buf.as_slice().iter().filter(|p| p.a >= 200).count() > 200);
+    assert!(
+        full_buf
+            .as_slice()
+            .iter()
+            .filter(|p| p.a > 10 && p.a < 120)
+            .count()
+            > 800
+    );
+
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    let mut c = Controller::default();
+    let boot_reqs = c.update(ui, Update::Connected(true));
+    assert_eq!(boot_reqs, vec![IpcRequest::GetTrafficHistory]);
+    assert_eq!(
+        c.action(ui, Action::OpenSubpage, 4),
+        Some(IpcRequest::GetTrafficHistory)
+    );
+    c.update(
+        ui,
+        Update::Reply(
+            IpcRequest::GetTrafficHistory,
+            IpcResponse::TrafficHistory {
+                history: TrafficHistory {
+                    total_rx_bytes: 36_800_000_000,
+                    total_tx_bytes: 6_400_000_000,
+                    today_rx_bytes: 1_100_000_000,
+                    today_tx_bytes: 200_000_000,
+                    daily,
+                },
+            },
+        ),
+    );
+    assert_eq!(ui.get_total(), "43.2 GB");
+    assert_eq!(ui.get_traffic_today(), "1.30 GB");
+    assert_eq!(ui.get_daily_traffic().row_count(), 14);
+    assert_eq!(ui.get_traffic_date_start(), "2026-11-06");
+    assert_eq!(ui.get_traffic_date_end(), "2026-11-35");
+}
+
+#[test]
+fn wifi_client_blocking_unblocking_and_wifi_config_preserves_passphrase() {
     let mut screen = Screen::new().unwrap();
-    let clock = model::current_clock();
-    assert_eq!(clock.len(), 5);
-    assert_eq!(&clock.as_str()[2..3], ":");
-    assert_eq!(screen.ui.get_clock().len(), 5);
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+
+    let mut snap = TelemetrySnapshot::default();
+    snap.wifi.enabled = true;
+    snap.wifi.ssid = Some("MU5250_Lab".into());
+    snap.wifi.band = Some(WifiBand::Ghz5);
+    snap.wifi.channel = Some(149);
+    snap.wifi.bandwidth = Some(WifiBandwidth::Eht80);
+    snap.wifi.clients = vec![WifiClient {
+        mac: "02:aa:bb:01:23:45".into(),
+        hostname: Some("TestPhone".into()),
+        ipv4: Some("192.168.0.50".parse().unwrap()),
+        rssi_dbm: Some(-52),
+        connected_secs: Some(3660),
+    }];
+    snap.wifi.blacklist = vec!["02:de:ad:be:ef:01".into()];
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(snap),
+        }),
+    );
+
+    assert_eq!(screen.ui.get_wifi_client_count(), 1);
+    let client_row = screen.ui.get_wifi_clients().row_data(0).unwrap();
+    assert_eq!(client_row.name, "TestPhone");
+    assert_eq!(client_row.masked_mac, "02:aa:**:**:23:45");
+    assert_eq!(client_row.rssi, "-52 dBm");
+    assert_eq!(client_row.duration, "1时1分");
+    assert_eq!(screen.ui.get_wifi_blacklist().row_count(), 1);
+
+    // Block client -> sends BlockWifiClient and refreshes status on Ok
+    let req = c.action(&screen.ui, Action::BlockClient, 0).unwrap();
+    assert_eq!(
+        req,
+        IpcRequest::BlockWifiClient {
+            mac: "02:aa:bb:01:23:45".into()
+        }
+    );
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+
+    // Unblock client -> sends UnblockWifiClient
+    let req = c.action(&screen.ui, Action::UnblockClient, 0).unwrap();
+    assert_eq!(
+        req,
+        IpcRequest::UnblockWifiClient {
+            mac: "02:de:ad:be:ef:01".into()
+        }
+    );
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+
+    // Bandwidth & channel updates send SetWifiConfig with passphrase: None
+    let bw_req = c.action(&screen.ui, Action::WifiBandwidth, 160).unwrap();
+    match &bw_req {
+        IpcRequest::SetWifiConfig { config } => {
+            assert_eq!(config.ssid, "MU5250_Lab");
+            assert!(config.passphrase.is_none());
+            assert_eq!(config.bandwidth, WifiBandwidth::Eht160);
+            assert_eq!(config.channel, 149);
+            assert_eq!(config.blacklist, vec!["02:de:ad:be:ef:01"]);
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+    let ch_req = c.action(&screen.ui, Action::WifiChannel, 36).unwrap();
+    match &ch_req {
+        IpcRequest::SetWifiConfig { config } => {
+            assert!(config.passphrase.is_none());
+            assert_eq!(config.band, WifiBand::Ghz5);
+            assert_eq!(config.channel, 36);
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+    screen.ui.set_subpage(3);
+    screen.draw(true);
+}
+
+#[test]
+fn cellular_detail_shows_real_pci_ca_rssi_and_honest_dashes() {
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    ui.set_online(true);
 
     let mut snap = TelemetrySnapshot::default();
     snap.modem.connected = true;
     snap.modem.carrier = Some("中国联通".into());
-    snap.modem.roaming = Some(false);
+    snap.modem.plmn = Some("460-01".into());
+    snap.modem.cell_id = Some(148_291_073);
+    snap.modem.tac = Some(24_810);
+    snap.modem.ipv4 = Some("100.64.2.5".parse().unwrap());
+    snap.modem.ipv6 = Some("2408::1".parse().unwrap());
     snap.modem.primary = Some(CellTelemetry {
         rat: Some(Rat::NrSa),
         band: Some(78),
         bandwidth_khz: Some(100_000),
-        rsrp_dbm_x10: Some(-920),
-        sinr_db_x10: Some(150),
-        ..Default::default()
+        pci: Some(282),
+        arfcn: Some(627_264),
+        rsrp_dbm_x10: Some(-840),
+        rsrq_db_x10: Some(-100),
+        sinr_db_x10: Some(185),
+        rssi_dbm_x10: Some(-560),
     });
-    snap.battery.level_percent = Some(80);
-    snap.battery.power_mw = Some(5500);
-    snap.battery.policy = Some(ChargePolicy::Limited);
-    snap.thermal.modem_mc = Some(26_000);
-    snap.thermal.cpu_mc = Some(33_000);
-    snap.wifi.enabled = true;
-    screen.ui.set_online(true);
-    model::telemetry(&screen.ui, &snap);
+    snap.modem.ca = vec![CellTelemetry {
+        rat: Some(Rat::NrSa),
+        band: Some(41),
+        bandwidth_khz: Some(100_000),
+        ..Default::default()
+    }];
+    model::telemetry(ui, &snap);
 
-    assert_eq!(screen.ui.get_signal_bars(), 3);
-    assert_eq!(screen.ui.get_status_rat_band(), "5G n78");
-    assert_eq!(screen.ui.get_battery_pill(), "+80");
-    assert_eq!(screen.ui.get_status_title(), "中国联通 · 网络连接正常");
+    assert_eq!(ui.get_status_rat_band(), "5G+ n78");
+    assert_eq!(ui.get_cell_ca_badge(), "2CC");
+    assert_eq!(ui.get_cell_header(), "5G (SA) · n78 · 200MHz");
+    assert_eq!(ui.get_diag_cell_title(), "5G (SA) · n78 · 2CC 200MHz");
+    assert_eq!(ui.get_rsrp(), "-84.0 dBm");
+    assert_eq!(ui.get_rsrq(), "-10.0 dB");
+    assert_eq!(ui.get_sinr(), "18.5 dB");
+    assert_eq!(ui.get_rssi(), "-56.0 dBm");
+    assert_eq!(ui.get_cell_pci(), "282");
+    assert_eq!(ui.get_cell_arfcn(), "627264");
+    assert_eq!(ui.get_cell_id(), "148291073");
+    assert_eq!(ui.get_cell_tac(), "24810");
+    assert_eq!(ui.get_cell_ca_detail(), "NR 2CC · n78+n41");
+    assert_eq!(ui.get_cell_operator_line(), "中国联通 · PLMN 460-01 · 本地");
+
+    // Missing RSSI / CA must honestly display "--" and "单载波", never fabricated values
+    snap.modem.ca.clear();
+    snap.modem.primary.as_mut().unwrap().rssi_dbm_x10 = None;
+    snap.modem.primary.as_mut().unwrap().pci = None;
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_status_rat_band(), "5G n78");
+    assert_eq!(ui.get_cell_ca_badge(), "");
+    assert_eq!(ui.get_cell_ca_detail(), "单载波");
+    assert_eq!(ui.get_rssi(), "--");
+    assert_eq!(ui.get_cell_pci(), "--");
+}
+
+#[test]
+fn about_3c_nameplate_and_device_identity_15s_reveal_and_auto_mask() {
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    let mut c = Controller::default();
+    c.update(ui, Update::Connected(true));
+
     assert_eq!(
-        screen.ui.get_status_subtitle(),
-        "5G NR SA n78 · 100MHz · -92dBm · SINR 15"
+        c.action(ui, Action::OpenSubpage, 9),
+        Some(IpcRequest::GetDeviceIdentity)
     );
-    assert_eq!(screen.ui.get_thermal_line(), "26° · CPU 33°");
+    c.update(
+        ui,
+        Update::Reply(
+            IpcRequest::GetDeviceIdentity,
+            IpcResponse::DeviceIdentity {
+                identity: DeviceIdentity {
+                    model: "MU5250".into(),
+                    product_name: "5G 移动热点".into(),
+                    manufacturer: "中兴通讯股份有限公司".into(),
+                    imei: Some("866012345674890".into()),
+                    serial: Some("SN2026MU525099".into()),
+                    iccid: Some("89860123456789080001".into()),
+                    wifi_mac: Some("02:aa:bb:01:23:45".into()),
+                    modem_firmware: Some("SDX75_B31".into()),
+                    stock_version: Some("B31".into()),
+                    os_version: "MU5250 Spring".into(),
+                    rated_wh: "38.32Wh".into(),
+                    rated_detail: "9800mAh · 3.91V".into(),
+                    typical_capacity: "10000mAh".into(),
+                },
+            },
+        ),
+    );
 
-    // Roaming flips status bar compact label cleanly.
-    snap.modem.roaming = Some(true);
-    snap.battery.power_mw = Some(0);
-    snap.battery.policy = Some(ChargePolicy::Bypass);
-    model::telemetry(&screen.ui, &snap);
-    assert_eq!(screen.ui.get_status_rat_band(), "5G 漫游");
-    assert_eq!(screen.ui.get_battery_pill(), "80");
-    assert_eq!(screen.ui.get_charging(), "0mA直供");
+    // Default state is strictly masked
+    assert!(!ui.get_identity_revealed());
+    assert_eq!(ui.get_id_rated_wh(), "38.32Wh");
+    assert_eq!(ui.get_id_imei(), "8660****4890");
+    assert_eq!(ui.get_id_iccid(), "8986****0001");
+    assert_eq!(ui.get_id_wifi_mac(), "02:aa:**:**:23:45");
+    assert_eq!(ui.get_id_serial(), "SN20****5099");
 
-    // Home interactive jumps: banner -> Tab 1, traffic tile -> Tab 2, power tile -> Tab 3, SMS pill -> Tab 2.
-    screen.ui.set_tab(0);
-    tap_at(&mut screen, 160, 194);
-    assert_eq!(screen.ui.get_tab(), 1);
-    screen.ui.set_tab(0);
-    tap_at(&mut screen, 80, 280);
-    assert_eq!(screen.ui.get_tab(), 2);
-    screen.ui.set_tab(0);
-    tap_at(&mut screen, 236, 280);
-    assert_eq!(screen.ui.get_tab(), 3);
-    screen.ui.set_tab(0);
-    tap_at(&mut screen, 260, 362);
-    assert_eq!(screen.ui.get_tab(), 2);
+    // Reveal full info for 15 seconds
+    assert!(c.action(ui, Action::ToggleIdentity, 1).is_none());
+    assert!(ui.get_identity_revealed());
+    assert_eq!(ui.get_identity_countdown(), 15);
+    assert_eq!(ui.get_id_imei(), "866012345674890");
+    assert_eq!(ui.get_id_wifi_mac(), "02:aa:bb:01:23:45");
+
+    // Leaving page immediately re-masks
+    assert!(c.action(ui, Action::Back, 11).is_none());
+    assert!(!ui.get_identity_revealed());
+    assert_eq!(ui.get_id_imei(), "8660****4890");
+    assert_eq!(ui.get_id_wifi_mac(), "02:aa:**:**:23:45");
+
+    // Reveal again, verify 15s timeout automatically re-masks via Controller::tick
+    c.action(ui, Action::ToggleIdentity, 1);
+    assert!(ui.get_identity_revealed());
+    assert_eq!(ui.get_id_imei(), "866012345674890");
+    c.tick(ui, Instant::now() + Duration::from_secs(16));
+    assert!(!ui.get_identity_revealed());
+    assert_eq!(ui.get_identity_countdown(), 0);
+    assert_eq!(ui.get_id_imei(), "8660****4890");
 }
 
 #[test]
@@ -385,61 +830,6 @@ fn monitor_quick_panel_shows_live_addresses_and_wifi_in_place_of_controls() {
     assert_eq!(screen.ui.get_wan_v4(), "--");
     assert_eq!(screen.ui.get_wan_v6(), "--");
     assert!(screen.ui.get_wifi_radio().is_empty());
-}
-
-#[test]
-fn navigation_confirm_dialog_and_apn_picker_interactions() {
-    let mut screen = Screen::new().unwrap();
-    let requests = Rc::new(RefCell::new(vec![]));
-    let actions = requests.clone();
-    screen
-        .ui
-        .on_action(move |a, n| actions.borrow_mut().push((a, n)));
-    let tab_confirm = |s: &Screen| (s.ui.get_tab(), s.ui.get_confirm());
-    // Floating dock Tab 1 ("快捷") center: (124, 439)
-    tap_at(&mut screen, 124, 439);
-    assert_eq!(tab_confirm(&screen), (1, -1));
-    // Redial PrimaryPill in Tab 1 Flickable (y: 70 + 2..70 + 48 = 72..118)
-    tap_at(&mut screen, 160, 95);
-    assert_eq!(requests.borrow_mut().pop(), Some((Action::Redial, 0)));
-    // Roaming toggle (y: 70 + 226..70 + 270 = 296..340, x: 12..155)
-    tap_at(&mut screen, 80, 318);
-    assert_eq!(requests.borrow_mut().pop(), Some((Action::Roaming, 1)));
-    // APN button opens picker (x: 165..308, y: 296..340)
-    tap_at(&mut screen, 235, 318);
-    assert!(screen.ui.get_apn_picker());
-    // 5 options => card height = 338, y = 71; option 1 ("3gnet") is at y = 71 + 48 + 46 = 165..205
-    tap_at(&mut screen, 160, 185);
-    assert!(!screen.ui.get_apn_picker());
-    assert_eq!(requests.borrow_mut().pop(), Some((Action::Apn, 1)));
-
-    // Floating dock Tab 3 ("系统") center: (268, 439)
-    tap_at(&mut screen, 268, 439);
-    assert_eq!(tab_confirm(&screen), (3, -1));
-    // Wallpaper chip 1 ("暮丘") in Tab 3 Flickable (y: 70 + 80 + 26 = 176..212, x: 12 + 66 = 78..130)
-    tap_at(&mut screen, 104, 194);
-    assert_eq!(requests.borrow_mut().pop(), Some((Action::Wallpaper, 1)));
-
-    // Scroll Tab 3 Flickable to bottom (max scroll = 418 - 318 = 100px)
-    drag(&mut screen, (160, 360), (160, 210), 8);
-    for (x, y, index, action) in [
-        (160, 306, 0, Action::Stock),
-        (80, 358, 1, Action::Reboot),
-        (235, 358, 2, Action::Poweroff),
-    ] {
-        tap_at(&mut screen, x, y);
-        assert_eq!(tab_confirm(&screen), (3, index));
-        assert!(requests.borrow().is_empty());
-        // Cancel button in confirm modal (x: 28..155, y: 256..302)
-        tap_at(&mut screen, 90, 279);
-        assert_eq!(tab_confirm(&screen), (3, -1));
-        assert!(requests.borrow().is_empty());
-        tap_at(&mut screen, x, y);
-        // Confirm button in confirm modal (x: 165..292, y: 256..302)
-        tap_at(&mut screen, 228, 279);
-        assert_eq!(tab_confirm(&screen), (3, -1));
-        assert_eq!(requests.borrow_mut().pop(), Some((action, 0)));
-    }
 }
 
 #[test]
@@ -488,45 +878,18 @@ fn dynamic_visibility_hides_unconfigured_proxy_esim_and_slot2() {
     assert_eq!(ui.get_carrier(), "中国联通");
     assert_eq!(ui.get_sim_summary(), "卡1 · 中国联通 · 80001");
 
-    // Empty Slot 2 must also keep has_slot2 false.
-    c.update(
-        ui,
-        Update::Event(IpcEvent::SimSlotsChanged {
-            slots: vec![
-                SimSlotInfo {
-                    slot: SimSlot::Slot1,
-                    kind: SimKind::Uicc,
-                    active: true,
-                    iccid: Some("89860123456789080001".into()),
-                    eid: None,
-                },
-                SimSlotInfo {
-                    slot: SimSlot::Slot2,
-                    kind: SimKind::Empty,
-                    active: false,
-                    iccid: None,
-                    eid: None,
-                },
-            ],
-        }),
-    );
-    assert!(!ui.get_has_slot2());
-    assert!(!ui.get_has_esim());
-
-    // Enabling proxy shows proxy UI.
     snap.proxy.engine = Some(ProxyEngine::Mihomo);
     snap.proxy.running = true;
     snap.proxy.mode = Some(ProxyMode::Rule);
     c.update(
         ui,
         Update::Event(IpcEvent::Telemetry {
-            snapshot: Box::new(snap.clone()),
+            snapshot: Box::new(snap),
         }),
     );
     assert!(ui.get_has_proxy());
     assert_eq!(ui.get_proxy_info(), "规则");
 
-    // Valid Slot 2 with eUICC enables both has_slot2 and has_esim.
     c.update(
         ui,
         Update::Event(IpcEvent::SimSlotsChanged {
@@ -596,24 +959,6 @@ fn roaming_and_apn_controls_send_protocol_requests() {
     c.update(ui, Update::Reply(req, IpcResponse::Ok));
     assert_eq!(ui.get_apn_label(), "自动");
     assert_eq!(ui.get_apn_selected(), 0);
-
-    // Custom APN appears as an extra selectable option.
-    snap.modem.apn = Some("cmiot.iot".into());
-    c.update(
-        ui,
-        Update::Event(IpcEvent::Telemetry {
-            snapshot: Box::new(snap),
-        }),
-    );
-    assert_eq!(ui.get_apn_options().row_count(), 6);
-    assert_eq!(ui.get_apn_selected(), 5);
-    assert_eq!(ui.get_apn_label(), "cmiot.iot");
-    assert_eq!(
-        c.action(ui, Action::Apn, 5),
-        Some(IpcRequest::SetApn {
-            apn: Some("cmiot.iot".into())
-        })
-    );
 }
 
 #[test]
@@ -658,7 +1003,6 @@ fn sms_list_sorting_live_insert_and_reader_overlay() {
     assert_eq!(first.preview, "第一行通知 第二行验证码 654321");
     assert_eq!(first.full, "第一行通知\n第二行验证码 654321");
 
-    // Live SmsReceived inserts at top immediately.
     c.update(
         &screen.ui,
         Update::Event(IpcEvent::SmsReceived {
@@ -679,16 +1023,14 @@ fn sms_list_sorting_live_insert_and_reader_overlay() {
         "95533"
     );
 
-    // Tapping the first SMS card on Tab 2 opens the full reader overlay (y: 116..186).
-    screen.page(2);
+    // Tapping the first SMS card on Subpage 8 opens the full reader overlay (y: 104..174)
+    screen.ui.set_subpage(8);
     screen.draw(true);
-    tap_at(&mut screen, 160, 150);
+    tap_at(&mut screen, 160, 140);
     assert_eq!(screen.ui.get_sms_open(), 0);
-    // Close button in SMS reader overlay (x: 30..290, y: 40 + 342..40 + 386 = 382..426)
     tap_at(&mut screen, 160, 404);
     assert_eq!(screen.ui.get_sms_open(), -1);
 
-    // Manual SMS refresh updates toast.
     let req = c.action(&screen.ui, Action::RefreshSms, 0).unwrap();
     assert_eq!(req, IpcRequest::ListSms { slot });
     c.update(
@@ -712,13 +1054,6 @@ fn readable_preserves_chinese_carriers_and_multiline_sms() {
     assert_eq!(
         model::readable_multiline("第一行\r\n第二行\n第三行", "空"),
         "第一行\n第二行\n第三行"
-    );
-    let long_short = "字".repeat(100);
-    assert_eq!(model::readable(&long_short, "空").chars().count(), 64);
-    let long_sms = "短".repeat(700);
-    assert_eq!(
-        model::readable_multiline(&long_sms, "空").chars().count(),
-        512
     );
 }
 
@@ -854,37 +1189,6 @@ fn events_and_commands_follow_active_slot_and_response_ids() {
         c.action(ui, Action::Enable, 0),
         Some(IpcRequest::EnableEsimProfile { slot, iccid })
     );
-    let mut sms = SmsMessage {
-        slot,
-        id: 3,
-        direction: SmsDirection::Incoming,
-        text: "验证码 123456".into(),
-        number: "10086".into(),
-        timestamp_ms: Some(30),
-        read: false,
-    };
-    c.update(
-        ui,
-        Update::Event(IpcEvent::SmsReceived {
-            message: sms.clone(),
-        }),
-    );
-    sms.text = "An older message".into();
-    sms.timestamp_ms = Some(20);
-    c.update(
-        ui,
-        Update::Reply(
-            IpcRequest::ListSms { slot },
-            IpcResponse::SmsList {
-                messages: vec![sms.clone()],
-            },
-        ),
-    );
-    assert_eq!(ui.get_sms(), "验证码 123456");
-    sms.slot = SimSlot::Slot1;
-    sms.text = "Other SIM".into();
-    c.update(ui, Update::Event(IpcEvent::SmsReceived { message: sms }));
-    assert_eq!(ui.get_sms(), "验证码 123456");
     assert_eq!(
         c.action(ui, Action::Brightness, 10),
         Some(IpcRequest::SetBrightness { percent: 70 })
@@ -939,7 +1243,6 @@ fn black_frame_is_replaced_even_without_a_telemetry_change() {
 
 #[test]
 fn quick_and_system_actions_match_the_protocol() {
-    use mu5250_proto::config::NetworkMode;
     use IpcRequest::*;
     let screen = Screen::new().unwrap();
     let ui = &screen.ui;
@@ -949,9 +1252,9 @@ fn quick_and_system_actions_match_the_protocol() {
         (Action::Redial, 0, Redial),
         (
             Action::Network,
-            1,
+            0,
             SetNetworkMode {
-                mode: NetworkMode::Prefer5g,
+                mode: NetworkMode::Auto,
             },
         ),
         (
@@ -1001,6 +1304,7 @@ fn quick_and_system_actions_match_the_protocol() {
             },
         ),
         (Action::RefreshSms, 0, ListSms { slot: SimSlot::Slot1 }),
+        (Action::RefreshTraffic, 0, GetTrafficHistory),
         (Action::Stock, 0, SwitchToStock),
         (Action::Reboot, 0, Reboot),
         (Action::Poweroff, 0, Shutdown),

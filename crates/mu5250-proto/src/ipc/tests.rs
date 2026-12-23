@@ -23,6 +23,15 @@ fn all_requests_roundtrip() {
     let iccid = "8986001234567890123";
     for data in [
         GetStatus,
+        GetWifiCredentials,
+        GetTrafficHistory,
+        GetDeviceIdentity,
+        BlockWifiClient {
+            mac: "02:AA:bb:CC:01:23".into(),
+        },
+        UnblockWifiClient {
+            mac: "02:aa:bb:cc:01:23".into(),
+        },
         Subscribe { interval_ms: 1000 },
         RegisterScreen,
         Unsubscribe,
@@ -142,6 +151,7 @@ fn snapshot() -> Box<TelemetrySnapshot> {
                 rsrp_dbm_x10: Some(-972),
                 rsrq_db_x10: Some(-125),
                 sinr_db_x10: Some(105),
+                rssi_dbm_x10: Some(-701),
             }),
             ca: vec![CellTelemetry {
                 rat: Some(Rat::Lte),
@@ -149,6 +159,9 @@ fn snapshot() -> Box<TelemetrySnapshot> {
                 ..Default::default()
             }],
             carrier: Some("示例运营商".into()),
+            plmn: Some("460-01".into()),
+            cell_id: Some(0xA12345678),
+            tac: Some(0xABCDEF),
             ipv4: Some("192.0.2.123".parse().unwrap()),
             ipv6: Some("2001:db8::1".parse().unwrap()),
             sim_slot: Some(SimSlot::Slot1),
@@ -166,6 +179,7 @@ fn snapshot() -> Box<TelemetrySnapshot> {
             band: Some(WifiBand::Ghz5),
             channel: Some(149),
             bandwidth: Some(WifiBandwidth::Eht80),
+            blacklist: vec!["02:00:00:00:00:02".into()],
             clients: vec![WifiClient {
                 mac: "02:00:00:00:00:01".into(),
                 hostname: None,
@@ -248,17 +262,58 @@ fn modem_settings_wire_format_and_validation() {
 }
 
 #[test]
-fn old_snapshots_default_to_automatic_apn_and_unknown_roaming() {
+fn old_snapshots_default_missing_fields() {
     let mut value = serde_json::to_value(snapshot()).unwrap();
     let modem = value["modem"].as_object_mut().unwrap();
-    for field in ["apn", "roaming_enabled", "roaming"] {
+    for field in [
+        "apn",
+        "roaming_enabled",
+        "roaming",
+        "cell_id",
+        "plmn",
+        "tac",
+    ] {
         modem.remove(field);
     }
+    value["modem"]["primary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rssi_dbm_x10");
+    value["wifi"].as_object_mut().unwrap().remove("blacklist");
     let old: TelemetrySnapshot = serde_json::from_value(value).unwrap();
     assert!(old.modem.connected);
     assert_eq!(old.modem.apn, None);
     assert!(!old.modem.roaming_enabled);
     assert_eq!(old.modem.roaming, None);
+    assert_eq!(old.modem.primary.unwrap().rssi_dbm_x10, None);
+    assert_eq!(
+        (old.modem.cell_id, old.modem.plmn, old.modem.tac),
+        (None, None, None)
+    );
+    assert!(old.wifi.blacklist.is_empty());
+}
+
+#[test]
+fn validates_blacklist_mac_on_both_sides_of_the_wire() {
+    for mac in [
+        "",
+        "00:00:00:00:00:00",
+        "0a:00:00:00:00:0",
+        "aa:bb:cc:dd:ee:ff\n",
+        "01-02-03-04-05-06",
+        "gg:11:22:33:44:55",
+        "11:22:33:44:5:666",
+    ] {
+        for op in [
+            IpcRequest::BlockWifiClient { mac: mac.into() },
+            IpcRequest::UnblockWifiClient { mac: mac.into() },
+        ] {
+            let message = request(op);
+            assert!(message.encode_line().is_err());
+            let line = format!("{}\n", serde_json::to_string(&message).unwrap());
+            assert!(IpcMessage::decode_line(line.as_bytes()).is_err());
+        }
+    }
 }
 
 #[test]
@@ -299,6 +354,31 @@ fn all_responses_and_events_roundtrip() {
     };
     for data in [
         IpcResponse::Ok,
+        IpcResponse::WifiCredentials {
+            ssid: "热点".into(),
+            passphrase: Some("example-key".into()),
+            band: WifiBand::Ghz5,
+            channel: 149,
+            bandwidth: WifiBandwidth::Eht80,
+            enabled: true,
+        },
+        IpcResponse::TrafficHistory {
+            history: TrafficHistory {
+                total_rx_bytes: u64::MAX,
+                daily: vec![DailyTraffic {
+                    date: "2026-01-02".into(),
+                    rx_bytes: 123,
+                    tx_bytes: 321,
+                }],
+                ..Default::default()
+            },
+        },
+        IpcResponse::DeviceIdentity {
+            identity: DeviceIdentity {
+                model: "MU5250".into(),
+                ..Default::default()
+            },
+        },
         IpcResponse::Error {
             code: ErrorCode::Busy,
             message: "UIM 忙".into(),

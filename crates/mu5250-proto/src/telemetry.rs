@@ -36,6 +36,8 @@ pub struct CellTelemetry {
     pub rsrp_dbm_x10: Option<i16>,
     pub rsrq_db_x10: Option<i16>,
     pub sinr_db_x10: Option<i16>,
+    #[serde(default)]
+    pub rssi_dbm_x10: Option<i16>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,12 @@ pub struct ModemTelemetry {
     pub primary: Option<CellTelemetry>,
     pub ca: Vec<CellTelemetry>,
     pub carrier: Option<String>,
+    #[serde(default)]
+    pub plmn: Option<String>,
+    #[serde(default)]
+    pub cell_id: Option<u64>,
+    #[serde(default)]
+    pub tac: Option<u32>,
     pub ipv4: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
     pub sim_slot: Option<SimSlot>,
@@ -65,6 +73,40 @@ pub struct TrafficTelemetry {
     pub downlink_bps: u64,
     pub uplink_bytes: u64,
     pub downlink_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyTraffic {
+    /// 本地日期，格式为 YYYY-MM-DD。
+    pub date: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficHistory {
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub today_rx_bytes: u64,
+    pub today_tx_bytes: u64,
+    pub daily: Vec<DailyTraffic>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceIdentity {
+    pub model: String,
+    pub product_name: String,
+    pub manufacturer: String,
+    pub imei: Option<String>,
+    pub serial: Option<String>,
+    pub iccid: Option<String>,
+    pub wifi_mac: Option<String>,
+    pub modem_firmware: Option<String>,
+    pub stock_version: Option<String>,
+    pub os_version: String,
+    pub rated_wh: String,
+    pub rated_detail: String,
+    pub typical_capacity: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +126,8 @@ pub struct WifiTelemetry {
     pub channel: Option<u16>,
     pub bandwidth: Option<WifiBandwidth>,
     pub clients: Vec<WifiClient>,
+    #[serde(default)]
+    pub blacklist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

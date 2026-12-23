@@ -60,6 +60,18 @@ impl<const SERVICE: u32> Client<SERVICE> {
         payload: TlvBuilder,
         wait: Duration,
     ) -> Result<TlvReader> {
+        let tlvs = self.request_raw_timeout(id, payload, wait).await?;
+        tlvs.check_result()
+            .with_context(|| format!("QMI service {SERVICE} message {id:#06x}"))?;
+        Ok(tlvs)
+    }
+    // 厂商服务的 TLV 0x02 未必是标准 Operation Result。
+    pub(crate) async fn request_raw_timeout(
+        &self,
+        id: u16,
+        payload: TlvBuilder,
+        wait: Duration,
+    ) -> Result<TlvReader> {
         let (reply, rx) = oneshot::channel();
         let deadline = tokio::time::Instant::now() + wait;
         tokio::time::timeout_at(deadline, async {
@@ -122,10 +134,7 @@ fn route(data: &[u8], pending: &mut Pending, ind: &broadcast::Sender<Frame>) {
                 u16::from_le_bytes([*m0, *m1]),
             );
             if let Some(reply) = pending.remove(&key) {
-                let response = Frame::decode(data).and_then(|frame| {
-                    frame.tlvs.check_result()?;
-                    Ok(frame.tlvs)
-                });
+                let response = Frame::decode(data).map(|frame| frame.tlvs);
                 let _ = reply.send(response);
             }
         }

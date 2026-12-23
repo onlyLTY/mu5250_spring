@@ -4,12 +4,16 @@ import {
     Label,
     Caption,
     GlassCard,
+    SubCard,
+    SubHeader,
+    ToggleSwitch,
     PrimaryPill,
     GlassButton,
+    NavRow,
+    KvRow,
     StatusPill,
     SignalBars,
     WallpaperChip,
-    NavPill,
 } from "components.slint";
 import { EmbeddedGlyphs } from "glyphs.slint";
 
@@ -22,15 +26,24 @@ export enum Action {
     roaming,
     apn,
     wifi,
+    wifi-bandwidth,
+    wifi-channel,
+    block-client,
+    unblock-client,
     proxy,
     slot,
     refresh,
     refresh-sms,
+    refresh-traffic,
     enable,
     charge,
     wallpaper,
     brightness,
     timeout,
+    open-subpage,
+    back,
+    toggle-qr-pass,
+    toggle-identity,
     stock,
     reboot,
     poweroff,
@@ -38,6 +51,8 @@ export enum Action {
 
 export struct ProfileRow { label: string, tail: string, enabled: bool }
 export struct SmsRow { number: string, time: string, preview: string, full: string, incoming: bool }
+export struct ClientRow { name: string, ip: string, mac: string, masked-mac: string, rssi: string, duration: string }
+export struct DailyRow { date: string, total: string, detail: string }
 
 export component MainWindow inherits Window {
     width: 320px;
@@ -49,13 +64,27 @@ export component MainWindow inherits Window {
 
     callback action(Action, int);
 
-    // Sculptural wallpaper & live waveform image buffers (pre-rendered in Rust)
+    // Pre-rendered pixel buffers from Rust
     in property <image> wallpaper;
     in property <int> wallpaper-id: 0;
     in property <image> waveform;
+    in property <image> wifi-qr;
+    in property <image> traffic-chart;
 
-    in-out property <int> tab: 0;
+    // Navigation & overlays
+    // screen: 0 = Main/Subpages, 1 = Bootsplash, 2 = Power-off Charger
     in property <int> screen: 0;
+    // tab: 0 = Home, 1 = Quick Controls, 2 = Tools & System
+    in-out property <int> tab: 0;
+    // subpage:
+    //  0 = none (main screen)
+    //  1 = 扫码连网, 2 = 供电与电池, 3 = 已连设备与黑名单, 4 = 流量账本,
+    //  5 = Wi-Fi 设置, 6 = 稳网诊断, 7 = 蜂窝详情, 8 = 短信与 SIM,
+    //  9 = 关于本机, 10 = 3C 认证与电子铭牌, 11 = 设备识别码
+    in-out property <int> subpage: 0;
+    in-out property <int> subpage-prev: -1;
+    private property <int> last-subpage: 0;
+
     in property <bool> online;
     in property <bool> wan-connected;
     in property <string> wan-v4: "--";
@@ -65,21 +94,25 @@ export component MainWindow inherits Window {
     in-out property <int> confirm: -1;
     in-out property <bool> apn-picker: false;
     in-out property <int> sms-open: -1;
+    in-out property <int> block-confirm-index: -1;
+    in-out property <string> block-confirm-name: "";
+    in-out property <string> block-confirm-mac: "";
+    in-out property <bool> bands-expanded: false;
 
-    // Top status bar & Home optical summary fields
+    // Top status bar & Home summary fields
     in property <string> clock: "--:--";
     in property <int> signal-bars: 0;
     in property <string> status-rat-band: "搜网中";
     in property <string> battery-pill: "--";
     in property <int> battery-level: -1;
     in property <bool> battery-charging: false;
-    in property <string> status-title: "MU5250 · 服务离线";
+    in property <string> status-title: "服务离线";
     in property <string> status-subtitle: "等待设备服务响应";
     in property <int> traffic-bar: 0;
-    in property <string> wifi-short: "Wi-Fi 已关";
     in property <string> thermal-line: "--° · CPU --°";
     in property <bool> has-unread-sms: false;
 
+    // Cellular & diagnostics fields
     in property <string> carrier: "MU5250";
     in property <string> rat: "--";
     in property <string> band: "搜网中";
@@ -88,21 +121,66 @@ export component MainWindow inherits Window {
     in property <string> apn-label: "自动";
     in property <[string]> apn-options: ["自动（默认）", "3gnet", "cmnet", "ctnet", "cbnet"];
     in property <int> apn-selected: 0;
-    in property <string> rsrp: "-- dBm";
-    in property <string> sinr: "-- dB";
-    in property <int> strength;
-    in property <int> quality;
+    in property <string> rsrp: "--";
+    in property <string> rsrq: "--";
+    in property <string> sinr: "--";
+    in property <string> rssi: "--";
+    in property <string> diag-cell-title: "搜网中";
+    in property <string> diag-signal-line: "RSRP -- · RSRQ -- · SINR --";
+    in property <string> diag-meta-line: "PCI -- · MU5250";
+    in property <string> cell-header: "搜网中";
+    in property <string> cell-ca-badge: "";
+    in property <string> cell-operator-line: "MU5250 · PLMN --";
+    in property <string> cell-sim-line: "SIM1 · 搜网中";
+    in property <string> cell-band-detail: "--";
+    in property <string> cell-pci: "--";
+    in property <string> cell-arfcn: "--";
+    in property <string> cell-id: "--";
+    in property <string> cell-tac: "--";
+    in property <string> cell-ca-detail: "单载波";
+
+    // Throughput & historical traffic ledger
     in property <string> down: "--";
     in property <string> up: "--";
     in property <string> total: "--";
+    in property <string> traffic-rx-total: "--";
+    in property <string> traffic-tx-total: "--";
+    in property <string> traffic-today: "--";
+    in property <string> traffic-peak: "--";
+    in property <string> traffic-date-start: "";
+    in property <string> traffic-date-end: "";
+    in property <[DailyRow]> daily-traffic;
+
+    // Power & thermal
     in property <string> battery: "--%";
     in property <string> watts: "-- W";
     in property <string> charging: "待机";
-    in property <string> cpu: "--°C";
-    in property <string> modem: "--°C";
-    in property <string> wifi-info: "Wi-Fi 已关闭";
-    in property <string> wifi-ssid;
-    in property <string> wifi-radio;
+    in property <string> power-status-detail: "待机";
+    in property <string> power-elec-line: "-- mA · -- V · -- W";
+    in property <string> battery-soh: "--";
+    in property <string> thermal-detail: "电池 --° · CPU --° · 基带 --°";
+    in property <string> thermal-status: "温控状态：正常（未限流）";
+    in property <bool> thermal-throttled: false;
+    in property <int> charge: -1;
+
+    // Wi-Fi, QR connect, clients & blacklist
+    in property <bool> wifi;
+    in property <string> wifi-ssid: "MU5250";
+    in property <string> wifi-radio: "";
+    in property <string> wifi-band-label: "5 GHz";
+    in property <int> wifi-channel: 149;
+    in property <int> wifi-bw-mhz: 80;
+    in property <int> wifi-client-count: 0;
+    in property <string> qr-ssid: "MU5250";
+    in property <string> qr-band-info: "5 GHz · 80 MHz";
+    in property <string> qr-passphrase: "";
+    in property <bool> qr-has-pass: false;
+    in-out property <bool> qr-pass-revealed: false;
+    in property <int> qr-pass-countdown: 0;
+    in property <[ClientRow]> wifi-clients;
+    in property <[string]> wifi-blacklist;
+
+    // Proxy, SIM/eSIM, SMS
     in property <string> proxy-info: "代理已关";
     in property <bool> has-proxy;
     in property <bool> has-esim;
@@ -115,29 +193,68 @@ export component MainWindow inherits Window {
 
     in property <int> network: -1;
     in property <int> bands: -1;
-    in property <bool> wifi;
     in property <int> proxy: -1;
-    in property <int> slot;
+    in property <int> slot: 1;
     in-out property <int> sim-subtab: 0;
     in property <[ProfileRow]> profiles;
     in property <[SmsRow]> sms-list;
     in property <string> sms-number: "收件箱";
     in property <string> sms: "暂无短信";
 
-    in property <int> charge: -1;
+    // About, 3C nameplate & Device Identity
+    in property <string> id-model: "MU5250";
+    in property <string> id-product-name: "5G 移动热点";
+    in property <string> id-manufacturer: "中兴通讯股份有限公司";
+    in property <string> id-os-version: "MU5250 Spring";
+    in property <string> id-stock-version: "--";
+    in property <string> id-rated-wh: "38.32Wh";
+    in property <string> id-rated-detail: "9800mAh · 3.91V";
+    in property <string> id-typical-capacity: "10000mAh";
+    in property <string> id-imei: "--";
+    in property <string> id-iccid: "--";
+    in property <string> id-wifi-mac: "--";
+    in property <string> id-serial: "--";
+    in property <string> id-modem-fw: "--";
+    in-out property <bool> identity-revealed: false;
+    in property <int> identity-countdown: 0;
+
+    // Display & special screens
     in property <int> brightness: 60;
     in property <int> timeout: 30;
     in property <int> progress;
     in property <string> stage: "正在启动服务";
     in property <float> phase;
 
-    private property <length> tab2-top: root.has-slot2 ? 116px : 70px;
-    private property <length> tab2-body-y: root.tab2-top + 46px;
-    private property <length> tab2-body-h: 394px - root.tab2-body-y;
+    private property <string> bands-label:
+        root.bands == 1 ? "n78+n41" :
+        root.bands == 2 ? "避开 n1" : "全部频段";
     private property <color> battery-tint:
         root.battery-level < 0 ? Palette.accent :
         root.battery-charging || root.battery-level >= 35 ? Palette.good :
         root.battery-level >= 20 ? Palette.warn : Palette.bad;
+    private property <length> sms-top: root.has-slot2 ? 104px : 58px;
+    private property <length> sms-body-y: root.sms-top + 46px;
+    private property <length> sms-body-h: 472px - root.sms-body-y;
+
+    function open-page(target: int, prev: int) {
+        root.subpage-prev = prev;
+        root.subpage = target;
+        root.bands-expanded = false;
+        root.action(Action.open-subpage, target);
+    }
+
+    public function go-back() {
+        if (root.subpage > 0) {
+            root.last-subpage = root.subpage;
+            root.subpage = root.subpage-prev >= 0 ? root.subpage-prev :
+                (root.subpage == 7 ? 6 : (root.subpage == 10 || root.subpage == 11) ? 9 : 0);
+            root.subpage-prev = -1;
+            root.bands-expanded = false;
+            root.qr-pass-revealed = false;
+            root.identity-revealed = false;
+            root.action(Action.back, root.last-subpage);
+        }
+    }
 
     // Full-screen static sculptural multi-lobe wallpaper backdrop
     Image {
@@ -153,979 +270,2597 @@ export component MainWindow inherits Window {
         height: 480px;
         background: transparent;
 
-        // Top phone-style status bar (y = 6..36, height = 30px)
-        Rectangle {
-            x: 0px;
-            y: 6px;
+        // ============================================================
+        // MAIN SCREENS (subpage == 0): Full-bleed wallpaper + 3 dots
+        // ============================================================
+        if root.subpage == 0: Rectangle {
             width: 320px;
-            height: 30px;
+            height: 480px;
             background: transparent;
 
-            SignalBars {
-                x: 14px;
-                y: 8px;
-                level: root.signal-bars;
-            }
-            Label {
-                x: 37px;
-                y: 5px;
-                width: 92px;
-                height: 20px;
-                font-size: 12px;
-                color: Palette.white;
-                text: root.status-rat-band;
-            }
-            Label {
-                x: 120px;
-                y: 4px;
-                width: 80px;
-                height: 22px;
-                font-size: 14px;
-                horizontal-alignment: center;
-                color: Palette.white;
-                text: root.clock;
-            }
-            StatusPill {
-                x: 254px;
-                y: 4px;
-                width: 52px;
-                height: 22px;
-                solid: true;
-                tint: root.battery-tint;
-                label: root.battery-pill;
-            }
-        }
+            // Top phone-style status bar (y = 6..36, height = 30px)
+            Rectangle {
+                x: 0px;
+                y: 6px;
+                width: 320px;
+                height: 30px;
+                background: transparent;
 
-        // Tab 0: Home (aligned to Liquid Glass optical hierarchy)
-        if root.tab == 0: Rectangle {
-            x: 0px;
-            y: 0px;
-            width: 320px;
-            height: 394px;
-            background: transparent;
-
-            // Hero throughput section (y = 42..156)
-            Image {
-                x: 15px;
-                y: 48px;
-                width: 11px;
-                height: 11px;
-                source: @image-url("icons/arrow-down.svg");
-                colorize: #e4effc;
-            }
-            Caption {
-                x: 29px;
-                y: 46px;
-                width: 96px;
-                color: #e4effc;
-                text: "下行速率";
-            }
-            HorizontalLayout {
-                x: 148px;
-                y: 45px;
-                width: 156px;
-                height: 18px;
-                alignment: end;
-                spacing: 4px;
-
-                Rectangle {
-                    width: 11px;
-                    height: 18px;
-                    background: transparent;
-                    Image {
-                        x: 0px;
-                        y: 3px;
-                        width: 11px;
-                        height: 11px;
-                        source: @image-url("icons/arrow-up.svg");
-                        colorize: #eaf2ff;
-                    }
-                }
-                Text {
-                    text: root.up + " Mbps";
-                    font-size: 12px;
-                    color: #eaf2ff;
-                    vertical-alignment: center;
-                }
-            }
-
-            HorizontalLayout {
-                x: 14px;
-                y: 66px;
-                width: 292px;
-                height: 48px;
-                alignment: start;
-                spacing: 8px;
-
-                Text {
-                    text: root.down;
-                    font-size: 36px;
-                    color: Palette.white;
-                    vertical-alignment: bottom;
-                }
-                Rectangle {
-                    width: 52px;
-                    height: 44px;
-                    background: transparent;
-                    Text {
-                        x: 0px;
-                        y: 22px;
-                        text: "Mbps";
-                        font-size: 14px;
-                        color: Palette.dim;
-                    }
-                }
-            }
-
-            // Smooth real-time downlink waveform curve (296x34)
-            Image {
-                x: 12px;
-                y: 118px;
-                width: 296px;
-                height: 34px;
-                source: root.waveform;
-            }
-
-            // Translucent status banner GlassCard (y = 162..226, click -> Tab 1)
-            GlassCard {
-                x: 12px;
-                y: 162px;
-                width: 296px;
-                height: 64px;
-                radius: 18px;
-                pressed: banner-area.pressed;
-
-                Rectangle {
+                SignalBars {
                     x: 14px;
-                    y: 27px;
-                    width: 10px;
-                    height: 10px;
-                    border-radius: 5px;
-                    background: !root.online ? Palette.warn :
-                        root.wan-connected ? Palette.good : Palette.bad;
+                    y: 8px;
+                    level: root.signal-bars;
                 }
                 Label {
-                    x: 32px;
-                    y: 10px;
-                    width: 238px;
+                    x: 38px;
+                    y: 5px;
+                    width: 96px;
+                    height: 20px;
+                    font-size: 12px;
+                    color: Palette.white;
+                    text: root.status-rat-band;
+                }
+                Label {
+                    x: 120px;
+                    y: 4px;
+                    width: 80px;
                     height: 22px;
                     font-size: 14px;
+                    horizontal-alignment: center;
                     color: Palette.white;
-                    text: root.status-title;
+                    text: root.clock;
                 }
-                Caption {
-                    x: 32px;
-                    y: 35px;
-                    width: 238px;
-                    height: 18px;
-                    text: root.status-subtitle;
-                }
-                Image {
-                    x: 274px;
-                    y: 25px;
-                    width: 12px;
-                    height: 14px;
-                    source: @image-url("icons/chevron-right.svg");
-                    colorize: Palette.dim;
-                }
-                banner-area := TouchArea {
-                    clicked => { root.tab = 1; }
+                StatusPill {
+                    x: 254px;
+                    y: 4px;
+                    width: 52px;
+                    height: 22px;
+                    solid: true;
+                    tint: root.battery-tint;
+                    label: root.battery-pill;
                 }
             }
 
-            // Dual Bento Glass Tiles (y = 236..328, each 143x92px, radius 18px)
-            GlassCard {
-                x: 12px;
-                y: 236px;
-                width: 143px;
-                height: 92px;
-                radius: 18px;
-                pressed: traffic-area.pressed;
+            // --------------------------------------------------------
+            // Main Screen 0: Home Dashboard (1:1 reference layout)
+            // --------------------------------------------------------
+            if root.tab == 0: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 320px;
+                height: 452px;
+                background: transparent;
 
-                Caption {
-                    x: 12px;
-                    y: 10px;
-                    width: 96px;
-                    text: "累计流量";
-                }
+                // Hero throughput section (y = 44..186)
                 Image {
-                    x: 122px;
-                    y: 12px;
-                    width: 10px;
-                    height: 12px;
-                    source: @image-url("icons/chevron-right.svg");
-                    colorize: Palette.dim;
+                    x: 16px;
+                    y: 51px;
+                    width: 11px;
+                    height: 11px;
+                    source: @image-url("icons/arrow-down.svg");
+                    colorize: #d8e6f8;
                 }
-                Label {
-                    x: 12px;
-                    y: 26px;
-                    width: 119px;
-                    height: 34px;
-                    font-size: 22px;
-                    color: Palette.white;
-                    text: root.total;
+                Caption {
+                    x: 31px;
+                    y: 49px;
+                    width: 96px;
+                    color: #d8e6f8;
+                    text: "下行速率";
                 }
-                Rectangle {
-                    x: 12px;
-                    y: 62px;
-                    width: 119px;
-                    height: 4px;
-                    border-radius: 2px;
-                    background: #ffffff26;
+                HorizontalLayout {
+                    x: 148px;
+                    y: 48px;
+                    width: 156px;
+                    height: 18px;
+                    alignment: end;
+                    spacing: 4px;
 
                     Rectangle {
-                        x: 0px;
-                        width: parent.width * root.traffic-bar / 100;
-                        height: 4px;
-                        border-radius: 2px;
-                        background: Palette.accent;
+                        width: 11px;
+                        height: 18px;
+                        background: transparent;
+                        Image {
+                            x: 0px;
+                            y: 3px;
+                            width: 11px;
+                            height: 11px;
+                            source: @image-url("icons/arrow-up.svg");
+                            colorize: #d8e6f8;
+                        }
+                    }
+                    Text {
+                        text: root.up + " Mbps";
+                        font-size: 12px;
+                        color: #d8e6f8;
+                        vertical-alignment: center;
                     }
                 }
-                Caption {
-                    x: 12px;
-                    y: 71px;
-                    width: 119px;
-                    text: root.wifi-short;
-                }
-                traffic-area := TouchArea {
-                    clicked => { root.tab = 2; }
-                }
-            }
 
-            GlassCard {
-                x: 165px;
-                y: 236px;
-                width: 143px;
-                height: 92px;
-                radius: 18px;
-                pressed: power-area.pressed;
+                HorizontalLayout {
+                    x: 16px;
+                    y: 74px;
+                    width: 288px;
+                    height: 48px;
+                    alignment: start;
+                    spacing: 8px;
 
-                Caption {
-                    x: 12px;
-                    y: 10px;
-                    width: 119px;
-                    text: "供电 · 温控";
+                    Text {
+                        text: root.down;
+                        font-size: 36px;
+                        color: Palette.white;
+                        vertical-alignment: bottom;
+                    }
+                    Rectangle {
+                        width: 52px;
+                        height: 44px;
+                        background: transparent;
+                        Text {
+                            x: 0px;
+                            y: 22px;
+                            text: "Mbps";
+                            font-size: 14px;
+                            color: Palette.dim;
+                        }
+                    }
                 }
+
+                // Real-time downlink waveform curve (296x38)
+                Image {
+                    x: 12px;
+                    y: 134px;
+                    width: 296px;
+                    height: 38px;
+                    source: root.waveform;
+                }
+
+                // Status banner glass card (y = 198..264) -> Subpage 6 稳网诊断
+                GlassCard {
+                    x: 12px;
+                    y: 198px;
+                    width: 296px;
+                    height: 66px;
+                    radius: 20px;
+                    pressed: banner-area.pressed;
+
+                    Rectangle {
+                        x: 16px;
+                        y: 28px;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: !root.online ? Palette.warn :
+                            root.wan-connected ? Palette.good : Palette.bad;
+                    }
+                    Label {
+                        x: 36px;
+                        y: 12px;
+                        width: 230px;
+                        height: 22px;
+                        font-size: 16px;
+                        color: Palette.white;
+                        text: root.status-title;
+                    }
+                    Caption {
+                        x: 36px;
+                        y: 38px;
+                        width: 230px;
+                        height: 16px;
+                        text: root.status-subtitle;
+                    }
+                    Image {
+                        x: 274px;
+                        y: 26px;
+                        width: 12px;
+                        height: 14px;
+                        source: @image-url("icons/chevron-right.svg");
+                        colorize: Palette.dim;
+                    }
+                    banner-area := TouchArea {
+                        clicked => { root.open-page(6, 0); }
+                    }
+                }
+
+                // Dual Bento glass tiles (y = 276..368, each 142x92)
+                // Left: 历史流量 -> Subpage 4 流量账本
+                GlassCard {
+                    x: 12px;
+                    y: 276px;
+                    width: 142px;
+                    height: 92px;
+                    radius: 20px;
+                    pressed: traffic-area.pressed;
+
+                    Caption {
+                        x: 14px;
+                        y: 12px;
+                        width: 96px;
+                        text: "历史流量";
+                    }
+                    Image {
+                        x: 118px;
+                        y: 13px;
+                        width: 10px;
+                        height: 12px;
+                        source: @image-url("icons/chevron-right.svg");
+                        colorize: Palette.dim;
+                    }
+                    Label {
+                        x: 14px;
+                        y: 34px;
+                        width: 116px;
+                        height: 30px;
+                        font-size: 22px;
+                        color: Palette.white;
+                        text: root.total;
+                    }
+                    Rectangle {
+                        x: 14px;
+                        y: 72px;
+                        width: 114px;
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: #ffffff28;
+
+                        Rectangle {
+                            x: 0px;
+                            width: parent.width * root.traffic-bar / 100;
+                            height: 5px;
+                            border-radius: 2.5px;
+                            background: #f0f5ff;
+                        }
+                    }
+                    traffic-area := TouchArea {
+                        clicked => { root.open-page(4, 0); }
+                    }
+                }
+
+                // Right: 供电 · 温控 -> Subpage 2 供电与电池
+                GlassCard {
+                    x: 166px;
+                    y: 276px;
+                    width: 142px;
+                    height: 92px;
+                    radius: 20px;
+                    pressed: power-area.pressed;
+
+                    Caption {
+                        x: 14px;
+                        y: 12px;
+                        width: 114px;
+                        text: "供电 · 温控";
+                    }
+                    Rectangle {
+                        x: 14px;
+                        y: 43px;
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.charge == 2 ? Palette.warn : Palette.good;
+                    }
+                    Label {
+                        x: 26px;
+                        y: 36px;
+                        width: 106px;
+                        height: 22px;
+                        font-size: 16px;
+                        color: Palette.white;
+                        text: root.charging;
+                    }
+                    Caption {
+                        x: 14px;
+                        y: 66px;
+                        width: 114px;
+                        text: root.thermal-line;
+                    }
+                    power-area := TouchArea {
+                        clicked => { root.open-page(2, 0); }
+                    }
+                }
+
+                // Bottom action row (y = 382..436, height 54px)
+                // Left: High-contrast frosted white capsule "扫码连网" -> Subpage 1
                 Rectangle {
                     x: 12px;
-                    y: 38px;
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: root.charge == 2 ? Palette.warn : Palette.good;
+                    y: 382px;
+                    width: 194px;
+                    height: 54px;
+                    border-radius: 27px;
+                    background: qr-btn-area.pressed ? Palette.pill-white-pressed : Palette.pill-white;
+                    border-width: 1px;
+                    border-color: #ffffff;
+
+                    Image {
+                        x: 44px;
+                        y: 18px;
+                        width: 18px;
+                        height: 18px;
+                        source: @image-url("icons/qr.svg");
+                        colorize: Palette.ink-dark;
+                    }
+                    Label {
+                        x: 70px;
+                        y: 0px;
+                        width: 90px;
+                        height: 54px;
+                        font-size: 16px;
+                        color: Palette.ink-dark;
+                        text: "扫码连网";
+                    }
+                    qr-btn-area := TouchArea {
+                        clicked => { root.open-page(1, 0); }
+                    }
                 }
+
+                // Right: Frosted glass capsule with connected device count -> Subpage 3
+                GlassCard {
+                    x: 216px;
+                    y: 382px;
+                    width: 92px;
+                    height: 54px;
+                    radius: 27px;
+                    fill: Palette.glass-btn;
+                    pressed: client-btn-area.pressed;
+
+                    Image {
+                        x: 22px;
+                        y: 18px;
+                        width: 18px;
+                        height: 18px;
+                        source: @image-url("icons/devices.svg");
+                        colorize: Palette.white;
+                    }
+                    Label {
+                        x: 46px;
+                        y: 0px;
+                        width: 34px;
+                        height: 54px;
+                        font-size: 16px;
+                        color: Palette.white;
+                        text: root.wifi-client-count;
+                    }
+                    client-btn-area := TouchArea {
+                        clicked => { root.open-page(3, 0); }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Main Screen 1: Quick Control Center
+            // --------------------------------------------------------
+            if root.tab == 1: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 320px;
+                height: 452px;
+                background: transparent;
+
                 Label {
-                    x: 24px;
-                    y: 31px;
-                    width: 110px;
+                    x: 16px;
+                    y: 42px;
+                    width: 180px;
                     height: 22px;
                     font-size: 16px;
-                    color: Palette.white;
-                    text: root.charging;
+                    text: "快捷控制";
                 }
-                Caption {
-                    x: 12px;
-                    y: 57px;
-                    width: 119px;
-                    text: root.thermal-line;
-                }
-                Caption {
-                    x: 12px;
-                    y: 72px;
-                    width: 119px;
-                    color: Palette.accent;
-                    text: root.watts;
-                }
-                power-area := TouchArea {
-                    clicked => { root.tab = 3; }
-                }
-            }
-
-            // Bottom primary action row (y = 338..388, height = 50px)
-            PrimaryPill {
-                x: 12px;
-                y: 338px;
-                width: 196px;
-                height: 50px;
-                compact: root.monitor;
-                label: root.monitor ? (root.wifi ? ("Wi-Fi · " + root.wifi-ssid) : "Wi-Fi 已关闭") : "一键重拨 5G";
-                tapped => {
-                    if root.monitor {
-                        root.tab = 1;
-                    } else {
-                        root.action(Action.redial, 0);
-                    }
-                }
-            }
-            GlassButton {
-                x: 218px;
-                y: 338px;
-                width: 90px;
-                height: 50px;
-                radius: 25px;
-                dot: root.has-unread-sms;
-                dot-color: Palette.good;
-                label: root.sms-list.length > 0 ? ("短信 · " + root.sms-list.length) : "短信";
-                tapped => { root.tab = 2; }
-            }
-        }
-
-        // Tab 1: Quick Controls
-        if root.tab == 1: Rectangle {
-            x: 0px;
-            y: 0px;
-            width: 320px;
-            height: 394px;
-            background: transparent;
-
-            Label {
-                x: 16px;
-                y: 42px;
-                width: 180px;
-                height: 22px;
-                font-size: 16px;
-                text: "快捷控制";
-            }
-            StatusPill {
-                x: 232px;
-                y: 42px;
-                width: 76px;
-                label: !root.online ? "离线" : root.monitor && !root.wan-connected ? "无外网" : "在线";
-                tint: root.online && (!root.monitor || root.wan-connected) ? Palette.good : Palette.warn;
-            }
-
-            Flickable {
-                x: 0px;
-                y: 70px;
-                width: 320px;
-                height: 318px;
-                viewport-width: self.width;
-                viewport-height: root.has-proxy ? (root.monitor ? 382px : 436px) : (root.monitor ? 298px : 352px);
-
-                if root.monitor: GlassCard {
-                    x: 12px;
-                    y: 2px;
-                    width: 296px;
-                    height: 50px;
-                    radius: 16px;
-                    Label {
-                        x: 12px;
-                        y: 5px;
-                        width: 272px;
-                        height: 20px;
-                        font-size: 14px;
-                        color: Palette.accent;
-                        text: "WAN  " + root.wan-v4;
-                    }
-                    Caption {
-                        x: 12px;
-                        y: 27px;
-                        width: 272px;
-                        text: root.wan-v6;
-                    }
-                }
-                if !root.monitor: PrimaryPill {
-                    x: 12px;
-                    y: 2px;
-                    width: 296px;
-                    height: 46px;
-                    label: "一键重拨 5G";
-                    tapped => { root.action(Action.redial, 0); }
+                StatusPill {
+                    x: 232px;
+                    y: 42px;
+                    width: 76px;
+                    label: !root.online ? "离线" : root.wan-connected ? "在线" : "无外网";
+                    tint: root.online && root.wan-connected ? Palette.good : Palette.warn;
                 }
 
-                GlassCard {
-                    x: 12px;
-                    y: 58px;
-                    width: 296px;
-                    height: 76px;
-                    radius: 16px;
-                    Caption { x: 12px; y: 8px; text: "网络制式"; }
-                    for name[i] in ["自动", "5G+4G", "纯5G", "仅4G"]: GlassButton {
-                        x: 10px + i * 70px;
-                        y: 28px;
-                        width: 66px;
-                        height: 38px;
-                        radius: 12px;
-                        label: name;
-                        selected: root.network == i;
-                        tapped => { root.action(Action.network, i); }
-                    }
-                }
-
-                GlassCard {
-                    x: 12px;
-                    y: 142px;
-                    width: 296px;
-                    height: 76px;
-                    radius: 16px;
-                    Caption { x: 12px; y: 8px; text: "5G 频段"; }
-                    for name[i] in ["全部解锁", "n78+n41", "避开 n1"]: GlassButton {
-                        x: 10px + i * 94px;
-                        y: 28px;
-                        width: 88px;
-                        height: 38px;
-                        radius: 12px;
-                        label: name;
-                        selected: root.bands == i;
-                        tapped => { root.action(Action.bands, i); }
-                    }
-                }
-
-                if !root.monitor: GlassButton {
-                    x: 12px;
-                    y: 226px;
-                    width: 143px;
-                    height: 44px;
-                    radius: 14px;
-                    selected: root.roaming-enabled;
-                    label: root.roaming-enabled ? "漫游 · 开" : "漫游 · 关";
-                    tapped => { root.action(Action.roaming, root.roaming-enabled ? 0 : 1); }
-                }
-                if !root.monitor: GlassButton {
-                    x: 165px;
-                    y: 226px;
-                    width: 143px;
-                    height: 44px;
-                    radius: 14px;
-                    selected: root.apn-selected > 0;
-                    label: "APN · " + root.apn-label;
-                    tapped => { root.apn-picker = true; }
-                }
-
-                GlassCard {
-                    x: 12px;
-                    y: root.monitor ? 226px : 280px;
-                    width: 296px;
-                    height: 58px;
-                    radius: 16px;
-                    Label {
-                        x: 12px;
-                        y: 8px;
-                        width: root.monitor ? 272px : 196px;
-                        height: 20px;
-                        font-size: 14px;
-                        text: root.wifi ? root.wifi-ssid : "Wi-Fi 已关闭";
-                    }
-                    Caption {
-                        x: 12px;
-                        y: 31px;
-                        width: root.monitor ? 272px : 196px;
-                        text: root.wifi ? (root.wifi-radio == "" ? root.wifi-info : root.wifi-radio) : "热点未开启";
-                    }
-                    if !root.monitor: GlassButton {
-                        x: 214px;
-                        y: 11px;
-                        width: 72px;
-                        height: 36px;
-                        radius: 12px;
-                        selected: root.wifi;
-                        label: root.wifi ? "开启" : "关闭";
-                        tapped => { root.action(Action.wifi, root.wifi ? 0 : 1); }
-                    }
-                }
-
-                if root.has-proxy: GlassCard {
-                    x: 12px;
-                    y: root.monitor ? 294px : 348px;
-                    width: 296px;
-                    height: 76px;
-                    radius: 16px;
-                    Caption { x: 12px; y: 8px; text: "代理模式"; }
-                    for name[i] in ["直连", "规则", "全局"]: GlassButton {
-                        x: 10px + i * 94px;
-                        y: 28px;
-                        width: 88px;
-                        height: 38px;
-                        radius: 12px;
-                        label: name;
-                        selected: root.proxy == i;
-                        tapped => { root.action(Action.proxy, i); }
-                    }
-                }
-            }
-        }
-
-        // Tab 2: SMS / SIM
-        if root.tab == 2: Rectangle {
-            x: 0px;
-            y: 0px;
-            width: 320px;
-            height: 394px;
-            background: transparent;
-
-            Label {
-                x: 16px;
-                y: 42px;
-                width: 190px;
-                height: 22px;
-                font-size: 16px;
-                text: root.has-esim ? "SIM / eSIM" : "短信收件箱";
-            }
-            StatusPill {
-                x: 232px;
-                y: 42px;
-                width: 76px;
-                label: root.has-esim && root.sim-subtab == 1 ? (root.profiles.length + " 份") : (root.sms-list.length + " 条");
-                tint: Palette.accent;
-            }
-
-            if root.has-slot2: Rectangle {
-                x: 0px;
-                y: 70px;
-                width: 320px;
-                height: 40px;
-                background: transparent;
-                for name[i] in ["卡槽 1 外置", "卡槽 2 内置"]: GlassButton {
-                    x: 12px + i * 153px;
-                    y: 0px;
-                    width: 143px;
-                    height: 38px;
-                    radius: 14px;
-                    label: name;
-                    selected: root.slot == i + 1;
-                    tapped => { root.action(Action.slot, i + 1); }
-                }
-            }
-
-            if !root.has-esim: GlassCard {
-                x: 12px;
-                y: root.tab2-top;
-                width: 214px;
-                height: 38px;
-                radius: 14px;
-                Label {
-                    x: 12px;
-                    y: 0px;
-                    width: 190px;
-                    height: 38px;
-                    font-size: 14px;
-                    color: Palette.accent;
-                    text: root.sim-summary;
-                }
-            }
-            if root.has-esim: GlassButton {
-                x: 12px;
-                y: root.tab2-top;
-                width: 104px;
-                height: 38px;
-                radius: 14px;
-                label: "短信 (" + root.sms-list.length + ")";
-                selected: root.sim-subtab == 0;
-                tapped => { root.sim-subtab = 0; }
-            }
-            if root.has-esim: GlassButton {
-                x: 122px;
-                y: root.tab2-top;
-                width: 104px;
-                height: 38px;
-                radius: 14px;
-                label: "eSIM (" + root.profiles.length + ")";
-                selected: root.sim-subtab == 1;
-                tapped => { root.sim-subtab = 1; }
-            }
-            GlassButton {
-                x: 232px;
-                y: root.tab2-top;
-                width: 76px;
-                height: 38px;
-                radius: 14px;
-                label: "刷新";
-                tapped => {
-                    root.action(root.has-esim && root.sim-subtab == 1 ? Action.refresh : Action.refresh-sms, 0);
-                }
-            }
-
-            if !root.has-esim || root.sim-subtab == 0: Rectangle {
-                x: 0px;
-                y: root.tab2-body-y;
-                width: 320px;
-                height: root.tab2-body-h;
-                background: transparent;
-
-                if root.sms-list.length == 0: Label {
-                    y: (parent.height - 24px) / 2;
-                    width: parent.width;
-                    horizontal-alignment: center;
-                    color: Palette.dim;
-                    text: "暂无短信";
-                }
                 Flickable {
-                    x: 12px;
-                    y: 0px;
-                    width: 296px;
-                    height: parent.height;
+                    x: 0px;
+                    y: 72px;
+                    width: 320px;
+                    height: 374px;
                     viewport-width: self.width;
-                    viewport-height: root.sms-list.length * 76px;
+                    viewport-height: 438px;
 
-                    for item[i] in root.sms-list: GlassCard {
-                        y: i * 76px;
+                    if root.monitor: GlassCard {
+                        x: 12px;
+                        y: 2px;
                         width: 296px;
-                        height: 70px;
+                        height: 48px;
                         radius: 16px;
-                        pressed: sms-area.pressed;
+                        Label {
+                            x: 14px;
+                            y: 5px;
+                            width: 268px;
+                            height: 18px;
+                            font-size: 14px;
+                            color: Palette.accent;
+                            text: "WAN " + root.wan-v4;
+                        }
+                        Caption {
+                            x: 14px;
+                            y: 26px;
+                            width: 268px;
+                            text: root.wan-v6;
+                        }
+                    }
+                    if !root.monitor: PrimaryPill {
+                        x: 12px;
+                        y: 2px;
+                        width: 296px;
+                        height: 46px;
+                        label: "一键重拨 5G";
+                        tapped => { root.action(Action.redial, 0); }
+                    }
+
+                    // Row 1: Wi-Fi toggle | Data Roaming toggle
+                    GlassCard {
+                        x: 12px;
+                        y: 58px;
+                        width: 142px;
+                        height: 66px;
+                        radius: 18px;
+                        fill: root.wifi ? Palette.accent.with-alpha(0.30) : Palette.glass-bg;
+                        rim: root.wifi ? Palette.accent.with-alpha(0.85) : Palette.glass-rim;
+                        pressed: qc-wifi.pressed;
+
+                        Rectangle {
+                            x: 12px;
+                            y: 16px;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.wifi ? Palette.good : Palette.muted;
+                        }
+                        Label {
+                            x: 24px;
+                            y: 10px;
+                            width: 108px;
+                            height: 20px;
+                            font-size: 14px;
+                            text: "Wi-Fi 热点";
+                        }
+                        Caption {
+                            x: 12px;
+                            y: 38px;
+                            width: 118px;
+                            text: root.wifi ? ("已开启 · " + root.wifi-client-count + " 台") : "已关闭";
+                        }
+                        qc-wifi := TouchArea {
+                            clicked => { root.action(Action.wifi, root.wifi ? 0 : 1); }
+                        }
+                    }
+
+                    GlassCard {
+                        x: 166px;
+                        y: 58px;
+                        width: 142px;
+                        height: 66px;
+                        radius: 18px;
+                        fill: root.roaming-enabled ? Palette.accent.with-alpha(0.30) : Palette.glass-bg;
+                        rim: root.roaming-enabled ? Palette.accent.with-alpha(0.85) : Palette.glass-rim;
+                        pressed: qc-roam.pressed;
+
+                        Rectangle {
+                            x: 12px;
+                            y: 16px;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.roaming-enabled ? Palette.good : Palette.muted;
+                        }
+                        Label {
+                            x: 24px;
+                            y: 10px;
+                            width: 108px;
+                            height: 20px;
+                            font-size: 14px;
+                            text: "数据漫游";
+                        }
+                        Caption {
+                            x: 12px;
+                            y: 38px;
+                            width: 118px;
+                            text: root.roaming-enabled ? (root.roaming-active ? "已开启 · 漫游中" : "已开启") : "已关闭";
+                        }
+                        qc-roam := TouchArea {
+                            clicked => { root.action(Action.roaming, root.roaming-enabled ? 0 : 1); }
+                        }
+                    }
+
+                    // Row 2: APN Picker | 5G Bands
+                    GlassCard {
+                        x: 12px;
+                        y: 132px;
+                        width: 142px;
+                        height: 66px;
+                        radius: 18px;
+                        fill: root.apn-selected > 0 ? Palette.accent.with-alpha(0.28) : Palette.glass-bg;
+                        rim: root.apn-selected > 0 ? Palette.accent.with-alpha(0.80) : Palette.glass-rim;
+                        pressed: qc-apn.pressed;
 
                         Label {
                             x: 12px;
-                            y: 7px;
-                            width: 184px;
+                            y: 10px;
+                            width: 118px;
                             height: 20px;
                             font-size: 14px;
-                            color: item.incoming ? Palette.accent : Palette.good;
-                            text: (item.incoming ? "" : "发给 ") + item.number;
+                            text: "APN 切换";
                         }
                         Caption {
-                            x: 198px;
-                            y: 8px;
-                            width: 86px;
-                            horizontal-alignment: right;
-                            text: item.time;
-                        }
-                        Text {
                             x: 12px;
-                            y: 29px;
-                            width: 272px;
-                            height: 34px;
-                            font-size: 12px;
-                            color: Palette.white;
-                            text: item.preview;
-                            wrap: word-wrap;
-                            overflow: elide;
+                            y: 38px;
+                            width: 118px;
+                            color: Palette.accent;
+                            text: root.apn-label;
                         }
-                        sms-area := TouchArea {
-                            clicked => { root.sms-open = i; }
+                        qc-apn := TouchArea {
+                            clicked => { root.apn-picker = true; }
+                        }
+                    }
+
+                    GlassCard {
+                        x: 166px;
+                        y: 132px;
+                        width: 142px;
+                        height: 66px;
+                        radius: 18px;
+                        fill: root.bands > 0 ? Palette.accent.with-alpha(0.28) : Palette.glass-bg;
+                        rim: root.bands > 0 ? Palette.accent.with-alpha(0.80) : Palette.glass-rim;
+                        pressed: qc-bands.pressed;
+
+                        Label {
+                            x: 12px;
+                            y: 10px;
+                            width: 118px;
+                            height: 20px;
+                            font-size: 14px;
+                            text: "5G 频段";
+                        }
+                        Caption {
+                            x: 12px;
+                            y: 38px;
+                            width: 118px;
+                            color: Palette.accent;
+                            text: root.bands-label;
+                        }
+                        qc-bands := TouchArea {
+                            clicked => { root.action(Action.bands, root.bands < 0 ? 1 : mod(root.bands + 1, 3)); }
+                        }
+                    }
+
+                    // Row 3: Charge Policy | Proxy (if configured) or Power Detail
+                    GlassCard {
+                        x: 12px;
+                        y: 206px;
+                        width: 142px;
+                        height: 66px;
+                        radius: 18px;
+                        fill: root.charge > 0 ? Palette.accent.with-alpha(0.28) : Palette.glass-bg;
+                        rim: root.charge > 0 ? Palette.accent.with-alpha(0.80) : Palette.glass-rim;
+                        pressed: qc-charge.pressed;
+
+                        Label {
+                            x: 12px;
+                            y: 10px;
+                            width: 118px;
+                            height: 20px;
+                            font-size: 14px;
+                            text: "充电策略";
+                        }
+                        Caption {
+                            x: 12px;
+                            y: 38px;
+                            width: 118px;
+                            color: Palette.good;
+                            text: root.charging;
+                        }
+                        qc-charge := TouchArea {
+                            clicked => { root.action(Action.charge, root.charge < 0 ? 1 : mod(root.charge + 1, 3)); }
+                        }
+                    }
+
+                    if root.has-proxy: GlassCard {
+                        x: 166px;
+                        y: 206px;
+                        width: 142px;
+                        height: 66px;
+                        radius: 18px;
+                        fill: root.proxy >= 0 ? Palette.accent.with-alpha(0.28) : Palette.glass-bg;
+                        rim: root.proxy >= 0 ? Palette.accent.with-alpha(0.80) : Palette.glass-rim;
+                        pressed: qc-proxy.pressed;
+
+                        Label {
+                            x: 12px;
+                            y: 10px;
+                            width: 118px;
+                            height: 20px;
+                            font-size: 14px;
+                            text: "代理模式";
+                        }
+                        Caption {
+                            x: 12px;
+                            y: 38px;
+                            width: 118px;
+                            color: Palette.accent;
+                            text: root.proxy-info;
+                        }
+                        qc-proxy := TouchArea {
+                            clicked => { root.action(Action.proxy, root.proxy < 0 ? 1 : mod(root.proxy + 1, 3)); }
+                        }
+                    }
+
+                    if !root.has-proxy: GlassCard {
+                        x: 166px;
+                        y: 206px;
+                        width: 142px;
+                        height: 66px;
+                        radius: 18px;
+                        pressed: qc-pwr.pressed;
+
+                        Label {
+                            x: 12px;
+                            y: 10px;
+                            width: 118px;
+                            height: 20px;
+                            font-size: 14px;
+                            text: "供电与电池";
+                        }
+                        Caption {
+                            x: 12px;
+                            y: 38px;
+                            width: 118px;
+                            text: root.battery + " · " + root.watts;
+                        }
+                        qc-pwr := TouchArea {
+                            clicked => { root.open-page(2, 0); }
+                        }
+                    }
+
+                    // Quick navigation entries
+                    GlassCard {
+                        x: 12px;
+                        y: 284px;
+                        width: 296px;
+                        height: 144px;
+                        radius: 18px;
+
+                        NavRow {
+                            y: 0px;
+                            width: 296px;
+                            height: 48px;
+                            label: "稳网诊断";
+                            value: root.status-rat-band;
+                            show-divider: true;
+                            tapped => { root.open-page(6, 0); }
+                        }
+                        NavRow {
+                            y: 48px;
+                            width: 296px;
+                            height: 48px;
+                            label: "蜂窝详情";
+                            value: root.rsrp;
+                            show-divider: true;
+                            tapped => { root.open-page(7, 0); }
+                        }
+                        NavRow {
+                            y: 96px;
+                            width: 296px;
+                            height: 48px;
+                            label: "Wi-Fi 设置";
+                            value: root.wifi ? root.wifi-ssid : "已关闭";
+                            show-divider: false;
+                            tapped => { root.open-page(5, 0); }
                         }
                     }
                 }
             }
 
-            if root.has-esim && root.sim-subtab == 1: Rectangle {
+            // --------------------------------------------------------
+            // Main Screen 2: Tools, SMS & System
+            // --------------------------------------------------------
+            if root.tab == 2: Rectangle {
                 x: 0px;
-                y: root.tab2-body-y;
+                y: 0px;
                 width: 320px;
-                height: root.tab2-body-h;
+                height: 452px;
                 background: transparent;
 
-                if root.profiles.length == 0: Label {
-                    y: (parent.height - 24px) / 2;
-                    width: parent.width;
-                    horizontal-alignment: center;
-                    color: Palette.dim;
-                    text: "暂无配置";
+                Label {
+                    x: 16px;
+                    y: 42px;
+                    width: 180px;
+                    height: 22px;
+                    font-size: 16px;
+                    text: "工具与系统";
                 }
+                StatusPill {
+                    x: 232px;
+                    y: 42px;
+                    width: 76px;
+                    label: !root.online ? "离线" : root.boot-mode;
+                    tint: root.online ? Palette.good : Palette.warn;
+                }
+
                 Flickable {
-                    x: 12px;
-                    y: 0px;
-                    width: 296px;
-                    height: parent.height;
+                    x: 0px;
+                    y: 72px;
+                    width: 320px;
+                    height: 374px;
                     viewport-width: self.width;
-                    viewport-height: root.profiles.length * 60px;
+                    viewport-height: 706px;
 
-                    for item[i] in root.profiles: GlassCard {
-                        y: i * 60px;
+                    // Group 1: 通信与网络
+                    Caption { x: 18px; y: 2px; text: "通信与网络"; }
+                    GlassCard {
+                        x: 12px;
+                        y: 22px;
                         width: 296px;
-                        height: 54px;
-                        radius: 16px;
-                        Label { x: 12px; y: 6px; width: 178px; text: item.label; }
-                        Caption { x: 12px; y: 29px; text: "ICCID " + item.tail; }
-                        if item.enabled: StatusPill {
-                            x: 202px;
-                            y: 16px;
-                            width: 82px;
-                            label: "已启用";
-                            tint: Palette.good;
+                        height: 192px;
+                        radius: 18px;
+
+                        NavRow {
+                            y: 0px;
+                            width: 296px;
+                            height: 48px;
+                            label: root.has-esim || root.has-slot2 ? "SIM 与短信" : "短信收件箱";
+                            value: root.sms-list.length + " 条";
+                            dot: root.has-unread-sms;
+                            show-divider: true;
+                            tapped => { root.open-page(8, 0); }
                         }
-                        if !item.enabled: GlassButton {
-                            x: 202px;
-                            y: 8px;
-                            width: 82px;
-                            height: 38px;
-                            radius: 12px;
-                            label: "启用";
-                            tapped => { root.action(Action.enable, i); }
+                        NavRow {
+                            y: 48px;
+                            width: 296px;
+                            height: 48px;
+                            label: "已连设备与黑名单";
+                            value: root.wifi-client-count + " 台";
+                            show-divider: true;
+                            tapped => { root.open-page(3, 0); }
+                        }
+                        NavRow {
+                            y: 96px;
+                            width: 296px;
+                            height: 48px;
+                            label: "流量账本";
+                            value: root.total;
+                            show-divider: true;
+                            tapped => { root.open-page(4, 0); }
+                        }
+                        NavRow {
+                            y: 144px;
+                            width: 296px;
+                            height: 48px;
+                            label: "Wi-Fi 设置";
+                            value: root.wifi ? root.wifi-ssid : "已关闭";
+                            show-divider: false;
+                            tapped => { root.open-page(5, 0); }
                         }
                     }
-                }
-            }
-        }
 
-        // Tab 3: System Settings (scrollable Liquid Glass cards + 5 sculptural wallpapers)
-        if root.tab == 3: Rectangle {
-            x: 0px;
-            y: 0px;
-            width: 320px;
-            height: 394px;
-            background: transparent;
+                    // Group 2: 电源与外观
+                    Caption { x: 18px; y: 226px; text: "电源与外观"; }
+                    GlassCard {
+                        x: 12px;
+                        y: 246px;
+                        width: 296px;
+                        height: 48px;
+                        radius: 18px;
 
-            Label {
-                x: 16px;
-                y: 42px;
-                width: 180px;
-                height: 22px;
-                font-size: 16px;
-                text: "系统设置";
-            }
-            StatusPill {
-                x: 232px;
-                y: 42px;
-                width: 76px;
-                label: !root.online ? "离线" : root.boot-mode;
-                tint: root.online ? Palette.good : Palette.warn;
-            }
+                        NavRow {
+                            y: 0px;
+                            width: 296px;
+                            height: 48px;
+                            label: "供电与电池";
+                            value: root.battery + " · " + root.charging;
+                            show-divider: false;
+                            tapped => { root.open-page(2, 0); }
+                        }
+                    }
 
-            Flickable {
-                x: 0px;
-                y: 70px;
-                width: 320px;
-                height: 318px;
-                viewport-width: self.width;
-                viewport-height: 418px;
+                    GlassCard {
+                        x: 12px;
+                        y: 302px;
+                        width: 296px;
+                        height: 70px;
+                        radius: 18px;
+                        Caption { x: 14px; y: 7px; text: "雕塑壁纸"; }
+                        WallpaperChip {
+                            x: 10px;
+                            y: 26px;
+                            width: 52px;
+                            label: "冰川";
+                            swatch: #7db4f8;
+                            selected: root.wallpaper-id == 0;
+                            tapped => { root.action(Action.wallpaper, 0); }
+                        }
+                        WallpaperChip {
+                            x: 66px;
+                            y: 26px;
+                            width: 52px;
+                            label: "暮丘";
+                            swatch: #e8a25d;
+                            selected: root.wallpaper-id == 1;
+                            tapped => { root.action(Action.wallpaper, 1); }
+                        }
+                        WallpaperChip {
+                            x: 122px;
+                            y: 26px;
+                            width: 52px;
+                            label: "月晕";
+                            swatch: #a8b0c2;
+                            selected: root.wallpaper-id == 2;
+                            tapped => { root.action(Action.wallpaper, 2); }
+                        }
+                        WallpaperChip {
+                            x: 178px;
+                            y: 26px;
+                            width: 52px;
+                            label: "极夜";
+                            swatch: #e06878;
+                            selected: root.wallpaper-id == 3;
+                            tapped => { root.action(Action.wallpaper, 3); }
+                        }
+                        WallpaperChip {
+                            x: 234px;
+                            y: 26px;
+                            width: 52px;
+                            label: "晨雾";
+                            swatch: #98b6c8;
+                            selected: root.wallpaper-id == 4;
+                            tapped => { root.action(Action.wallpaper, 4); }
+                        }
+                    }
 
-                GlassCard {
-                    x: 12px;
-                    y: 2px;
-                    width: 296px;
-                    height: 70px;
-                    radius: 16px;
-                    Caption { x: 12px; y: 7px; text: "充电策略"; }
-                    for name[i] in ["正常满充", "80%旁路", "0mA直供"]: GlassButton {
-                        x: 10px + i * 94px;
-                        y: 26px;
-                        width: 88px;
-                        height: 36px;
-                        radius: 12px;
-                        label: name;
-                        selected: root.charge == i;
-                        tapped => { root.action(Action.charge, i); }
-                    }
-                }
+                    // Compact Brightness & Timeout card
+                    GlassCard {
+                        x: 12px;
+                        y: 380px;
+                        width: 296px;
+                        height: 128px;
+                        radius: 18px;
 
-                GlassCard {
-                    x: 12px;
-                    y: 80px;
-                    width: 296px;
-                    height: 70px;
-                    radius: 16px;
-                    Caption { x: 12px; y: 7px; text: "雕塑壁纸"; }
-                    WallpaperChip {
-                        x: 10px;
-                        y: 26px;
-                        width: 52px;
-                        label: "冰川";
-                        swatch: #7db4f8;
-                        selected: root.wallpaper-id == 0;
-                        tapped => { root.action(Action.wallpaper, 0); }
-                    }
-                    WallpaperChip {
-                        x: 66px;
-                        y: 26px;
-                        width: 52px;
-                        label: "暮丘";
-                        swatch: #e8a25d;
-                        selected: root.wallpaper-id == 1;
-                        tapped => { root.action(Action.wallpaper, 1); }
-                    }
-                    WallpaperChip {
-                        x: 122px;
-                        y: 26px;
-                        width: 52px;
-                        label: "月晕";
-                        swatch: #a8b0c2;
-                        selected: root.wallpaper-id == 2;
-                        tapped => { root.action(Action.wallpaper, 2); }
-                    }
-                    WallpaperChip {
-                        x: 178px;
-                        y: 26px;
-                        width: 52px;
-                        label: "极夜";
-                        swatch: #e06878;
-                        selected: root.wallpaper-id == 3;
-                        tapped => { root.action(Action.wallpaper, 3); }
-                    }
-                    WallpaperChip {
-                        x: 234px;
-                        y: 26px;
-                        width: 52px;
-                        label: "晨雾";
-                        swatch: #98b6c8;
-                        selected: root.wallpaper-id == 4;
-                        tapped => { root.action(Action.wallpaper, 4); }
-                    }
-                }
-
-                GlassCard {
-                    x: 12px;
-                    y: 158px;
-                    width: 296px;
-                    height: 68px;
-                    radius: 16px;
-                    Caption { x: 12px; y: 7px; text: "屏幕亮度"; }
-                    Label {
-                        x: 212px;
-                        y: 5px;
-                        width: 72px;
-                        height: 18px;
-                        font-size: 14px;
-                        horizontal-alignment: right;
-                        color: Palette.accent;
-                        text: root.brightness + "%";
-                    }
-                    GlassButton {
-                        x: 10px;
-                        y: 26px;
-                        width: 52px;
-                        height: 34px;
-                        radius: 11px;
-                        label: "-";
-                        large: true;
-                        tapped => { root.action(Action.brightness, -10); }
-                    }
-                    Rectangle {
-                        x: 70px;
-                        y: 39px;
-                        width: 156px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: #ffffff26;
+                        Caption { x: 14px; y: 8px; text: "屏幕亮度"; }
+                        Label {
+                            x: 210px;
+                            y: 6px;
+                            width: 72px;
+                            height: 18px;
+                            font-size: 12px;
+                            horizontal-alignment: right;
+                            color: Palette.accent;
+                            text: root.brightness + "%";
+                        }
+                        GlassButton {
+                            x: 10px;
+                            y: 28px;
+                            width: 48px;
+                            height: 32px;
+                            radius: 11px;
+                            label: "-";
+                            large: true;
+                            tapped => { root.action(Action.brightness, -10); }
+                        }
                         Rectangle {
-                            x: 0px;
-                            width: parent.width * root.brightness / 100;
+                            x: 66px;
+                            y: 40px;
+                            width: 164px;
                             height: 8px;
                             border-radius: 4px;
-                            background: Palette.accent;
+                            background: #ffffff26;
+                            Rectangle {
+                                x: 0px;
+                                width: parent.width * root.brightness / 100;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Palette.accent;
+                            }
+                        }
+                        GlassButton {
+                            x: 238px;
+                            y: 28px;
+                            width: 48px;
+                            height: 32px;
+                            radius: 11px;
+                            label: "+";
+                            large: true;
+                            tapped => { root.action(Action.brightness, 10); }
+                        }
+
+                        Rectangle {
+                            x: 14px;
+                            y: 68px;
+                            width: 268px;
+                            height: 1px;
+                            background: Palette.divider;
+                        }
+                        Caption { x: 14px; y: 74px; text: "息屏时间"; }
+                        for sec[i] in [15, 30, 60, 0]: GlassButton {
+                            x: 10px + i * 70px;
+                            y: 92px;
+                            width: 66px;
+                            height: 28px;
+                            radius: 10px;
+                            label: sec == 0 ? "常亮" : sec + "秒";
+                            selected: root.timeout == sec;
+                            tapped => { root.action(Action.timeout, sec); }
                         }
                     }
+
+                    // Group 3: 系统与关于
+                    Caption { x: 18px; y: 520px; text: "系统与关于"; }
+                    GlassCard {
+                        x: 12px;
+                        y: 540px;
+                        width: 296px;
+                        height: 48px;
+                        radius: 18px;
+
+                        NavRow {
+                            y: 0px;
+                            width: 296px;
+                            height: 48px;
+                            label: "关于本机";
+                            value: root.id-model;
+                            show-divider: false;
+                            tapped => { root.open-page(9, 0); }
+                        }
+                    }
+
                     GlassButton {
-                        x: 234px;
-                        y: 26px;
-                        width: 52px;
-                        height: 34px;
-                        radius: 11px;
-                        label: "+";
-                        large: true;
-                        tapped => { root.action(Action.brightness, 10); }
+                        x: 12px;
+                        y: 598px;
+                        width: 296px;
+                        height: 44px;
+                        radius: 14px;
+                        label: "切回原厂系统";
+                        tapped => { root.confirm = 0; }
+                    }
+                    GlassButton {
+                        x: 12px;
+                        y: 650px;
+                        width: 142px;
+                        height: 44px;
+                        radius: 14px;
+                        label: "重启";
+                        tapped => { root.confirm = 1; }
+                    }
+                    GlassButton {
+                        x: 166px;
+                        y: 650px;
+                        width: 142px;
+                        height: 44px;
+                        radius: 14px;
+                        danger: true;
+                        label: "关机";
+                        tapped => { root.confirm = 2; }
+                    }
+                }
+            }
+
+            // Minimal 3-dot pagination indicator (y = 452..474, clickable!)
+            Rectangle {
+                x: 112px;
+                y: 450px;
+                width: 96px;
+                height: 26px;
+                background: transparent;
+
+                for i in 3: Rectangle {
+                    x: i * 32px;
+                    y: 0px;
+                    width: 32px;
+                    height: 26px;
+                    background: transparent;
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: 10px;
+                        width: root.tab == i ? 18px : 5px;
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: root.tab == i ? Palette.white : #ffffff48;
+                    }
+                    TouchArea {
+                        clicked => { root.tab = i; }
+                    }
+                }
+            }
+        }
+
+        // ============================================================
+        // SUBPAGES (subpage > 0): Calm dark #0b111d full-screen stack
+        // ============================================================
+        if root.subpage > 0: Rectangle {
+            width: 320px;
+            height: 480px;
+            background: Palette.sub-bg;
+
+            // --------------------------------------------------------
+            // Subpage 1: 扫码连网 (Real scannable Wi-Fi QR)
+            // --------------------------------------------------------
+            if root.subpage == 1: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "扫码连网";
+                    back => { root.go-back(); }
+                }
+
+                // Pure white rounded card holding 196x196 integer-scaled QR code
+                Rectangle {
+                    x: 48px;
+                    y: 58px;
+                    width: 224px;
+                    height: 224px;
+                    border-radius: 20px;
+                    background: #ffffff;
+
+                    Image {
+                        x: 14px;
+                        y: 14px;
+                        width: 196px;
+                        height: 196px;
+                        source: root.wifi-qr;
                     }
                 }
 
-                GlassCard {
-                    x: 12px;
-                    y: 234px;
-                    width: 296px;
-                    height: 70px;
-                    radius: 16px;
-                    Caption { x: 12px; y: 7px; text: "息屏时间"; }
-                    for sec[i] in [15, 30, 60, 0]: GlassButton {
-                        x: 10px + i * 70px;
-                        y: 26px;
-                        width: 66px;
+                SubCard {
+                    x: 14px;
+                    y: 294px;
+                    width: 292px;
+                    height: 116px;
+
+                    KvRow {
+                        y: 2px;
+                        width: 292px;
                         height: 36px;
-                        radius: 12px;
-                        label: sec == 0 ? "常亮" : sec + "秒";
-                        selected: root.timeout == sec;
-                        tapped => { root.action(Action.timeout, sec); }
+                        key: "热点名称";
+                        value: root.qr-ssid;
+                    }
+                    KvRow {
+                        y: 38px;
+                        width: 292px;
+                        height: 36px;
+                        key: "频段带宽";
+                        value: root.qr-band-info;
+                    }
+                    KvRow {
+                        y: 74px;
+                        width: 292px;
+                        height: 36px;
+                        key: "连接密码";
+                        show-divider: false;
+                        value-color: root.qr-pass-revealed ? Palette.accent : Palette.white;
+                        value: !root.qr-has-pass ? "开放网络（无密码）" :
+                            root.qr-pass-revealed ? root.qr-passphrase : "••••••••";
                     }
                 }
 
-                GlassButton {
-                    x: 12px;
-                    y: 314px;
-                    width: 296px;
+                if root.qr-has-pass: GlassButton {
+                    x: 14px;
+                    y: 422px;
+                    width: 292px;
                     height: 44px;
                     radius: 14px;
-                    label: "切回原厂系统";
-                    tapped => { root.confirm = 0; }
+                    dark-surface: true;
+                    selected: root.qr-pass-revealed;
+                    label: root.qr-pass-revealed ?
+                        ("隐藏密码 (" + root.qr-pass-countdown + "秒)") :
+                        "显示密码（15秒）";
+                    tapped => { root.action(Action.toggle-qr-pass, 0); }
                 }
-                GlassButton {
-                    x: 12px;
-                    y: 366px;
-                    width: 143px;
-                    height: 44px;
-                    radius: 14px;
-                    label: "重启";
-                    tapped => { root.confirm = 1; }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 2: 供电与电池 (1:1 uploaded_media_1.jpg)
+            // --------------------------------------------------------
+            if root.subpage == 2: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "供电与电池";
+                    back => { root.go-back(); }
                 }
-                GlassButton {
-                    x: 165px;
-                    y: 366px;
-                    width: 143px;
-                    height: 44px;
+
+                Flickable {
+                    x: 0px;
+                    y: 48px;
+                    width: 320px;
+                    height: 432px;
+                    viewport-width: self.width;
+                    viewport-height: 520px;
+
+                    // Card 1: Big battery % + status + current/voltage/power
+                    SubCard {
+                        x: 14px;
+                        y: 6px;
+                        width: 292px;
+                        height: 126px;
+
+                        Text {
+                            x: 18px;
+                            y: 10px;
+                            width: 176px;
+                            height: 50px;
+                            font-size: 36px;
+                            vertical-alignment: center;
+                            color: Palette.white;
+                            text: root.battery;
+                        }
+                        StatusPill {
+                            x: 204px;
+                            y: 18px;
+                            width: 74px;
+                            label: "SOH " + root.battery-soh;
+                            tint: Palette.accent;
+                        }
+                        Rectangle {
+                            x: 18px;
+                            y: 72px;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.charge == 2 ? Palette.warn : Palette.good;
+                        }
+                        Label {
+                            x: 32px;
+                            y: 65px;
+                            width: 244px;
+                            height: 22px;
+                            font-size: 16px;
+                            color: Palette.white;
+                            text: root.power-status-detail;
+                        }
+                        Caption {
+                            x: 18px;
+                            y: 96px;
+                            width: 256px;
+                            color: Palette.muted;
+                            text: root.power-elec-line;
+                        }
+                    }
+
+                    // Card 2: Three-zone thermal card
+                    SubCard {
+                        x: 14px;
+                        y: 144px;
+                        width: 292px;
+                        height: 76px;
+
+                        Label {
+                            x: 18px;
+                            y: 14px;
+                            width: 256px;
+                            height: 22px;
+                            font-size: 14px;
+                            color: Palette.white;
+                            text: root.thermal-detail;
+                        }
+                        Caption {
+                            x: 18px;
+                            y: 44px;
+                            width: 256px;
+                            color: root.thermal-throttled ? Palette.warn : Palette.muted;
+                            text: root.thermal-status;
+                        }
+                    }
+
+                    // Card 3: 80% 旁路直供 switch card
+                    SubCard {
+                        x: 14px;
+                        y: 232px;
+                        width: 292px;
+                        height: 98px;
+                        fill: root.charge == 1 ? #152524 : Palette.sub-card;
+                        rim: root.charge == 1 ? Palette.toggle-on.with-alpha(0.55) : Palette.sub-rim;
+
+                        Label {
+                            x: 18px;
+                            y: 16px;
+                            width: 200px;
+                            height: 22px;
+                            font-size: 16px;
+                            text: "80% 旁路直供";
+                        }
+                        ToggleSwitch {
+                            x: 228px;
+                            y: 14px;
+                            checked: root.charge == 1;
+                            toggled => { root.action(Action.charge, root.charge == 1 ? 0 : 1); }
+                        }
+                        Caption {
+                            x: 18px;
+                            y: 48px;
+                            width: 256px;
+                            color: Palette.muted;
+                            text: "充至 80% 后切 0mA 硬件旁路直供";
+                        }
+                        Caption {
+                            x: 18px;
+                            y: 68px;
+                            width: 256px;
+                            color: Palette.muted;
+                            text: "低于 79% 恢复充电，关闭恢复满充";
+                        }
+                    }
+
+                    // Card 4: 0mA 全程旁路 switch card
+                    SubCard {
+                        x: 14px;
+                        y: 342px;
+                        width: 292px;
+                        height: 98px;
+                        fill: root.charge == 2 ? #242119 : Palette.sub-card;
+                        rim: root.charge == 2 ? Palette.warn.with-alpha(0.55) : Palette.sub-rim;
+
+                        Label {
+                            x: 18px;
+                            y: 16px;
+                            width: 200px;
+                            height: 22px;
+                            font-size: 16px;
+                            text: "0mA 全程旁路";
+                        }
+                        ToggleSwitch {
+                            x: 228px;
+                            y: 14px;
+                            checked: root.charge == 2;
+                            active-color: Palette.warn;
+                            toggled => { root.action(Action.charge, root.charge == 2 ? 0 : 2); }
+                        }
+                        Caption {
+                            x: 18px;
+                            y: 48px;
+                            width: 256px;
+                            color: Palette.muted;
+                            text: "当前电量立即停充，由 USB 直供整机";
+                        }
+                        Caption {
+                            x: 18px;
+                            y: 68px;
+                            width: 256px;
+                            color: Palette.muted;
+                            text: "电量低于 15% 自动保护恢复充电";
+                        }
+                    }
+
+                    // Card 5: Normal Full Charge card
+                    SubCard {
+                        x: 14px;
+                        y: 452px;
+                        width: 292px;
+                        height: 54px;
+                        pressed: full-charge-area.pressed;
+
+                        Label {
+                            x: 18px;
+                            y: 16px;
+                            width: 170px;
+                            height: 22px;
+                            font-size: 14px;
+                            text: "正常满充（100%）";
+                        }
+                        StatusPill {
+                            x: 204px;
+                            y: 16px;
+                            width: 74px;
+                            label: root.charge == 0 ? "当前生效" : "切换";
+                            tint: root.charge == 0 ? Palette.good : Palette.accent;
+                        }
+                        full-charge-area := TouchArea {
+                            clicked => { root.action(Action.charge, 0); }
+                        }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 3: 已连设备与黑名单
+            // --------------------------------------------------------
+            if root.subpage == 3: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "已连设备";
+                    back => { root.go-back(); }
+                }
+
+                // Summary bar
+                SubCard {
+                    x: 14px;
+                    y: 54px;
+                    width: 292px;
+                    height: 36px;
                     radius: 14px;
-                    danger: true;
-                    label: "关机";
-                    tapped => { root.confirm = 2; }
+
+                    Caption {
+                        x: 16px;
+                        y: 10px;
+                        width: 120px;
+                        color: Palette.white;
+                        text: "在线 " + root.wifi-clients.length + " 台";
+                    }
+                    Caption {
+                        x: 150px;
+                        y: 10px;
+                        width: 126px;
+                        horizontal-alignment: right;
+                        color: root.wifi-blacklist.length > 0 ? Palette.bad : Palette.muted;
+                        text: "黑名单 " + root.wifi-blacklist.length + " 台";
+                    }
+                }
+
+                Flickable {
+                    x: 0px;
+                    y: 98px;
+                    width: 320px;
+                    height: 376px;
+                    viewport-width: self.width;
+                    viewport-height: max(376px,
+                        28px + max(1, root.wifi-clients.length) * 82px +
+                        (root.wifi-blacklist.length > 0 ? (34px + root.wifi-blacklist.length * 58px) : 0px) + 16px);
+
+                    Caption { x: 18px; y: 2px; text: "已连设备"; }
+
+                    if root.wifi-clients.length == 0: SubCard {
+                        x: 14px;
+                        y: 24px;
+                        width: 292px;
+                        height: 64px;
+                        Label {
+                            width: parent.width;
+                            height: parent.height;
+                            horizontal-alignment: center;
+                            font-size: 14px;
+                            color: Palette.muted;
+                            text: "暂无已连设备";
+                        }
+                    }
+
+                    for item[i] in root.wifi-clients: SubCard {
+                        x: 14px;
+                        y: 24px + i * 82px;
+                        width: 292px;
+                        height: 74px;
+                        radius: 16px;
+
+                        Label {
+                            x: 14px;
+                            y: 9px;
+                            width: 196px;
+                            height: 20px;
+                            font-size: 14px;
+                            text: item.name;
+                        }
+                        Caption {
+                            x: 14px;
+                            y: 32px;
+                            width: 196px;
+                            color: Palette.muted;
+                            text: item.ip + " · " + item.rssi;
+                        }
+                        Caption {
+                            x: 14px;
+                            y: 50px;
+                            width: 196px;
+                            color: Palette.accent;
+                            text: item.masked-mac + " · " + item.duration;
+                        }
+                        GlassButton {
+                            x: 218px;
+                            y: 20px;
+                            width: 62px;
+                            height: 34px;
+                            radius: 11px;
+                            danger: true;
+                            label: "拉黑";
+                            tapped => {
+                                root.block-confirm-name = item.name;
+                                root.block-confirm-mac = item.masked-mac;
+                                root.block-confirm-index = i;
+                            }
+                        }
+                    }
+
+                    if root.wifi-blacklist.length > 0: Rectangle {
+                        x: 0px;
+                        y: 24px + max(1, root.wifi-clients.length) * 82px + 8px;
+                        width: 320px;
+                        height: 26px + root.wifi-blacklist.length * 58px;
+                        background: transparent;
+
+                        Caption { x: 18px; y: 0px; color: Palette.bad; text: "已拉黑设备"; }
+                        for mac[i] in root.wifi-blacklist: SubCard {
+                            x: 14px;
+                            y: 22px + i * 58px;
+                            width: 292px;
+                            height: 50px;
+                            radius: 14px;
+
+                            Label {
+                                x: 14px;
+                                y: 0px;
+                                width: 196px;
+                                height: 50px;
+                                font-size: 12px;
+                                text: mac;
+                            }
+                            GlassButton {
+                                x: 218px;
+                                y: 8px;
+                                width: 62px;
+                                height: 34px;
+                                radius: 11px;
+                                dark-surface: true;
+                                label: "解封";
+                                tapped => { root.action(Action.unblock-client, i); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 4: 流量账本 (Historical total + 30-day curve)
+            // --------------------------------------------------------
+            if root.subpage == 4: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "流量账本";
+                    right-label: "刷新";
+                    back => { root.go-back(); }
+                    action-tapped => { root.action(Action.refresh-traffic, 0); }
+                }
+
+                Flickable {
+                    x: 0px;
+                    y: 48px;
+                    width: 320px;
+                    height: 432px;
+                    viewport-width: self.width;
+                    viewport-height: max(432px, 316px + max(1, root.daily-traffic.length) * 54px + 12px);
+
+                    // Card 1: Total cumulative usage
+                    SubCard {
+                        x: 14px;
+                        y: 6px;
+                        width: 292px;
+                        height: 108px;
+
+                        Caption { x: 16px; y: 10px; text: "历史累计流量"; }
+                        Text {
+                            x: 16px;
+                            y: 26px;
+                            width: 260px;
+                            height: 50px;
+                            font-size: 36px;
+                            vertical-alignment: center;
+                            color: Palette.white;
+                            text: root.total;
+                        }
+                        Caption {
+                            x: 16px;
+                            y: 82px;
+                            width: 168px;
+                            color: Palette.muted;
+                            text: "↓ " + root.traffic-rx-total + " · ↑ " + root.traffic-tx-total;
+                        }
+                        Caption {
+                            x: 186px;
+                            y: 82px;
+                            width: 90px;
+                            horizontal-alignment: right;
+                            color: Palette.accent;
+                            text: "今日 " + root.traffic-today;
+                        }
+                    }
+
+                    // Card 2: 30-day usage trend curve (272x96)
+                    SubCard {
+                        x: 14px;
+                        y: 126px;
+                        width: 292px;
+                        height: 152px;
+
+                        Caption { x: 16px; y: 10px; text: "历史用量曲线（近 30 天）"; }
+                        Caption {
+                            x: 184px;
+                            y: 10px;
+                            width: 92px;
+                            horizontal-alignment: right;
+                            color: Palette.accent;
+                            text: "峰值 " + root.traffic-peak;
+                        }
+                        Image {
+                            x: 10px;
+                            y: 32px;
+                            width: 272px;
+                            height: 96px;
+                            source: root.traffic-chart;
+                        }
+                        Caption {
+                            x: 14px;
+                            y: 130px;
+                            width: 120px;
+                            color: Palette.muted;
+                            text: root.traffic-date-start;
+                        }
+                        Caption {
+                            x: 158px;
+                            y: 130px;
+                            width: 120px;
+                            horizontal-alignment: right;
+                            color: Palette.muted;
+                            text: root.traffic-date-end;
+                        }
+                    }
+
+                    // Daily breakdown list
+                    Caption { x: 18px; y: 290px; text: "每日明细"; }
+                    if root.daily-traffic.length == 0: SubCard {
+                        x: 14px;
+                        y: 312px;
+                        width: 292px;
+                        height: 54px;
+                        Label {
+                            width: parent.width;
+                            height: parent.height;
+                            horizontal-alignment: center;
+                            font-size: 14px;
+                            color: Palette.muted;
+                            text: "暂无每日统计记录";
+                        }
+                    }
+
+                    for row[i] in root.daily-traffic: SubCard {
+                        x: 14px;
+                        y: 312px + i * 54px;
+                        width: 292px;
+                        height: 48px;
+                        radius: 14px;
+
+                        Label {
+                            x: 14px;
+                            y: 0px;
+                            width: 84px;
+                            height: 48px;
+                            font-size: 12px;
+                            color: Palette.dim;
+                            text: row.date;
+                        }
+                        Label {
+                            x: 100px;
+                            y: 5px;
+                            width: 178px;
+                            height: 20px;
+                            font-size: 14px;
+                            horizontal-alignment: right;
+                            text: row.total;
+                        }
+                        Caption {
+                            x: 100px;
+                            y: 26px;
+                            width: 178px;
+                            horizontal-alignment: right;
+                            color: Palette.muted;
+                            text: row.detail;
+                        }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 5: Wi-Fi 设置
+            // --------------------------------------------------------
+            if root.subpage == 5: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "Wi-Fi 设置";
+                    back => { root.go-back(); }
+                }
+
+                Flickable {
+                    x: 0px;
+                    y: 48px;
+                    width: 320px;
+                    height: 432px;
+                    viewport-width: self.width;
+                    viewport-height: 454px;
+
+                    // Master switch
+                    SubCard {
+                        x: 14px;
+                        y: 6px;
+                        width: 292px;
+                        height: 56px;
+
+                        Label {
+                            x: 16px;
+                            y: 0px;
+                            width: 196px;
+                            height: 56px;
+                            font-size: 16px;
+                            text: "Wi-Fi 热点开关";
+                        }
+                        ToggleSwitch {
+                            x: 228px;
+                            y: 14px;
+                            checked: root.wifi;
+                            toggled => { root.action(Action.wifi, root.wifi ? 0 : 1); }
+                        }
+                    }
+
+                    // Hotspot summary
+                    SubCard {
+                        x: 14px;
+                        y: 72px;
+                        width: 292px;
+                        height: 112px;
+
+                        KvRow { y: 0px; width: 292px; height: 37px; key: "热点名称"; value: root.wifi-ssid; }
+                        KvRow {
+                            y: 37px;
+                            width: 292px;
+                            height: 37px;
+                            key: "射频参数";
+                            value: root.wifi-band-label + " · CH " + root.wifi-channel + " · " + root.wifi-bw-mhz + "MHz";
+                        }
+                        KvRow {
+                            y: 74px;
+                            width: 292px;
+                            height: 37px;
+                            key: "在线终端";
+                            show-divider: false;
+                            value: root.wifi-client-count + " 台设备";
+                        }
+                    }
+
+                    // Bandwidth switcher
+                    SubCard {
+                        x: 14px;
+                        y: 194px;
+                        width: 292px;
+                        height: 74px;
+                        Caption { x: 16px; y: 8px; text: "信道带宽"; }
+                        for bw[i] in [40, 80, 160]: GlassButton {
+                            x: 10px + i * 92px;
+                            y: 28px;
+                            width: 86px;
+                            height: 36px;
+                            radius: 12px;
+                            dark-surface: true;
+                            white-selected: true;
+                            selected: root.wifi-bw-mhz == bw;
+                            label: bw + "MHz";
+                            tapped => { root.action(Action.wifi-bandwidth, bw); }
+                        }
+                    }
+
+                    // 5G channel switcher
+                    SubCard {
+                        x: 14px;
+                        y: 278px;
+                        width: 292px;
+                        height: 74px;
+                        Caption { x: 16px; y: 8px; text: "5G 常用信道"; }
+                        for ch[i] in [36, 44, 149, 157]: GlassButton {
+                            x: 10px + i * 69px;
+                            y: 28px;
+                            width: 65px;
+                            height: 36px;
+                            radius: 12px;
+                            dark-surface: true;
+                            white-selected: true;
+                            selected: root.wifi-channel == ch;
+                            label: "" + ch;
+                            tapped => { root.action(Action.wifi-channel, ch); }
+                        }
+                    }
+
+                    // Quick links
+                    SubCard {
+                        x: 14px;
+                        y: 362px;
+                        width: 292px;
+                        height: 92px;
+
+                        NavRow {
+                            y: 0px;
+                            width: 292px;
+                            height: 46px;
+                            label: "扫码连网";
+                            value: "二维码";
+                            show-divider: true;
+                            tapped => { root.open-page(1, 5); }
+                        }
+                        NavRow {
+                            y: 46px;
+                            width: 292px;
+                            height: 46px;
+                            label: "已连设备与黑名单";
+                            value: root.wifi-client-count + " 台";
+                            show-divider: false;
+                            tapped => { root.open-page(3, 5); }
+                        }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 6: 稳网诊断 (1:1 uploaded_media_2.jpg)
+            // --------------------------------------------------------
+            if root.subpage == 6: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "稳网诊断";
+                    back => { root.go-back(); }
+                }
+
+                Flickable {
+                    x: 0px;
+                    y: 48px;
+                    width: 320px;
+                    height: 432px;
+                    viewport-width: self.width;
+                    viewport-height: root.bands-expanded ? 548px : 494px;
+
+                    // 3-node link topology: 终端 ─── 热点 ─── 基站/公网
+                    SubCard {
+                        x: 14px;
+                        y: 6px;
+                        width: 292px;
+                        height: 66px;
+
+                        // Connecting lines
+                        Rectangle {
+                            x: 60px;
+                            y: 22px;
+                            width: 74px;
+                            height: 2px;
+                            background: root.wifi && root.online ? Palette.good.with-alpha(0.75) : Palette.divider;
+                        }
+                        Rectangle {
+                            x: 158px;
+                            y: 22px;
+                            width: 74px;
+                            height: 2px;
+                            background: root.online && root.wan-connected ? Palette.good.with-alpha(0.75) : Palette.bad.with-alpha(0.55);
+                        }
+
+                        // Node 1: 终端
+                        Rectangle {
+                            x: 42px;
+                            y: 16px;
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: root.wifi && root.wifi-client-count > 0 ? Palette.good :
+                                root.wifi ? Palette.accent : Palette.muted;
+                        }
+                        Caption {
+                            x: 16px;
+                            y: 38px;
+                            width: 66px;
+                            horizontal-alignment: center;
+                            color: Palette.white;
+                            text: "终端";
+                        }
+
+                        // Node 2: 热点
+                        Rectangle {
+                            x: 139px;
+                            y: 16px;
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: root.online ? Palette.good : Palette.warn;
+                        }
+                        Caption {
+                            x: 113px;
+                            y: 38px;
+                            width: 66px;
+                            horizontal-alignment: center;
+                            color: Palette.white;
+                            text: "热点";
+                        }
+
+                        // Node 3: 基站/公网
+                        Rectangle {
+                            x: 236px;
+                            y: 16px;
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: !root.online ? Palette.warn :
+                                root.wan-connected ? Palette.good : Palette.bad;
+                        }
+                        Caption {
+                            x: 204px;
+                            y: 38px;
+                            width: 78px;
+                            horizontal-alignment: center;
+                            color: Palette.white;
+                            text: "基站/公网";
+                        }
+                    }
+
+                    // Cellular summary card -> Subpage 7 蜂窝详情
+                    SubCard {
+                        x: 14px;
+                        y: 82px;
+                        width: 292px;
+                        height: 104px;
+                        pressed: cell-summary-area.pressed;
+
+                        Label {
+                            x: 16px;
+                            y: 12px;
+                            width: 242px;
+                            height: 22px;
+                            font-size: 14px;
+                            color: Palette.white;
+                            text: root.diag-cell-title;
+                        }
+                        Image {
+                            x: 266px;
+                            y: 16px;
+                            width: 11px;
+                            height: 12px;
+                            source: @image-url("icons/chevron-right.svg");
+                            colorize: Palette.muted;
+                        }
+                        Caption {
+                            x: 16px;
+                            y: 42px;
+                            width: 260px;
+                            color: Palette.dim;
+                            text: root.diag-signal-line;
+                        }
+                        Caption {
+                            x: 16px;
+                            y: 64px;
+                            width: 260px;
+                            color: Palette.muted;
+                            text: root.diag-meta-line;
+                        }
+                        Caption {
+                            x: 16px;
+                            y: 82px;
+                            width: 260px;
+                            color: Palette.accent;
+                            text: "点击查看蜂窝与载波详情";
+                        }
+                        cell-summary-area := TouchArea {
+                            clicked => { root.open-page(7, 6); }
+                        }
+                    }
+
+                    // One-tap redial
+                    PrimaryPill {
+                        x: 14px;
+                        y: 196px;
+                        width: 292px;
+                        height: 44px;
+                        compact: true;
+                        label: "一键重拨 5G";
+                        tapped => { root.action(Action.redial, 0); }
+                    }
+
+                    // 3-state RAT mode capsules (frosted white active like uploaded_media_2.jpg)
+                    GlassButton {
+                        x: 14px;
+                        y: 250px;
+                        width: 96px;
+                        height: 42px;
+                        radius: 14px;
+                        dark-surface: true;
+                        white-selected: true;
+                        selected: root.network == 0 || root.network == 1;
+                        label: "5G/4G 自动";
+                        tapped => { root.action(Action.network, 0); }
+                    }
+                    GlassButton {
+                        x: 118px;
+                        y: 250px;
+                        width: 90px;
+                        height: 42px;
+                        radius: 14px;
+                        dark-surface: true;
+                        white-selected: true;
+                        selected: root.network == 2;
+                        label: "仅 5G";
+                        tapped => { root.action(Action.network, 2); }
+                    }
+                    GlassButton {
+                        x: 216px;
+                        y: 250px;
+                        width: 90px;
+                        height: 42px;
+                        radius: 14px;
+                        dark-surface: true;
+                        white-selected: true;
+                        selected: root.network == 3;
+                        label: "仅 4G";
+                        tapped => { root.action(Action.network, 3); }
+                    }
+
+                    // Custom band lock expandable card
+                    SubCard {
+                        x: 14px;
+                        y: 302px;
+                        width: 292px;
+                        height: root.bands-expanded ? 102px : 48px;
+                        radius: 16px;
+
+                        NavRow {
+                            y: 0px;
+                            width: 292px;
+                            height: 48px;
+                            label: "自定义锁频";
+                            value: root.bands-label;
+                            show-divider: root.bands-expanded;
+                            tapped => { root.bands-expanded = !root.bands-expanded; }
+                        }
+                        if root.bands-expanded: Rectangle {
+                            x: 0px;
+                            y: 52px;
+                            width: 292px;
+                            height: 44px;
+                            background: transparent;
+                            for name[i] in ["全部频段", "n78+n41", "避开 n1"]: GlassButton {
+                                x: 10px + i * 92px;
+                                y: 4px;
+                                width: 86px;
+                                height: 34px;
+                                radius: 11px;
+                                dark-surface: true;
+                                white-selected: true;
+                                selected: root.bands == i;
+                                label: name;
+                                tapped => { root.action(Action.bands, i); }
+                            }
+                        }
+                    }
+
+                    // APN & Roaming card
+                    SubCard {
+                        x: 14px;
+                        y: root.bands-expanded ? 414px : 360px;
+                        width: 292px;
+                        height: 92px;
+                        radius: 16px;
+
+                        NavRow {
+                            y: 0px;
+                            width: 292px;
+                            height: 46px;
+                            label: "运营商与拨号 (APN)";
+                            value: root.apn-label;
+                            show-divider: true;
+                            tapped => { root.apn-picker = true; }
+                        }
+                        Rectangle {
+                            x: 0px;
+                            y: 46px;
+                            width: 292px;
+                            height: 46px;
+                            background: transparent;
+                            Label {
+                                x: 16px;
+                                y: 0px;
+                                width: 196px;
+                                height: 46px;
+                                font-size: 14px;
+                                text: "数据漫游开关";
+                            }
+                            ToggleSwitch {
+                                x: 228px;
+                                y: 9px;
+                                checked: root.roaming-enabled;
+                                toggled => { root.action(Action.roaming, root.roaming-enabled ? 0 : 1); }
+                            }
+                        }
+                    }
+
+                    // Bottom action buttons: Unlock bands (+ Switch SIM only if Slot 2 exists)
+                    GlassButton {
+                        x: 14px;
+                        y: root.bands-expanded ? 514px : 460px;
+                        width: root.has-slot2 ? 142px : 292px;
+                        height: 44px;
+                        radius: 14px;
+                        dark-surface: true;
+                        label: "解除频点锁定";
+                        tapped => { root.action(Action.bands, 0); }
+                    }
+                    if root.has-slot2: GlassButton {
+                        x: 164px;
+                        y: root.bands-expanded ? 514px : 460px;
+                        width: 142px;
+                        height: 44px;
+                        radius: 14px;
+                        dark-surface: true;
+                        label: root.slot == 2 ? "切至 SIM1" : "切至 SIM2";
+                        tapped => { root.action(Action.slot, root.slot == 2 ? 1 : 2); }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 7: 蜂窝详情 (1:1 uploaded_media_3.jpg)
+            // --------------------------------------------------------
+            if root.subpage == 7: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "蜂窝详情";
+                    back => { root.go-back(); }
+                }
+
+                Flickable {
+                    x: 0px;
+                    y: 48px;
+                    width: 320px;
+                    height: 432px;
+                    viewport-width: self.width;
+                    viewport-height: 586px;
+
+                    // Card 1: RAT / Band / CA Badge / Operator / PLMN
+                    SubCard {
+                        x: 14px;
+                        y: 6px;
+                        width: 292px;
+                        height: 98px;
+
+                        Rectangle {
+                            x: 16px;
+                            y: 20px;
+                            width: 9px;
+                            height: 9px;
+                            border-radius: 4.5px;
+                            background: root.wan-connected ? Palette.good : Palette.warn;
+                        }
+                        Label {
+                            x: 32px;
+                            y: 13px;
+                            width: root.cell-ca-badge == "" ? 244px : 196px;
+                            height: 22px;
+                            font-size: 14px;
+                            text: root.cell-header;
+                        }
+                        if root.cell-ca-badge != "": StatusPill {
+                            x: 232px;
+                            y: 13px;
+                            width: 46px;
+                            label: root.cell-ca-badge;
+                            tint: Palette.accent;
+                        }
+                        Caption {
+                            x: 16px;
+                            y: 44px;
+                            width: 260px;
+                            color: Palette.dim;
+                            text: root.cell-operator-line;
+                        }
+                        Caption {
+                            x: 16px;
+                            y: 68px;
+                            width: 260px;
+                            color: Palette.muted;
+                            text: root.cell-sim-line;
+                        }
+                    }
+
+                    // Card 2: 2x2 Signal Matrix (RSRP / RSRQ / SINR / RSSI)
+                    SubCard {
+                        x: 14px;
+                        y: 114px;
+                        width: 292px;
+                        height: 120px;
+
+                        // Cross hairlines
+                        Rectangle { x: 146px; y: 12px; width: 1px; height: 96px; background: Palette.divider; }
+                        Rectangle { x: 14px; y: 60px; width: 264px; height: 1px; background: Palette.divider; }
+
+                        // Top-left: RSRP
+                        Rectangle {
+                            x: 16px;
+                            y: 15px;
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: root.signal-bars >= 3 ? Palette.good :
+                                root.signal-bars >= 2 ? Palette.warn : Palette.muted;
+                        }
+                        Caption { x: 28px; y: 10px; width: 104px; color: Palette.muted; text: "RSRP"; }
+                        Label { x: 16px; y: 30px; width: 120px; height: 22px; font-size: 16px; text: root.rsrp; }
+
+                        // Top-right: RSRQ
+                        Caption { x: 160px; y: 10px; width: 116px; color: Palette.muted; text: "RSRQ"; }
+                        Label { x: 160px; y: 30px; width: 118px; height: 22px; font-size: 16px; text: root.rsrq; }
+
+                        // Bottom-left: SINR
+                        Caption { x: 16px; y: 69px; width: 116px; color: Palette.muted; text: "SINR"; }
+                        Label { x: 16px; y: 89px; width: 120px; height: 22px; font-size: 16px; text: root.sinr; }
+
+                        // Bottom-right: RSSI
+                        Caption { x: 160px; y: 69px; width: 116px; color: Palette.muted; text: "RSSI"; }
+                        Label { x: 160px; y: 89px; width: 118px; height: 22px; font-size: 16px; text: root.rssi; }
+                    }
+
+                    // Section label + Cell & Network Parameter Table
+                    Caption { x: 18px; y: 244px; text: "小区与网络参数"; }
+                    SubCard {
+                        x: 14px;
+                        y: 266px;
+                        width: 292px;
+                        height: 308px;
+
+                        KvRow { y: 2px; width: 292px; key: "蜂窝频段"; value: root.cell-band-detail; }
+                        KvRow { y: 40px; width: 292px; key: "NR PCI"; value: root.cell-pci; }
+                        KvRow { y: 78px; width: 292px; key: "NR-ARFCN"; value: root.cell-arfcn; }
+                        KvRow { y: 116px; width: 292px; key: "小区 ID"; value: root.cell-id; }
+                        KvRow { y: 154px; width: 292px; key: "TAC"; value: root.cell-tac; }
+                        KvRow { y: 192px; width: 292px; key: "CA 状态"; value: root.cell-ca-detail; }
+                        KvRow { y: 230px; width: 292px; key: "WAN IPv4"; value: root.wan-v4; }
+                        KvRow { y: 268px; width: 292px; key: "WAN IPv6"; show-divider: false; value: root.wan-v6; }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 8: 短信与 SIM
+            // --------------------------------------------------------
+            if root.subpage == 8: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: root.has-esim || root.has-slot2 ? "SIM 与短信" : "短信收件箱";
+                    right-label: "刷新";
+                    back => { root.go-back(); }
+                    action-tapped => {
+                        root.action(root.has-esim && root.sim-subtab == 1 ? Action.refresh : Action.refresh-sms, 0);
+                    }
+                }
+
+                if root.has-slot2: Rectangle {
+                    x: 0px;
+                    y: 56px;
+                    width: 320px;
+                    height: 40px;
+                    background: transparent;
+                    for name[i] in ["卡槽 1 外置", "卡槽 2 内置"]: GlassButton {
+                        x: 14px + i * 150px;
+                        y: 0px;
+                        width: 142px;
+                        height: 38px;
+                        radius: 14px;
+                        dark-surface: true;
+                        white-selected: true;
+                        label: name;
+                        selected: root.slot == i + 1;
+                        tapped => { root.action(Action.slot, i + 1); }
+                    }
+                }
+
+                if !root.has-esim: SubCard {
+                    x: 14px;
+                    y: root.sms-top;
+                    width: 292px;
+                    height: 38px;
+                    radius: 14px;
+                    Label {
+                        x: 14px;
+                        y: 0px;
+                        width: 264px;
+                        height: 38px;
+                        font-size: 14px;
+                        color: Palette.accent;
+                        text: root.sim-summary;
+                    }
+                }
+                if root.has-esim: GlassButton {
+                    x: 14px;
+                    y: root.sms-top;
+                    width: 142px;
+                    height: 38px;
+                    radius: 14px;
+                    dark-surface: true;
+                    white-selected: true;
+                    label: "短信 (" + root.sms-list.length + ")";
+                    selected: root.sim-subtab == 0;
+                    tapped => { root.sim-subtab = 0; }
+                }
+                if root.has-esim: GlassButton {
+                    x: 164px;
+                    y: root.sms-top;
+                    width: 142px;
+                    height: 38px;
+                    radius: 14px;
+                    dark-surface: true;
+                    white-selected: true;
+                    label: "eSIM (" + root.profiles.length + ")";
+                    selected: root.sim-subtab == 1;
+                    tapped => { root.sim-subtab = 1; }
+                }
+
+                if !root.has-esim || root.sim-subtab == 0: Rectangle {
+                    x: 0px;
+                    y: root.sms-body-y;
+                    width: 320px;
+                    height: root.sms-body-h;
+                    background: transparent;
+
+                    if root.sms-list.length == 0: Label {
+                        y: (parent.height - 24px) / 2;
+                        width: parent.width;
+                        horizontal-alignment: center;
+                        color: Palette.muted;
+                        text: "暂无短信";
+                    }
+                    Flickable {
+                        x: 14px;
+                        y: 0px;
+                        width: 292px;
+                        height: parent.height;
+                        viewport-width: self.width;
+                        viewport-height: root.sms-list.length * 76px;
+
+                        for item[i] in root.sms-list: SubCard {
+                            y: i * 76px;
+                            width: 292px;
+                            height: 70px;
+                            radius: 16px;
+                            pressed: sms-area.pressed;
+
+                            Label {
+                                x: 14px;
+                                y: 7px;
+                                width: 178px;
+                                height: 20px;
+                                font-size: 14px;
+                                color: item.incoming ? Palette.accent : Palette.good;
+                                text: (item.incoming ? "" : "发给 ") + item.number;
+                            }
+                            Caption {
+                                x: 194px;
+                                y: 8px;
+                                width: 84px;
+                                horizontal-alignment: right;
+                                text: item.time;
+                            }
+                            Text {
+                                x: 14px;
+                                y: 29px;
+                                width: 264px;
+                                height: 34px;
+                                font-size: 12px;
+                                color: Palette.white;
+                                text: item.preview;
+                                wrap: word-wrap;
+                                overflow: elide;
+                            }
+                            sms-area := TouchArea {
+                                clicked => { root.sms-open = i; }
+                            }
+                        }
+                    }
+                }
+
+                if root.has-esim && root.sim-subtab == 1: Rectangle {
+                    x: 0px;
+                    y: root.sms-body-y;
+                    width: 320px;
+                    height: root.sms-body-h;
+                    background: transparent;
+
+                    if root.profiles.length == 0: Label {
+                        y: (parent.height - 24px) / 2;
+                        width: parent.width;
+                        horizontal-alignment: center;
+                        color: Palette.muted;
+                        text: "暂无配置";
+                    }
+                    Flickable {
+                        x: 14px;
+                        y: 0px;
+                        width: 292px;
+                        height: parent.height;
+                        viewport-width: self.width;
+                        viewport-height: root.profiles.length * 60px;
+
+                        for item[i] in root.profiles: SubCard {
+                            y: i * 60px;
+                            width: 292px;
+                            height: 54px;
+                            radius: 16px;
+                            Label { x: 14px; y: 6px; width: 174px; text: item.label; }
+                            Caption { x: 14px; y: 29px; text: "ICCID " + item.tail; }
+                            if item.enabled: StatusPill {
+                                x: 198px;
+                                y: 16px;
+                                width: 80px;
+                                label: "已启用";
+                                tint: Palette.good;
+                            }
+                            if !item.enabled: GlassButton {
+                                x: 198px;
+                                y: 8px;
+                                width: 80px;
+                                height: 38px;
+                                radius: 12px;
+                                dark-surface: true;
+                                label: "启用";
+                                tapped => { root.action(Action.enable, i); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 9: 关于本机 (1:1 uploaded_media_4.png)
+            // --------------------------------------------------------
+            if root.subpage == 9: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "关于本机";
+                    back => { root.go-back(); }
+                }
+
+                Flickable {
+                    x: 0px;
+                    y: 48px;
+                    width: 320px;
+                    height: 432px;
+                    viewport-width: self.width;
+                    viewport-height: 360px;
+
+                    SubCard {
+                        x: 14px;
+                        y: 8px;
+                        width: 292px;
+                        height: 164px;
+
+                        Label {
+                            x: 16px;
+                            y: 14px;
+                            width: 196px;
+                            height: 24px;
+                            font-size: 16px;
+                            text: root.id-model + " (U60 Pro)";
+                        }
+                        StatusPill {
+                            x: 218px;
+                            y: 15px;
+                            width: 60px;
+                            label: root.boot-mode;
+                            tint: Palette.good;
+                        }
+                        Rectangle { x: 16px; y: 46px; width: 260px; height: 1px; background: Palette.divider; }
+                        KvRow { y: 48px; width: 292px; key: "系统版本"; value: root.id-os-version; }
+                        KvRow { y: 86px; width: 292px; key: "底包版本"; value: root.id-stock-version; }
+                        KvRow {
+                            y: 124px;
+                            width: 292px;
+                            key: "运行状态";
+                            show-divider: false;
+                            value-color: root.online ? Palette.good : Palette.warn;
+                            value: root.online ? "纯 Rust 服务在线" : "设备服务离线";
+                        }
+                    }
+
+                    // Aligned to uploaded_media_4.png: 3C nameplate & Device Identifiers
+                    SubCard {
+                        x: 14px;
+                        y: 184px;
+                        width: 292px;
+                        height: 112px;
+                        radius: 20px;
+
+                        NavRow {
+                            y: 0px;
+                            width: 292px;
+                            height: 56px;
+                            large-label: true;
+                            label: "3C 认证与电子铭牌";
+                            value: root.id-rated-wh;
+                            show-divider: true;
+                            tapped => { root.open-page(10, 9); }
+                        }
+                        NavRow {
+                            y: 56px;
+                            width: 292px;
+                            height: 56px;
+                            large-label: true;
+                            label: "设备识别码";
+                            value: "只读脱敏";
+                            show-divider: false;
+                            tapped => { root.open-page(11, 9); }
+                        }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 10: 3C 认证与电子铭牌
+            // --------------------------------------------------------
+            if root.subpage == 10: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "3C 电子铭牌";
+                    back => { root.go-back(); }
+                }
+
+                Flickable {
+                    x: 0px;
+                    y: 48px;
+                    width: 320px;
+                    height: 432px;
+                    viewport-width: self.width;
+                    viewport-height: 400px;
+
+                    // Pure white high-contrast electronic nameplate
+                    Rectangle {
+                        x: 14px;
+                        y: 10px;
+                        width: 292px;
+                        height: 162px;
+                        border-radius: 20px;
+                        background: #ffffff;
+
+                        Image {
+                            x: 98px;
+                            y: 18px;
+                            width: 96px;
+                            height: 60px;
+                            source: @image-url("icons/ccc.svg");
+                        }
+                        Label {
+                            x: 16px;
+                            y: 86px;
+                            width: 260px;
+                            height: 22px;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            color: #111827;
+                            text: "中国强制性产品认证";
+                        }
+                        Label {
+                            x: 16px;
+                            y: 112px;
+                            width: 260px;
+                            height: 22px;
+                            font-size: 16px;
+                            horizontal-alignment: center;
+                            color: #0b1020;
+                            text: "型号：" + root.id-model;
+                        }
+                        Caption {
+                            x: 16px;
+                            y: 138px;
+                            width: 260px;
+                            horizontal-alignment: center;
+                            color: #475569;
+                            text: root.id-rated-wh + " · " + root.id-product-name;
+                        }
+                    }
+
+                    SubCard {
+                        x: 14px;
+                        y: 184px;
+                        width: 292px;
+                        height: 194px;
+
+                        KvRow { y: 2px; width: 292px; key: "设备品类"; value: root.id-product-name; }
+                        KvRow { y: 40px; width: 292px; key: "额定能量"; value: root.id-rated-wh; }
+                        KvRow { y: 78px; width: 292px; key: "额定参数"; value: root.id-rated-detail; }
+                        KvRow { y: 116px; width: 292px; key: "典型容量"; value: root.id-typical-capacity; }
+                        KvRow { y: 154px; width: 292px; key: "制造商"; show-divider: false; value: root.id-manufacturer; }
+                    }
+                }
+            }
+
+            // --------------------------------------------------------
+            // Subpage 11: 设备识别码 (15s Reveal / Auto-Mask)
+            // --------------------------------------------------------
+            if root.subpage == 11: Rectangle {
+                width: 320px;
+                height: 480px;
+                background: Palette.sub-bg;
+
+                SubHeader {
+                    title: "设备识别码";
+                    back => { root.go-back(); }
+                }
+
+                Flickable {
+                    x: 0px;
+                    y: 48px;
+                    width: 320px;
+                    height: 432px;
+                    viewport-width: self.width;
+                    viewport-height: 360px;
+
+                    SubCard {
+                        x: 14px;
+                        y: 10px;
+                        width: 292px;
+                        height: 194px;
+
+                        KvRow { y: 2px; width: 292px; key: "IMEI"; value: root.id-imei; }
+                        KvRow { y: 40px; width: 292px; key: "ICCID"; value: root.id-iccid; }
+                        KvRow { y: 78px; width: 292px; key: "Wi-Fi MAC"; value: root.id-wifi-mac; }
+                        KvRow { y: 116px; width: 292px; key: "序列号"; value: root.id-serial; }
+                        KvRow { y: 154px; width: 292px; key: "基带版本"; show-divider: false; value: root.id-modem-fw; }
+                    }
+
+                    if !root.identity-revealed: PrimaryPill {
+                        x: 14px;
+                        y: 218px;
+                        width: 292px;
+                        height: 48px;
+                        compact: true;
+                        label: "显示完整信息（15秒）";
+                        tapped => { root.action(Action.toggle-identity, 1); }
+                    }
+                    if root.identity-revealed: GlassButton {
+                        x: 14px;
+                        y: 218px;
+                        width: 292px;
+                        height: 48px;
+                        radius: 24px;
+                        dark-surface: true;
+                        selected: true;
+                        label: "恢复脱敏隐藏 (" + root.identity-countdown + "秒)";
+                        tapped => { root.action(Action.toggle-identity, 0); }
+                    }
+
+                    Caption {
+                        x: 14px;
+                        y: 278px;
+                        width: 292px;
+                        horizontal-alignment: center;
+                        color: Palette.muted;
+                        text: "离开此页或倒计时结束将自动恢复脱敏";
+                    }
                 }
             }
         }
 
-        // Pagination indicator dots above the floating dock (y = 398)
-        HorizontalLayout {
-            x: 128px;
-            y: 398px;
-            width: 64px;
-            height: 6px;
-            alignment: center;
-            spacing: 6px;
-
-            for i in 4: Rectangle {
-                width: root.tab == i ? 16px : 5px;
-                height: 4px;
-                border-radius: 2px;
-                background: root.tab == i ? Palette.white : #ffffff48;
-            }
-        }
-
-        // Floating Liquid Glass navigation dock (x = 12..308, y = 410..468)
-        GlassCard {
-            x: 12px;
-            y: 410px;
-            width: 296px;
-            height: 58px;
-            radius: 22px;
-            fill: #0c172ab8;
-
-            NavPill {
-                x: 5px;
-                y: 5px;
-                label: "首页";
-                icon: @image-url("icons/home.svg");
-                selected: root.tab == 0;
-                tapped => { root.tab = 0; }
-            }
-            NavPill {
-                x: 77px;
-                y: 5px;
-                label: "快捷";
-                icon: @image-url("icons/quick.svg");
-                selected: root.tab == 1;
-                tapped => { root.tab = 1; }
-            }
-            NavPill {
-                x: 149px;
-                y: 5px;
-                label: root.has-esim || root.has-slot2 ? "卡/短信" : "短信";
-                icon: @image-url("icons/sim.svg");
-                selected: root.tab == 2;
-                tapped => { root.tab = 2; }
-            }
-            NavPill {
-                x: 221px;
-                y: 5px;
-                label: "系统";
-                icon: @image-url("icons/system.svg");
-                selected: root.tab == 3;
-                tapped => { root.tab = 3; }
-            }
-        }
-
-        // Floating glass toast pill
+        // ============================================================
+        // GLOBAL TOAST & MODAL OVERLAYS
+        // ============================================================
         if root.toast != "": GlassCard {
             x: 12px;
             y: 8px;
             width: 296px;
             height: 38px;
             radius: 19px;
-            fill: root.failed ? #4c1a24e8 : #103b2ee8;
-            rim: root.failed ? Palette.bad.with-alpha(0.70) : Palette.good.with-alpha(0.70);
+            fill: root.failed ? #4c1a24ee : #103b2eee;
+            rim: root.failed ? Palette.bad.with-alpha(0.75) : Palette.good.with-alpha(0.75);
 
             Label {
                 x: 12px;
@@ -1138,7 +2873,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Liquid Glass APN picker modal
+        // APN picker modal
         if root.apn-picker: Rectangle {
             width: 320px;
             height: 480px;
@@ -1186,7 +2921,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Liquid Glass SMS full reader modal
+        // Full SMS reader modal
         if root.sms-open >= 0 && root.sms-open < root.sms-list.length: Rectangle {
             width: 320px;
             height: 480px;
@@ -1252,7 +2987,70 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Liquid Glass secondary confirmation modal
+        // Block Wi-Fi client confirmation modal
+        if root.block-confirm-index >= 0: Rectangle {
+            width: 320px;
+            height: 480px;
+            background: #040812c4;
+            TouchArea { clicked => { root.block-confirm-index = -1; } }
+            GlassCard {
+                x: 14px;
+                y: 148px;
+                width: 292px;
+                height: 184px;
+                radius: 20px;
+                fill: Palette.glass-bg-strong;
+                TouchArea {}
+                Label {
+                    y: 16px;
+                    height: 30px;
+                    width: parent.width;
+                    horizontal-alignment: center;
+                    font-size: 22px;
+                    text: "拉黑此设备？";
+                }
+                Label {
+                    y: 52px;
+                    x: 16px;
+                    width: 260px;
+                    height: 20px;
+                    horizontal-alignment: center;
+                    font-size: 14px;
+                    color: Palette.accent;
+                    text: root.block-confirm-name + " (" + root.block-confirm-mac + ")";
+                }
+                Caption {
+                    y: 78px;
+                    width: parent.width;
+                    horizontal-alignment: center;
+                    text: "将立即断开连接并加入黑名单";
+                }
+                GlassButton {
+                    x: 14px;
+                    y: 118px;
+                    width: 127px;
+                    height: 46px;
+                    radius: 14px;
+                    label: "取消";
+                    tapped => { root.block-confirm-index = -1; }
+                }
+                GlassButton {
+                    x: 151px;
+                    y: 118px;
+                    width: 127px;
+                    height: 46px;
+                    radius: 14px;
+                    danger: true;
+                    label: "确认拉黑";
+                    tapped => {
+                        root.action(Action.block-client, root.block-confirm-index);
+                        root.block-confirm-index = -1;
+                    }
+                }
+            }
+        }
+
+        // System power confirmation modal
         if root.confirm >= 0: Rectangle {
             width: 320px;
             height: 480px;

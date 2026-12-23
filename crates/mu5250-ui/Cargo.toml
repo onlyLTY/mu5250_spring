@@ -7,6 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 mu5250-proto.workspace = true
+qrcode = { version = "0.14", default-features = false }
 slint.workspace = true
 
 [build-dependencies]

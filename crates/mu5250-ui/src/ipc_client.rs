@@ -18,6 +18,7 @@ use std::{
 };
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Update {
     Connected(bool),
     Event(IpcEvent),

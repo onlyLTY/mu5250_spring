@@ -1,7 +1,7 @@
 use crate::{Device, Services};
 use anyhow::{ensure, Context, Result};
 use mu5250_proto::{
-    config::{WifiBand, WifiBandwidth, WifiConfig},
+    config::{valid_mac, WifiBand, WifiBandwidth, WifiConfig},
     telemetry::{WifiClient, WifiTelemetry},
     SecretString,
 };
@@ -11,6 +11,7 @@ const INI: &str = "/etc/misc/wifi/WCNSS_qcom_cfg.ini";
 const RAM_INI: &str = "/tmp/mu5250/WCNSS_qcom_cfg.ini";
 const CONF: &str = "/tmp/mu5250/hostapd.conf";
 const CONTROL: &str = "/tmp/mu5250/hostapd";
+const DENY: &str = "/tmp/mu5250/hostapd.deny";
 const WLAN0: &str = "/sys/class/net/wlan0";
 const WLAN_MODULES: [&str; 3] = [
     "/lib/modules/5.15-perf/extra/wlan.ko",
@@ -103,13 +104,24 @@ pub fn stock_status(d: &dyn Device) -> WifiTelemetry {
                 _ => None,
             }
         });
-        let ssid = ssid.or_else(|| {
-            d.read(&format!("/data/vendor/wifi/hostapd-{iface}.conf"))?
+        let vendor = d
+            .read(&format!("/data/vendor/wifi/hostapd-{iface}.conf"))
+            .unwrap_or_default();
+        let option = |key: &str| {
+            vendor
                 .lines()
-                .find_map(|line| line.strip_prefix("ssid="))
+                .find_map(|line| line.strip_prefix(key))
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+        };
+        let ssid = ssid.or_else(|| option("ssid=").map(str::to_owned));
+        let blacklist = option("deny_mac_file=")
+            .and_then(|path| d.read(path.trim()))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_ascii_whitespace().next())
+            .filter(|mac| valid_mac(mac))
+            .map(str::to_ascii_lowercase)
+            .collect();
         let stations = d
             .run("iw", &["dev", iface, "station", "dump"])
             .unwrap_or_default();
@@ -119,6 +131,7 @@ pub fn stock_status(d: &dyn Device) -> WifiTelemetry {
             band: Some(band),
             channel,
             bandwidth,
+            blacklist,
             clients: clients(
                 &stations,
                 &d.read("/tmp/dhcp.leases").unwrap_or_default(),
@@ -129,12 +142,6 @@ pub fn stock_status(d: &dyn Device) -> WifiTelemetry {
     WifiTelemetry::default()
 }
 
-fn valid_mac(m: &str) -> bool {
-    m.len() == 17
-        && m.split(':')
-            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
-        && m != "00:00:00:00:00:00"
-}
 #[derive(Default, Debug)]
 pub struct Factory {
     pub ssid: Option<String>,
@@ -237,6 +244,7 @@ pub fn hostapd(cfg: &WifiConfig, cc: &str) -> Result<String> {
         .expose();
     let ch = cfg.channel;
     let mut out=format!("interface={}\ndriver=nl80211\nbridge=br-lan\nctrl_interface={CONTROL}\nssid={}\nutf8_ssid=1\ncountry_code={cc}\nieee80211d=1\nchannel={ch}\nwmm_enabled=1\nauth_algs=1\ndtim_period=1\nsend_probe_response=0\nieee80211n=1\nieee80211ac=1\nieee80211ax=1\nieee80211be=1\n",interface(cfg.band),cfg.ssid);
+    writeln!(out, "macaddr_acl=0\ndeny_mac_file={DENY}")?;
     let plus = if cfg.band == WifiBand::Ghz2_4 {
         ensure!(ch <= if cc == "US" { 11 } else { 13 }, "信道超出监管域");
         out.push_str("hw_mode=g\n");
@@ -375,7 +383,50 @@ fn is_ap(d: &dyn Device, iface: &str) -> bool {
         .is_ok_and(|info| info.lines().any(|line| line.trim() == "type AP"))
 }
 
+pub fn write_deny_file(d: &dyn Device, list: &[String]) -> Result<()> {
+    let mut text = String::new();
+    for mac in list {
+        ensure!(valid_mac(mac), "无效的 Wi-Fi 客户端 MAC 地址");
+        writeln!(text, "{}", mac.to_ascii_lowercase())?;
+    }
+    d.mkdir("/tmp/mu5250")?;
+    d.save(DENY, text.as_bytes())
+}
+
+fn set_denied(d: &dyn Device, cfg: &WifiConfig, mac: &str, blocked: bool) -> Result<()> {
+    let mut next = cfg.clone();
+    next.set_blocked(mac, blocked)?;
+    write_deny_file(d, &next.blacklist)?;
+    let iface = interface(cfg.band);
+    if !cfg.enabled || !d.exists(&format!("{CONTROL}/{iface}")) {
+        return Ok(());
+    }
+    let mac = mac.to_ascii_lowercase();
+    let op = if blocked { "ADD_MAC" } else { "DEL_MAC" };
+    let reply = d.run(
+        "hostapd_cli",
+        &["-p", CONTROL, "-i", iface, "deny_acl", op, &mac],
+    )?;
+    ensure!(reply.trim() == "OK", "hostapd 拒绝更新黑名单，{reply}");
+    if blocked {
+        // ADD_MAC 可能已让客户端下线，后续两条命令允许找不到该站点。
+        for action in ["deauthenticate", "disassociate"] {
+            let _ = d.run("hostapd_cli", &["-p", CONTROL, "-i", iface, action, &mac]);
+        }
+    }
+    Ok(())
+}
+
+pub fn block_client(d: &dyn Device, cfg: &WifiConfig, mac: &str) -> Result<()> {
+    set_denied(d, cfg, mac, true)
+}
+
+pub fn unblock_client(d: &dyn Device, cfg: &WifiConfig, mac: &str) -> Result<()> {
+    set_denied(d, cfg, mac, false)
+}
+
 pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
+    write_deny_file(d, &cfg.blacklist)?;
     if !cfg.enabled {
         s.stop("hostapd");
         return Ok(());
@@ -509,7 +560,10 @@ impl AccessPoint {
             cfg.enabled && state.map_or_else(|| kernel_ap_enabled(d, iface), |s| s == "ENABLED");
         if !enabled {
             self.powered = false;
-            return WifiTelemetry::default();
+            return WifiTelemetry {
+                blacklist: cfg.blacklist.clone(),
+                ..Default::default()
+            };
         }
         if !self.powered {
             let _ = d.run("ip", &["link", "set", "dev", iface, "master", "br-lan"]);
@@ -534,6 +588,7 @@ impl AccessPoint {
             band: Some(cfg.band),
             channel: Some(cfg.channel),
             bandwidth: Some(cfg.bandwidth),
+            blacklist: cfg.blacklist.clone(),
             clients,
         }
     }
@@ -547,10 +602,15 @@ mod tests {
         let d = crate::mock::Fake::default();
         d.put("/sys/class/net/wlan2/operstate", "up\n");
         d.put("/sys/class/net/wlan0/operstate", "up\n");
-        d.put("/data/vendor/wifi/hostapd-wlan2.conf", "ssid=old");
+        d.put(
+            "/data/vendor/wifi/hostapd-wlan2.conf",
+            "ssid=old\ndeny_mac_file=/tmp/stock.deny",
+        );
+        d.put("/tmp/stock.deny", "# comment\n02:03:04:AA:BB:CC\n");
         d.put("iw dev wlan2 info", "Interface wlan2\n\tssid \\xe4\\xb8\\xad 5G\n\ttype AP\n\tchannel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz\n");
         d.put("iw dev wlan2 station dump", "Station 00:11:22:aa:bb:cc (on wlan2)\n\tsignal:\t-58 dBm\n\tconnected time:\t123 seconds\n");
         let wifi = stock_status(&d);
+        assert_eq!(wifi.blacklist, ["02:03:04:aa:bb:cc"]);
         assert!(wifi.enabled);
         assert_eq!(wifi.ssid.as_deref(), Some("中 5G"));
         assert_eq!(wifi.band, Some(WifiBand::Ghz5));
@@ -678,6 +738,50 @@ mod tests {
             ..Default::default()
         };
         (d, cfg)
+    }
+
+    #[test]
+    fn persistent_blacklist_and_live_acl_kick_offline_stations() {
+        let (d, mut cfg) = existing_wlan2();
+        cfg.blacklist = vec!["01:02:03:AA:bb:CC".into()];
+        start(&d, &mut Services::default(), &cfg).unwrap();
+        assert!(d
+            .read(CONF)
+            .unwrap()
+            .contains("macaddr_acl=0\ndeny_mac_file=/tmp/mu5250/hostapd.deny\n"));
+        assert_eq!(d.read(DENY).unwrap(), "01:02:03:aa:bb:cc\n");
+        d.take();
+        let cli = "hostapd_cli -p /tmp/mu5250/hostapd -i wlan2";
+        d.put("/tmp/mu5250/hostapd/wlan2", "");
+        let add = format!("{cli} deny_acl ADD_MAC 00:11:22:aa:bb:cc");
+        let del = format!("{cli} deny_acl DEL_MAC 00:11:22:aa:bb:cc");
+        let disconnect = format!("{cli} deauthenticate 00:11:22:aa:bb:cc");
+        let disassociate = format!("{cli} disassociate 00:11:22:aa:bb:cc");
+        d.put(&add, "OK\n");
+        d.put(&del, "OK\n");
+        d.put(&format!("fail:{disconnect}"), "");
+        d.put(&format!("fail:{disassociate}"), "");
+        let mac = "00:11:22:AA:BB:cc";
+        block_client(&d, &cfg, mac).unwrap();
+        assert_eq!(d.take(), [add, disconnect, disassociate]);
+        assert_eq!(
+            d.read(DENY).unwrap(),
+            "01:02:03:aa:bb:cc\n00:11:22:aa:bb:cc\n"
+        );
+        cfg.set_blocked(mac, true).unwrap();
+        cfg.set_blocked(&mac.to_ascii_lowercase(), true).unwrap();
+        assert_eq!(cfg.blacklist.len(), 2);
+        unblock_client(&d, &cfg, mac).unwrap();
+        assert_eq!(d.take(), [del]);
+        assert_eq!(d.read(DENY).unwrap(), "01:02:03:aa:bb:cc\n");
+        cfg.enabled = false;
+        assert_eq!(
+            AccessPoint::default().status(&d, &cfg).blacklist,
+            cfg.blacklist
+        );
+        block_client(&d, &cfg, mac).unwrap();
+        assert!(block_client(&d, &cfg, "00:00:00:00:00:00").is_err());
+        assert!(d.take().is_empty());
     }
 
     #[test]

@@ -10,7 +10,9 @@ use mu5250_proto::{
     telemetry::{CellTelemetry, Rat},
 };
 use serde::Serialize;
+use std::time::Duration;
 pub type Nas = Client<3>;
+pub type Zte = Client<256>;
 pub const DEFAULT_LTE: &[u16] = &[
     1, 2, 3, 4, 5, 7, 8, 18, 19, 20, 26, 28, 29, 32, 34, 38, 39, 40, 41, 42, 43, 48, 66, 71,
 ];
@@ -19,6 +21,145 @@ pub const DEFAULT_NR: &[u16] = &[
 ];
 const LTE: u8 = 8;
 const NR: u8 = 12;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CellLocation {
+    pub rat: Option<Rat>,
+    pub pci: Option<u16>,
+    pub cell_id: Option<u64>,
+    pub tac: Option<u32>,
+    pub plmn: Option<String>,
+}
+
+fn plmn_bcd([a, b, c]: [u8; 3]) -> Option<String> {
+    let digits = [a & 15, a >> 4, b & 15, c & 15, c >> 4, b >> 4];
+    let count = if digits[5] == 15 { 5 } else { 6 };
+    let mut code = String::new();
+    for &digit in &digits[..count] {
+        code.push(char::from_digit(u32::from(digit), 10)?);
+    }
+    code.insert(3, '-');
+    Some(code)
+}
+
+pub fn parse_cell_location(r: &TlvReader) -> CellLocation {
+    // libqmi Get Cell Location Info 的 NR5G Cell Information 为 0x2f。
+    // TAC 为网络序的三个独立字节，NCI 与 PCI 为小端整数。
+    if let Some(v) = r.get(0x2f).filter(|v| v.len() >= 22) {
+        let nci = u64::from_le_bytes(v[6..14].try_into().unwrap());
+        let pci = u16::from_le_bytes([v[14], v[15]]);
+        return CellLocation {
+            rat: Some(if r.get(0x13).is_some() {
+                Rat::NrNsa
+            } else {
+                Rat::NrSa
+            }),
+            plmn: plmn_bcd([v[0], v[1], v[2]]),
+            tac: Some(u32::from_be_bytes([0, v[3], v[4], v[5]])),
+            cell_id: (nci < (1 << 36)).then_some(nci),
+            pci: (pci <= 1007).then_some(pci),
+        };
+    }
+    // Intrafrequency LTE Info v2 中先是空闲标记、PLMN、TAC、ECI、EARFCN。
+    if let Some(v) = r.get(0x13).filter(|v| v.len() >= 14) {
+        let eci = u32::from_le_bytes(v[6..10].try_into().unwrap());
+        let pci = u16::from_le_bytes([v[12], v[13]]);
+        return CellLocation {
+            rat: Some(Rat::Lte),
+            plmn: plmn_bcd([v[1], v[2], v[3]]),
+            tac: Some(u16::from_le_bytes([v[4], v[5]]).into()),
+            cell_id: (eci < (1 << 28)).then_some(eci.into()),
+            pci: (pci <= 503).then_some(pci),
+        };
+    }
+    CellLocation::default()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NrCa {
+    pub pcc: CellTelemetry,
+    pub scells: Vec<CellTelemetry>,
+}
+
+fn rssi(value: i16) -> Option<i16> {
+    (-1200..=-200).contains(&value).then_some(value)
+}
+
+/// B31 的 0x24 子命令按字段分组存放五个 SCell，带宽枚举与 NAS RF 不同。
+pub fn parse_nr_ca(payload: &[u8]) -> Option<NrCa> {
+    const BW_MHZ: [u32; 17] = [
+        5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 200, 400,
+    ];
+    let v = payload.get(..0x8b)?;
+    let word = |i: usize| u32::from_le_bytes(v[i..i + 4].try_into().unwrap());
+    let half = |i: usize| i16::from_le_bytes([v[i], v[i + 1]]);
+    let band = |i| {
+        let n = word(i);
+        (1..512).contains(&n).then_some(n as u16)
+    };
+    let arfcn = |i| {
+        let n = word(i);
+        (1..=3_279_165).contains(&n).then_some(n)
+    };
+    let pcc = CellTelemetry {
+        rat: Some(Rat::NrSa),
+        band: band(0),
+        arfcn: arfcn(4),
+        rsrp_dbm_x10: metric(half(8), 1).filter(|n| *n < 0),
+        rsrq_db_x10: metric(half(0x0a), 1),
+        sinr_db_x10: metric(half(0x0c), 1),
+        rssi_dbm_x10: rssi(half(0x0e)),
+        ..Default::default()
+    };
+    let mut scells = Vec::new();
+    for i in 0..usize::from(v[0x8a].min(5)) {
+        let Some(band) = band(0x10 + i * 4) else {
+            continue;
+        };
+        if v[0x79 + i] == 0 {
+            continue;
+        }
+        let pci = half(0x60 + i * 2) as u16;
+        scells.push(CellTelemetry {
+            rat: Some(Rat::NrSa),
+            band: Some(band),
+            arfcn: arfcn(0x24 + i * 4),
+            bandwidth_khz: BW_MHZ.get(v[0x7e + i] as usize).map(|mhz| mhz * 1000),
+            pci: (pci <= 1007).then_some(pci),
+            rsrp_dbm_x10: metric(half(0x38 + i * 2), 1).filter(|n| *n < 0),
+            rsrq_db_x10: metric(half(0x42 + i * 2), 1),
+            sinr_db_x10: metric(half(0x4c + i * 2), 1),
+            rssi_dbm_x10: rssi(half(0x56 + i * 2)),
+        });
+    }
+    (pcc.band.is_some() || pcc.rssi_dbm_x10.is_some() || !scells.is_empty())
+        .then_some(NrCa { pcc, scells })
+}
+
+impl Zte {
+    pub async fn nr_ca(&self) -> Result<Option<NrCa>> {
+        let req = TlvBuilder::new()
+            .put(1, 0x24u32.to_le_bytes())
+            .put(2, 0u32.to_le_bytes())
+            .put(3, [0; 1024]);
+        let reply = self
+            .request_raw_timeout(0x000b, req, Duration::from_millis(600))
+            .await;
+        match reply {
+            Ok(r) => Ok(r.get(3).and_then(parse_nr_ca)),
+            Err(e) if e.is::<tokio::time::error::Elapsed>() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// 部分基带不提供厂商扩展，限制服务发现时间以免阻塞 NAS 采样。
+pub async fn nr_ca() -> Result<Option<NrCa>> {
+    let Ok(Ok(zte)) = tokio::time::timeout(Duration::from_millis(300), Zte::connect()).await else {
+        return Ok(None);
+    };
+    zte.nr_ca().await
+}
 
 #[derive(Debug, Serialize)]
 pub struct Preference {
@@ -138,6 +279,12 @@ impl Nas {
     }
     pub async fn signal_info(&self) -> Result<Vec<CellTelemetry>> {
         parse_signal(&self.query(0x4f).await?)
+    }
+    pub async fn cell_location(&self) -> Result<CellLocation> {
+        let reply = self
+            .request_timeout(0x0043, TlvBuilder::new(), Duration::from_millis(900))
+            .await?;
+        Ok(parse_cell_location(&reply))
     }
     pub async fn rf_band_info(&self) -> Result<Vec<CellTelemetry>> {
         let r = match self.query(0x0031).await {
@@ -337,10 +484,11 @@ fn metric(v: i16, scale: i16) -> Option<i16> {
 pub fn parse_signal(r: &TlvReader) -> Result<Vec<CellTelemetry>> {
     let mut cells = vec![];
     if let Some(mut v) = r.get(0x14) {
-        byte(&mut v)?;
+        let strength = byte(&mut v)? as i8;
         let rsrq = byte(&mut v)? as i8;
         cells.push(CellTelemetry {
             rat: Some(Rat::Lte),
+            rssi_dbm_x10: rssi(i16::from(strength) * 10),
             rsrq_db_x10: (!matches!(rsrq, i8::MIN | i8::MAX)).then_some(rsrq as i16 * 10),
             rsrp_dbm_x10: metric(le16(&mut v)? as i16, 10),
             sinr_db_x10: metric(le16(&mut v)? as i16, 1),
@@ -566,6 +714,153 @@ pub fn china_operator(mcc: u16, mnc: u16) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn optional_nr_service_handles_vendor_length_missing_payload_and_timeout() {
+        let (zte, mut io) = crate::mock::Mock::pair::<256>();
+        let mut payload = [0; 0x8b];
+        payload[0] = 78;
+        let (reply, ()) = tokio::join!(zte.nr_ca(), async {
+            let req = io.next().await;
+            io.emit(
+                2,
+                req.txn_id,
+                req.msg_id,
+                TlvBuilder::new()
+                    .put(2, 139u32.to_le_bytes())
+                    .put(3, payload),
+            );
+        });
+        assert_eq!(reply.unwrap().unwrap().pcc.band, Some(78));
+        let (reply, _) = tokio::join!(zte.nr_ca(), io.reply(0x000b, TlvBuilder::new()));
+        assert_eq!(reply.unwrap(), None);
+        let (reply, _) = tokio::join!(zte.nr_ca(), io.next());
+        assert_eq!(reply.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn zte_0x000b_request_and_two_carriers() {
+        let (zte, mut io) = crate::mock::Mock::pair::<256>();
+        let mut v = [0u8; 1024];
+        v[0..4].copy_from_slice(&41u32.to_le_bytes());
+        v[4..8].copy_from_slice(&504990u32.to_le_bytes());
+        v[8..16].copy_from_slice(&[0x66, 0xfc, 0x9c, 0xff, 0x87, 0x00, 0x44, 0xfd]);
+        v[0x10..0x14].copy_from_slice(&78u32.to_le_bytes());
+        v[0x24..0x28].copy_from_slice(&635334u32.to_le_bytes());
+        for (offset, value) in [
+            (0x38, -945i16),
+            (0x42, -123),
+            (0x4c, 205),
+            (0x56, -512),
+            (0x60, 998),
+        ] {
+            v[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        v[0x79] = 2;
+        v[0x7e] = 14;
+        v[0x8a] = 1;
+        let (result, req) =
+            tokio::join!(zte.nr_ca(), io.reply(0x000b, TlvBuilder::new().put(3, v)));
+        let mut expected = hex::decode("0104002400000002040000000000030004").unwrap();
+        expected.extend([0; 1024]);
+        assert_eq!(req.tlvs, TlvReader::new(&expected).unwrap());
+        let ca = result.unwrap().unwrap();
+        assert_eq!(ca.pcc.band, Some(41));
+        assert_eq!(ca.pcc.arfcn, Some(504990));
+        assert_eq!(ca.pcc.rssi_dbm_x10, Some(-700));
+        assert_eq!(
+            ca.scells,
+            [CellTelemetry {
+                rat: Some(Rat::NrSa),
+                band: Some(78),
+                arfcn: Some(635334),
+                pci: Some(998),
+                bandwidth_khz: Some(100000),
+                rsrp_dbm_x10: Some(-945),
+                rsrq_db_x10: Some(-123),
+                sinr_db_x10: Some(205),
+                rssi_dbm_x10: Some(-512),
+            }]
+        );
+    }
+
+    #[test]
+    fn nr_ca_rejects_short_frames_and_filters_invalid_slots() {
+        let mut v = [0u8; 0x8b];
+        v[0x8a] = 255;
+        v[0x79..0x7e].copy_from_slice(&[0, 2, 1, 2, 2]);
+        v[0x7e..0x83].copy_from_slice(&[2, 0, 16, 18, 255]);
+        for (i, band) in [41u32, 0, 257, 512, 78].into_iter().enumerate() {
+            v[0x10 + i * 4..0x14 + i * 4].copy_from_slice(&band.to_le_bytes());
+        }
+        for i in 0..v.len() {
+            assert!(parse_nr_ca(&v[..i]).is_none());
+        }
+        let ca = parse_nr_ca(&v).unwrap();
+        assert_eq!(ca.pcc.rssi_dbm_x10, None);
+        assert_eq!(ca.scells.len(), 2);
+        assert_eq!(ca.scells[0].band, Some(257));
+        assert_eq!(ca.scells[0].bandwidth_khz, Some(400000));
+        assert_eq!(ca.scells[1].bandwidth_khz, None);
+        for value in [-1201i16, -1200, -200, -199] {
+            v[14..16].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                parse_nr_ca(&v).unwrap().pcc.rssi_dbm_x10,
+                matches!(value, -1200 | -200).then_some(value)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cell_location_nr_and_lte_and_missing_tlvs() {
+        let (nas, mut io) = crate::mock::Mock::pair::<3>();
+        let mut nr = [0u8; 22];
+        nr[..6].copy_from_slice(&[0x64, 0xf0, 0x10, 0xab, 0xcd, 0xef]);
+        nr[6..14].copy_from_slice(&0xa12345678u64.to_le_bytes());
+        nr[14..16].copy_from_slice(&1007u16.to_le_bytes());
+        let mut lte = [0u8; 19];
+        lte[..14].copy_from_slice(&[
+            0, 0x13, 0x00, 0x62, 0x34, 0x12, 0x78, 0x56, 0x34, 0x02, 2, 1, 0xf7, 1,
+        ]);
+        let (result, req) = tokio::join!(
+            nas.cell_location(),
+            io.reply(0x43, TlvBuilder::new().put(0x13, lte).put(0x2f, nr))
+        );
+        assert_eq!(req.tlvs, TlvReader::default());
+        assert_eq!(
+            result.unwrap(),
+            CellLocation {
+                rat: Some(Rat::NrNsa),
+                plmn: Some("460-01".into()),
+                pci: Some(1007),
+                cell_id: Some(0xa12345678),
+                tac: Some(0xabcdef)
+            }
+        );
+        let (result, _) = tokio::join!(
+            nas.cell_location(),
+            io.reply(0x43, TlvBuilder::new().put(0x13, lte).put(0x2f, &nr[..14]))
+        );
+        assert_eq!(
+            result.unwrap(),
+            CellLocation {
+                rat: Some(Rat::Lte),
+                plmn: Some("310-260".into()),
+                pci: Some(503),
+                cell_id: Some(0x2345678),
+                tac: Some(0x1234)
+            }
+        );
+        let (result, _) = tokio::join!(
+            nas.cell_location(),
+            io.reply(0x43, TlvBuilder::new().put(0x13, &lte[..13]))
+        );
+        assert_eq!(result.unwrap(), CellLocation::default());
+        assert_eq!(
+            parse_cell_location(&TlvReader::default()),
+            CellLocation::default()
+        );
+    }
+
+    #[tokio::test]
     async fn localized_plmn_prefers_long_name() {
         let (nas, mut io) = crate::mock::Mock::pair::<3>();
         let names = [1, 2, 0x2d, 0x4e, 0xfd, 0x56, 1, 0x2d, 0x4e, 2, 0, 0, 0];
@@ -741,7 +1036,7 @@ mod tests {
     #[test]
     fn fixed_point_and_ca() {
         let data = TlvBuilder::new()
-            .put(0x14, [0, 246, 156, 255, 55, 0])
+            .put(0x14, [184, 246, 156, 255, 55, 0])
             .put(0x17, [166, 255, 0, 128])
             .put(0x18, [244, 255])
             .put(0x11, [2, 8, 122, 0, 1, 0, 0, 0, 12, 13, 1, 0, 0, 9, 0])
@@ -750,6 +1045,7 @@ mod tests {
             .unwrap();
         let t = TlvReader::new(&data).unwrap();
         let c = parse_signal(&t).unwrap();
+        assert_eq!(c[0].rssi_dbm_x10, Some(-720));
         assert_eq!(
             (c[0].rsrp_dbm_x10, c[0].sinr_db_x10),
             (Some(-1000), Some(55))

@@ -1,6 +1,7 @@
 #[cfg(any(test, target_os = "linux"))]
 mod controller;
 mod drm;
+mod graphics;
 #[cfg(any(test, target_os = "linux"))]
 mod input;
 #[cfg(any(test, target_os = "linux"))]
@@ -89,7 +90,9 @@ impl Platform for Display {
 #[cfg(any(test, target_os = "linux"))]
 const SWIPE_THRESHOLD_PX: f32 = 48.0;
 #[cfg(any(test, target_os = "linux"))]
-const DOCK_TOP_Y: f32 = 410.0;
+const EDGE_BACK_START_MAX_X: f32 = 36.0;
+#[cfg(any(test, target_os = "linux"))]
+const EDGE_BACK_THRESHOLD_PX: f32 = 52.0;
 
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Default)]
@@ -113,6 +116,8 @@ impl Screen {
         let ui = MainWindow::new()?;
         let theme = wallpaper::apply(&ui, 0);
         ui.set_waveform(wallpaper::WaveformHistory::default().render(theme.accent));
+        ui.set_traffic_chart(graphics::render_traffic_chart(&[], theme.accent));
+        ui.set_wifi_qr(graphics::render_wifi_qr("MU5250", None));
         ui.set_clock(model::current_clock());
         window.set_size(slint::PhysicalSize::new(WIDTH as _, HEIGHT as _));
         ui.show()?;
@@ -126,23 +131,37 @@ impl Screen {
     }
 
     #[cfg(any(test, target_os = "linux"))]
-    fn swipe_allowed(&self) -> bool {
-        self.ui.get_screen() == 0
-            && self.ui.get_confirm() < 0
-            && !self.ui.get_apn_picker()
-            && self.ui.get_sms_open() < 0
+    fn modal_open(&self) -> bool {
+        self.ui.get_confirm() >= 0
+            || self.ui.get_apn_picker()
+            || self.ui.get_sms_open() >= 0
+            || self.ui.get_block_confirm_index() >= 0
     }
 
-    /// Dispatches a pointer event while detecting horizontal tab-switch swipes
-    /// (>48px horizontal displacement greater than vertical displacement) without
-    /// interfering with vertical `Flickable` scrolls or modal overlays.
+    #[cfg(any(test, target_os = "linux"))]
+    fn gesture_allowed(&self) -> bool {
+        self.ui.get_screen() == 0 && !self.modal_open()
+    }
+
+    /// Dispatches pointer events while detecting:
+    /// 1) Horizontal swipes (>48px) on main screens (subpage == 0) to switch tabs 0..=2.
+    /// 2) Left-edge right swipes (start.x < 36px, dx > 52px) on subpages (subpage > 0) to pop back.
     #[cfg(any(test, target_os = "linux"))]
     fn dispatch_pointer(&mut self, ev: WindowEvent) -> bool {
         match ev {
             WindowEvent::PointerPressed { position, .. } => {
                 self.swipe.swiped = false;
-                self.swipe.start = (self.swipe_allowed() && position.y < DOCK_TOP_Y)
-                    .then_some(position);
+                if self.gesture_allowed() {
+                    let subpage = self.ui.get_subpage();
+                    let track = if subpage == 0 {
+                        true
+                    } else {
+                        position.x < EDGE_BACK_START_MAX_X
+                    };
+                    self.swipe.start = track.then_some(position);
+                } else {
+                    self.swipe.start = None;
+                }
                 self.window.dispatch_event(ev);
                 false
             }
@@ -151,21 +170,32 @@ impl Screen {
                     return false;
                 }
                 if let Some(start) = self.swipe.start {
-                    if self.swipe_allowed() {
+                    if self.gesture_allowed() {
                         let dx = position.x - start.x;
                         let dy = position.y - start.y;
-                        if dx.abs() > SWIPE_THRESHOLD_PX && dx.abs() > dy.abs() {
+                        let subpage = self.ui.get_subpage();
+                        if subpage == 0 {
+                            if dx.abs() > SWIPE_THRESHOLD_PX && dx.abs() > dy.abs() {
+                                self.swipe.swiped = true;
+                                self.swipe.start = None;
+                                self.window.dispatch_event(WindowEvent::PointerExited);
+                                let tab = self.ui.get_tab();
+                                let next = if dx < 0.0 {
+                                    (tab + 1).min(2)
+                                } else {
+                                    (tab - 1).max(0)
+                                };
+                                self.ui.set_tab(next);
+                                return true;
+                            }
+                        } else if start.x < EDGE_BACK_START_MAX_X
+                            && dx > EDGE_BACK_THRESHOLD_PX
+                            && dx > dy.abs()
+                        {
                             self.swipe.swiped = true;
                             self.swipe.start = None;
-                            // Cancel any pressed control or Flickable drag before switching tabs.
                             self.window.dispatch_event(WindowEvent::PointerExited);
-                            let tab = self.ui.get_tab();
-                            let next = if dx < 0.0 {
-                                (tab + 1).min(3)
-                            } else {
-                                (tab - 1).max(0)
-                            };
-                            self.ui.set_tab(next);
+                            self.ui.invoke_go_back();
                             return true;
                         }
                     } else {
@@ -216,16 +246,33 @@ impl Screen {
         clips
     }
 
+    /// Bench/preview helper: 0..=2 main tabs, 3 = bootsplash, 4 = charger.
     fn page(&self, index: i32) {
-        self.ui.set_screen((index - 3).max(0));
-        self.ui.set_tab(index.min(3));
+        self.ui.set_subpage(0);
+        self.ui.set_subpage_prev(-1);
+        if index <= 2 {
+            self.ui.set_screen(0);
+            self.ui.set_tab(index.clamp(0, 2));
+        } else {
+            self.ui.set_screen((index - 2).clamp(1, 2));
+        }
     }
 
     fn bench(&mut self) -> Result<()> {
         model::sample(&self.ui);
         let mut samples = Vec::with_capacity(60);
         for i in 0..60 {
-            self.page(i / 10);
+            let slot = i / 10;
+            if slot < 3 {
+                self.page(slot);
+            } else if slot == 3 {
+                self.ui.set_screen(0);
+                self.ui.set_subpage(2);
+            } else if slot == 4 {
+                self.page(3);
+            } else {
+                self.page(4);
+            }
             self.ui.set_phase((i % 10) as f32 / 10.);
             slint::platform::update_timers_and_animations();
             let start = Instant::now();
@@ -237,8 +284,13 @@ impl Screen {
         samples.sort_unstable();
         let mean = samples.iter().sum::<Duration>() / 60;
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
-        println!("320x480 RGB565, 60 full frames (6 screens): mean {:.3} ms, p95 {:.3} ms, max {:.3} ms, {:.1} fps",
-            ms(mean),ms(samples[56]),ms(samples[59]),1./mean.as_secs_f64());
+        println!(
+            "320x480 RGB565, 60 full frames (6 screens): mean {:.3} ms, p95 {:.3} ms, max {:.3} ms, {:.1} fps",
+            ms(mean),
+            ms(samples[56]),
+            ms(samples[59]),
+            1. / mean.as_secs_f64()
+        );
         Ok(())
     }
 }
@@ -303,8 +355,8 @@ fn main() -> Result<()> {
     {
         let mut screen = Screen::new()?;
         match opts.mode {
-            Mode::Bootsplash => screen.page(4),
-            Mode::Charger => screen.page(5),
+            Mode::Bootsplash => screen.page(3),
+            Mode::Charger => screen.page(4),
             _ => {}
         }
         ensure!(!screen.draw(true).is_empty(), "empty frame");

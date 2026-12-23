@@ -251,6 +251,7 @@ pub fn run(opts: Options) -> Result<()> {
                     screen.ui.set_confirm(-1);
                     screen.ui.set_apn_picker(false);
                     screen.ui.set_sms_open(-1);
+                    screen.ui.set_block_confirm_index(-1);
                 }
             }
         }
@@ -268,13 +269,8 @@ pub fn run(opts: Options) -> Result<()> {
         if awake {
             update_timers_and_animations();
             let tick = Instant::now();
-            if let Some(end) = controller.toast_expiry {
-                if tick >= end {
-                    screen.ui.set_toast("".into());
-                    controller.toast_expiry = None;
-                } else {
-                    schedule(end - tick);
-                }
+            if let Some(delay) = controller.tick(&screen.ui, tick) {
+                schedule(delay);
             }
             if restore || tick >= next_frame {
                 if !charger && tick >= clock_refresh {

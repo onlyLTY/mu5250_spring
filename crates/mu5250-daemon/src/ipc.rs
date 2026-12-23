@@ -150,6 +150,48 @@ pub fn request(path: &Path, data: IpcRequest) -> Result<IpcResponse> {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn local_wifi_credentials_and_history_survive_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.wifi.ssid = "家用热点".into();
+        cfg.wifi.passphrase = Some("custom-key".into());
+        let app = App::new(Mode::Monitor, dir.path().join("config.toml"), cfg).unwrap();
+        let path = dir.path().join("ipc.sock");
+        let task = tokio::spawn(serve(bind(&path).unwrap(), app.clone()));
+        let date = traffic::today();
+        for rx_bytes in [100, 133] {
+            app.traffic.lock().await.sample(
+                date,
+                Some(net::Counters {
+                    rx_bytes,
+                    ..Default::default()
+                }),
+            );
+        }
+        let (creds, traffic) = tokio::task::spawn_blocking(move || {
+            (
+                request(&path, IpcRequest::GetWifiCredentials).unwrap(),
+                request(&path, IpcRequest::GetTrafficHistory).unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(creds, IpcResponse::WifiCredentials {
+            ssid, passphrase: Some(key), enabled: true, band: WifiBand::Ghz5, channel: 149, bandwidth: WifiBandwidth::Eht80,
+        } if ssid == "家用热点" && key == "custom-key"));
+        assert!(
+            matches!(traffic, IpcResponse::TrafficHistory { history } if history.total_rx_bytes == 33)
+        );
+        app.request_exit(Action::Exit);
+        task.await.unwrap().unwrap();
+        app.cleanup(Action::Exit).await.unwrap();
+        let bytes = std::fs::read(dir.path().join("state/traffic_history.json")).unwrap();
+        let history: mu5250_proto::telemetry::TrafficHistory =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(history.total_rx_bytes, 33);
+    }
+
+    #[tokio::test]
     async fn fragmented_request_unsubscribe_and_oversize() {
         let app = App::new(
             Mode::Monitor,

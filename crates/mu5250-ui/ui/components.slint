@@ -1,7 +1,8 @@
 export global Palette {
     out property <color> bg: #080d18;
     out property <color> white: #f4f8ff;
-    out property <color> dim: #c6d6ea;
+    out property <color> dim: #b8c9de;
+    out property <color> muted: #8fa3bd;
     out property <color> ink-dark: #0b1020;
 
     // Low-saturation optical semantic tokens
@@ -9,16 +10,26 @@ export global Palette {
     out property <color> warn: #e4b870;
     out property <color> bad: #e88686;
 
+    // Calm dark subpage tokens (aligned to reference subpages)
+    out property <color> sub-bg: #0b111d;
+    out property <color> sub-card: #161e2e;
+    out property <color> sub-card-pressed: #202c42;
+    out property <color> sub-rim: #ffffff20;
+    out property <color> sub-sheen: #ffffff26;
+    out property <color> divider: #ffffff18;
+    out property <color> toggle-on: #55a874;
+    out property <color> toggle-off: #2c364a;
+
     // Dynamic wallpaper-coordinated optical glass tokens (updated by Rust on wallpaper switch)
     in-out property <color> accent: #84b2f0;
     in-out property <color> glass-rim: #dcecff52;
     in-out property <color> glass-bg: #162a4e76;
     in-out property <color> glass-btn: #1426467e;
 
-    out property <color> glass-bg-strong: #0d182ce0;
+    out property <color> glass-bg-strong: #0d182ce8;
     out property <color> glass-sheen: #ffffff30;
-    out property <color> pill-white: #f2f6ff;
-    out property <color> pill-white-pressed: #d7e2f5;
+    out property <color> pill-white: #eef3fb;
+    out property <color> pill-white-pressed: #d5e0f2;
 }
 
 export component Label inherits Text {
@@ -32,12 +43,12 @@ export component Label inherits Text {
 export component Caption inherits Label {
     font-size: 12px;
     height: 16px;
-    letter-spacing: 0.4px;
+    letter-spacing: 0.3px;
     color: Palette.dim;
 }
 
 export component GlassCard inherits Rectangle {
-    in property <length> radius: 18px;
+    in property <length> radius: 20px;
     in property <color> fill: Palette.glass-bg;
     in property <color> rim: Palette.glass-rim;
     in property <bool> pressed: false;
@@ -56,6 +67,129 @@ export component GlassCard inherits Rectangle {
     }
 
     @children
+}
+
+export component SubCard inherits Rectangle {
+    in property <length> radius: 18px;
+    in property <color> fill: Palette.sub-card;
+    in property <color> rim: Palette.sub-rim;
+    in property <bool> pressed: false;
+    border-radius: root.radius;
+    background: root.pressed ? Palette.sub-card-pressed : root.fill;
+    border-width: 1px;
+    border-color: root.rim;
+
+    Rectangle {
+        x: root.radius * 0.65;
+        y: 1px;
+        width: max(0px, parent.width - root.radius * 1.3);
+        height: 1px;
+        background: Palette.sub-sheen;
+    }
+
+    @children
+}
+
+export component SubHeader inherits Rectangle {
+    callback back();
+    callback action-tapped();
+    in property <string> title;
+    in property <string> right-label: "";
+    x: 0px;
+    y: 0px;
+    width: 320px;
+    height: 48px;
+    background: Palette.sub-bg;
+
+    // Wide 92x48 left touch zone for "< 返回"
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 92px;
+        height: 48px;
+        background: back-area.pressed ? #ffffff12 : transparent;
+
+        Image {
+            x: 12px;
+            y: 18px;
+            width: 12px;
+            height: 12px;
+            source: @image-url("icons/chevron-left.svg");
+            colorize: Palette.white;
+        }
+        Label {
+            x: 27px;
+            y: 13px;
+            width: 58px;
+            height: 22px;
+            font-size: 14px;
+            color: Palette.white;
+            text: "返回";
+        }
+        back-area := TouchArea {
+            clicked => { root.back(); }
+        }
+    }
+
+    Label {
+        x: 84px;
+        y: 12px;
+        width: 152px;
+        height: 24px;
+        font-size: 16px;
+        horizontal-alignment: center;
+        color: Palette.white;
+        text: root.title;
+    }
+
+    if root.right-label != "": Rectangle {
+        x: 240px;
+        y: 8px;
+        width: 68px;
+        height: 32px;
+        border-radius: 12px;
+        background: right-area.pressed ? #ffffff24 : #1a2438;
+        border-width: 1px;
+        border-color: Palette.sub-rim;
+
+        Label {
+            x: 4px;
+            width: parent.width - 8px;
+            height: parent.height;
+            font-size: 12px;
+            horizontal-alignment: center;
+            color: Palette.white;
+            text: root.right-label;
+        }
+        right-area := TouchArea {
+            clicked => { root.action-tapped(); }
+        }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    callback toggled();
+    in property <bool> checked: false;
+    in property <color> active-color: Palette.toggle-on;
+    width: 48px;
+    height: 28px;
+    border-radius: 14px;
+    background: root.checked ? root.active-color : Palette.toggle-off;
+    border-width: 1px;
+    border-color: root.checked ? root.active-color : #ffffff24;
+
+    Rectangle {
+        x: root.checked ? 22px : 3px;
+        y: 3px;
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        background: #f5f7fb;
+    }
+
+    TouchArea {
+        clicked => { root.toggled(); }
+    }
 }
 
 export component PrimaryPill inherits Rectangle {
@@ -87,20 +221,26 @@ export component GlassButton inherits Rectangle {
     callback tapped();
     in property <string> label;
     in property <bool> selected;
+    in property <bool> white-selected: false;
     in property <bool> danger;
     in property <bool> large;
+    in property <bool> dark-surface: false;
     in property <length> radius: 14px;
     in property <bool> dot: false;
     in property <color> dot-color: Palette.good;
     height: 44px;
     border-radius: root.radius;
-    background: area.pressed ? #ffffff36 :
+    background: area.pressed ? (root.white-selected && root.selected ? Palette.pill-white-pressed : #ffffff36) :
+        root.white-selected && root.selected ? Palette.pill-white :
         root.selected ? Palette.accent.with-alpha(0.32) :
         root.danger ? Palette.bad.with-alpha(0.24) :
+        root.dark-surface ? Palette.sub-card :
         Palette.glass-btn;
     border-width: 1px;
-    border-color: root.selected ? Palette.accent.with-alpha(0.85) :
+    border-color: root.white-selected && root.selected ? #ffffff :
+        root.selected ? Palette.accent.with-alpha(0.85) :
         root.danger ? Palette.bad.with-alpha(0.68) :
+        root.dark-surface ? Palette.sub-rim :
         Palette.glass-rim;
 
     Rectangle {
@@ -108,7 +248,7 @@ export component GlassButton inherits Rectangle {
         y: 1px;
         width: max(0px, parent.width - root.radius * 1.3);
         height: 1px;
-        background: root.selected ? #ffffff48 : #ffffff24;
+        background: root.selected ? #ffffff48 : #ffffff22;
     }
 
     Label {
@@ -118,7 +258,8 @@ export component GlassButton inherits Rectangle {
         horizontal-alignment: center;
         text: root.label;
         font-size: root.large ? 16px : 14px;
-        color: root.danger ? #ffd6d6 : Palette.white;
+        color: root.white-selected && root.selected ? Palette.ink-dark :
+            root.danger ? #ffd6d6 : Palette.white;
     }
 
     if root.dot: Rectangle {
@@ -132,6 +273,108 @@ export component GlassButton inherits Rectangle {
 
     area := TouchArea {
         clicked => { root.tapped(); }
+    }
+}
+
+export component NavRow inherits Rectangle {
+    callback tapped();
+    in property <string> label;
+    in property <string> value: "";
+    in property <bool> show-divider: false;
+    in property <bool> dot: false;
+    in property <color> dot-color: Palette.good;
+    in property <bool> large-label: false;
+    x: 0px;
+    height: 48px;
+    background: area.pressed ? #ffffff14 : transparent;
+
+    Label {
+        x: 16px;
+        y: 0px;
+        width: root.value == "" ? parent.width - 42px :
+            root.large-label ? parent.width - 116px : parent.width - 152px;
+        height: parent.height;
+        font-size: root.large-label ? 16px : 14px;
+        color: Palette.white;
+        text: root.label;
+    }
+
+    if root.dot: Rectangle {
+        x: parent.width - 86px;
+        y: (parent.height - 7px) / 2;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        background: root.dot-color;
+    }
+
+    if root.value != "": Label {
+        x: root.large-label ? parent.width - 110px : parent.width - 140px;
+        y: 0px;
+        width: root.large-label ? 80px : 110px;
+        height: parent.height;
+        font-size: 12px;
+        horizontal-alignment: right;
+        color: Palette.dim;
+        text: root.value;
+    }
+
+    Image {
+        x: parent.width - 24px;
+        y: (parent.height - 12px) / 2;
+        width: 11px;
+        height: 12px;
+        source: @image-url("icons/chevron-right.svg");
+        colorize: Palette.muted;
+    }
+
+    if root.show-divider: Rectangle {
+        x: 16px;
+        y: parent.height - 1px;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Palette.divider;
+    }
+
+    area := TouchArea {
+        clicked => { root.tapped(); }
+    }
+}
+
+export component KvRow inherits Rectangle {
+    in property <string> key;
+    in property <string> value;
+    in property <bool> show-divider: true;
+    in property <color> value-color: Palette.white;
+    x: 0px;
+    height: 38px;
+    background: transparent;
+
+    Label {
+        x: 16px;
+        y: 0px;
+        width: 84px;
+        height: parent.height;
+        font-size: 12px;
+        color: Palette.muted;
+        text: root.key;
+    }
+    Label {
+        x: 100px;
+        y: 0px;
+        width: parent.width - 116px;
+        height: parent.height;
+        font-size: 12px;
+        horizontal-alignment: right;
+        color: root.value-color;
+        text: root.value;
+    }
+    if root.show-divider: Rectangle {
+        x: 16px;
+        y: parent.height - 1px;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Palette.divider;
     }
 }
 
@@ -212,45 +455,6 @@ export component WallpaperChip inherits Rectangle {
         horizontal-alignment: center;
         color: Palette.white;
         text: root.label;
-    }
-
-    area := TouchArea {
-        clicked => { root.tapped(); }
-    }
-}
-
-export component NavPill inherits Rectangle {
-    callback tapped();
-    in property <string> label;
-    in property <image> icon;
-    in property <bool> selected;
-    width: 70px;
-    height: 48px;
-    border-radius: 17px;
-    background: area.pressed ? #ffffff2c :
-        root.selected ? Palette.accent.with-alpha(0.30) : transparent;
-    border-width: root.selected ? 1px : 0px;
-    border-color: Palette.accent.with-alpha(0.60);
-
-    private property <color> tint: root.selected ? Palette.white : Palette.dim;
-
-    Image {
-        x: 26px;
-        y: 6px;
-        width: 18px;
-        height: 18px;
-        source: root.icon;
-        colorize: root.tint;
-    }
-
-    Label {
-        y: 26px;
-        width: parent.width;
-        height: 16px;
-        text: root.label;
-        horizontal-alignment: center;
-        color: root.tint;
-        font-size: 12px;
     }
 
     area := TouchArea {

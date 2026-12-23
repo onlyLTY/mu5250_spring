@@ -1,9 +1,12 @@
-use crate::{wallpaper, MainWindow, ProfileRow, SmsRow};
+use crate::{graphics, wallpaper, ClientRow, DailyRow, MainWindow, ProfileRow, SmsRow};
 use mu5250_proto::{
-    config::{ChargePolicy, ProxyMode, WifiBandwidth},
+    config::{ChargePolicy, ProxyMode, WifiBand, WifiBandwidth},
     esim::{EsimProfile, ProfileState, SimSlot},
     sms::{SmsDirection, SmsMessage},
-    telemetry::{Rat, RunningMode, TelemetrySnapshot},
+    telemetry::{
+        DailyTraffic, DeviceIdentity, Rat, RunningMode, TelemetrySnapshot, TrafficHistory,
+        WifiClient,
+    },
 };
 use slint::{SharedString, VecModel};
 use std::{
@@ -92,6 +95,52 @@ pub fn readable_multiline(text: &str, fallback: &str) -> SharedString {
         fallback.into()
     } else {
         trimmed.into()
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1_000_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1e6)
+    } else if bytes < 10_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    }
+}
+
+pub fn format_duration(secs: Option<u64>) -> String {
+    match secs {
+        None => "在线".to_owned(),
+        Some(s) if s < 60 => format!("{s}秒"),
+        Some(s) if s < 3600 => format!("{}分", s / 60),
+        Some(s) => format!("{}时{}分", s / 3600, (s % 3600) / 60),
+    }
+}
+
+pub fn mask_identifier(value: &str) -> String {
+    let chars: Vec<char> = value.trim().chars().collect();
+    if chars.is_empty() {
+        return "--".to_owned();
+    }
+    if chars.len() > 8 {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}****{tail}")
+    } else if chars.len() > 4 {
+        let head: String = chars[..2].iter().collect();
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        format!("{head}****{tail}")
+    } else {
+        "****".to_owned()
+    }
+}
+
+pub fn mask_mac(mac: &str) -> String {
+    let parts: Vec<&str> = mac.trim().split(':').collect();
+    if parts.len() == 6 {
+        format!("{}:{}:**:**:{}:{}", parts[0], parts[1], parts[4], parts[5])
+    } else {
+        mask_identifier(mac)
     }
 }
 
@@ -264,20 +313,14 @@ pub fn signal_bars(rsrp_dbm_x10: Option<i16>) -> i32 {
 }
 
 pub fn sync_status_title(ui: &MainWindow) {
-    let carrier = ui.get_carrier();
-    let carrier = if carrier.is_empty() {
-        "MU5250".to_string()
-    } else {
-        carrier.to_string()
-    };
-    let state = if !ui.get_online() {
+    let title = if !ui.get_online() {
         "服务离线"
     } else if ui.get_wan_connected() {
         "网络连接正常"
     } else {
         "网络连接中断"
     };
-    ui.set_status_title(format!("{carrier} · {state}").into());
+    ui.set_status_title(title.into());
     if !ui.get_online() {
         ui.set_status_subtitle("等待设备服务响应".into());
     }
@@ -287,19 +330,16 @@ pub fn set_battery(ui: &MainWindow, level: Option<u8>, mw: Option<i32>) {
     let charging = mw.is_some_and(|n| n > 0);
     ui.set_battery_level(level.map_or(-1, i32::from));
     ui.set_battery_charging(charging);
-    ui.set_battery_pill(
-        level
-            .map_or_else(
-                || "--".into(),
-                |n| {
-                    if charging {
-                        format!("+{n}").into()
-                    } else {
-                        format!("{n}").into()
-                    }
-                },
-            ),
-    );
+    ui.set_battery_pill(level.map_or_else(
+        || "--".into(),
+        |n| {
+            if charging {
+                format!("+{n}").into()
+            } else {
+                format!("{n}").into()
+            }
+        },
+    ));
     ui.set_battery(level.map_or_else(|| "--%".into(), |n| format!("{n}%").into()));
     ui.set_watts(mw.map_or_else(
         || "-- W".into(),
@@ -307,7 +347,201 @@ pub fn set_battery(ui: &MainWindow, level: Option<u8>, mw: Option<i32>) {
     ));
 }
 
+pub fn wifi_clients(ui: &MainWindow, clients: &[WifiClient], blacklist: &[String]) {
+    let rows: Vec<ClientRow> = clients
+        .iter()
+        .map(|c| {
+            let masked = mask_mac(&c.mac);
+            let name = c
+                .hostname
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| readable(s, &masked))
+                .unwrap_or_else(|| SharedString::from(masked.as_str()));
+            let ip = c
+                .ipv4
+                .map_or_else(|| "--".to_owned(), |ip| ip.to_string());
+            let rssi = c
+                .rssi_dbm
+                .map_or_else(|| "-- dBm".to_owned(), |r| format!("{r} dBm"));
+            ClientRow {
+                name,
+                ip: ip.into(),
+                mac: c.mac.clone().into(),
+                masked_mac: masked.into(),
+                rssi: rssi.into(),
+                duration: format_duration(c.connected_secs).into(),
+            }
+        })
+        .collect();
+    let bl: Vec<SharedString> = blacklist
+        .iter()
+        .map(|m| readable(m, "--"))
+        .collect();
+    ui.set_wifi_client_count(clients.len() as i32);
+    ui.set_wifi_clients(Rc::new(VecModel::from(rows)).into());
+    ui.set_wifi_blacklist(Rc::new(VecModel::from(bl)).into());
+}
+
+pub fn wifi_credentials(
+    ui: &MainWindow,
+    ssid: &str,
+    passphrase: Option<&str>,
+    band: WifiBand,
+    channel: u16,
+    bandwidth: WifiBandwidth,
+) {
+    let ssid_clean = readable(ssid, "MU5250");
+    let band_str = match band {
+        WifiBand::Ghz2_4 => "2.4 GHz",
+        WifiBand::Ghz5 => "5 GHz",
+    };
+    let bw_mhz = match bandwidth {
+        WifiBandwidth::Eht20 => 20,
+        WifiBandwidth::Eht40 => 40,
+        WifiBandwidth::Eht80 => 80,
+        WifiBandwidth::Eht160 => 160,
+    };
+    let pass_str = passphrase.filter(|s| !s.is_empty());
+    ui.set_qr_ssid(ssid_clean);
+    ui.set_qr_band_info(format!("{band_str} · {bw_mhz} MHz · CH {channel}").into());
+    ui.set_qr_has_pass(pass_str.is_some());
+    ui.set_qr_passphrase(pass_str.map_or_else(SharedString::new, |p| readable(p, "")));
+    ui.set_wifi_qr(graphics::render_wifi_qr(ssid, pass_str));
+}
+
+fn traffic_bar_percent(bytes: u64) -> i32 {
+    if bytes == 0 {
+        0
+    } else {
+        ((bytes as f64 / 50_000_000_000.0) * 100.0).clamp(12.0, 100.0) as i32
+    }
+}
+
+pub fn traffic_history(ui: &MainWindow, history: &TrafficHistory, accent: [u8; 3]) {
+    let total_bytes = history
+        .total_rx_bytes
+        .saturating_add(history.total_tx_bytes);
+    let today_bytes = history
+        .today_rx_bytes
+        .saturating_add(history.today_tx_bytes);
+    ui.set_total(format_bytes(total_bytes).into());
+    ui.set_traffic_bar(traffic_bar_percent(total_bytes));
+    ui.set_traffic_rx_total(format_bytes(history.total_rx_bytes).into());
+    ui.set_traffic_tx_total(format_bytes(history.total_tx_bytes).into());
+    ui.set_traffic_today(format_bytes(today_bytes).into());
+
+    let mut ordered: Vec<&DailyTraffic> = history.daily.iter().collect();
+    ordered.sort_by(|a, b| a.date.cmp(&b.date));
+    if ordered.len() > 30 {
+        ordered = ordered.split_off(ordered.len() - 30);
+    }
+
+    let peak_bytes = ordered
+        .iter()
+        .map(|d| d.rx_bytes.saturating_add(d.tx_bytes))
+        .max()
+        .unwrap_or(0);
+    ui.set_traffic_peak(if ordered.is_empty() {
+        "--".into()
+    } else {
+        format_bytes(peak_bytes).into()
+    });
+    ui.set_traffic_date_start(
+        ordered
+            .first()
+            .map_or_else(SharedString::new, |d| readable(&d.date, "")),
+    );
+    ui.set_traffic_date_end(
+        ordered
+            .last()
+            .map_or_else(SharedString::new, |d| readable(&d.date, "")),
+    );
+    ui.set_traffic_chart(graphics::render_traffic_chart(&history.daily, accent));
+
+    let rows: Vec<DailyRow> = ordered
+        .into_iter()
+        .rev()
+        .take(14)
+        .map(|d| {
+            let sum = d.rx_bytes.saturating_add(d.tx_bytes);
+            DailyRow {
+                date: readable(&d.date, "--"),
+                total: format_bytes(sum).into(),
+                detail: format!("↓ {} · ↑ {}", format_bytes(d.rx_bytes), format_bytes(d.tx_bytes))
+                    .into(),
+            }
+        })
+        .collect();
+    ui.set_daily_traffic(Rc::new(VecModel::from(rows)).into());
+}
+
+pub fn device_identity(ui: &MainWindow, identity: &DeviceIdentity, revealed: bool) {
+    ui.set_id_model(readable(&identity.model, "MU5250"));
+    ui.set_id_product_name(readable(&identity.product_name, "5G 移动热点"));
+    ui.set_id_manufacturer(readable(&identity.manufacturer, "中兴通讯股份有限公司"));
+    ui.set_id_os_version(readable(&identity.os_version, "MU5250 Spring"));
+    ui.set_id_stock_version(
+        identity
+            .stock_version
+            .as_deref()
+            .map_or_else(|| "--".into(), |s| readable(s, "--")),
+    );
+    ui.set_id_rated_wh(readable(&identity.rated_wh, "38.32Wh"));
+    ui.set_id_rated_detail(readable(&identity.rated_detail, "9800mAh · 3.91V"));
+    ui.set_id_typical_capacity(readable(&identity.typical_capacity, "10000mAh"));
+
+    let format_id = |opt: &Option<String>, is_mac: bool| -> SharedString {
+        match opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => "--".into(),
+            Some(raw) if revealed => readable(raw, "--"),
+            Some(raw) if is_mac => readable(&mask_mac(raw), "--"),
+            Some(raw) => readable(&mask_identifier(raw), "--"),
+        }
+    };
+    ui.set_id_imei(format_id(&identity.imei, false));
+    ui.set_id_iccid(format_id(&identity.iccid, false));
+    ui.set_id_wifi_mac(format_id(&identity.wifi_mac, true));
+    ui.set_id_serial(format_id(&identity.serial, false));
+    ui.set_id_modem_fw(
+        identity
+            .modem_firmware
+            .as_deref()
+            .map_or_else(|| "--".into(), |s| readable(s, "--")),
+    );
+}
+
+fn format_signal_x10(value: Option<i16>, unit: &str) -> SharedString {
+    value
+        .map_or_else(
+            || "--".to_owned(),
+            |v| format!("{:.1} {unit}", v as f32 / 10.0),
+        )
+        .into()
+}
+
+fn format_signal_compact(value: Option<i16>) -> String {
+    value.map_or_else(
+        || "--".to_owned(),
+        |v| {
+            if v % 10 == 0 {
+                format!("{}", v / 10)
+            } else {
+                format!("{:.1}", v as f32 / 10.0)
+            }
+        },
+    )
+}
+
 pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
+    telemetry_with_history_flag(ui, s, false);
+}
+
+pub fn telemetry_with_history_flag(
+    ui: &MainWindow,
+    s: &TelemetrySnapshot,
+    has_history_total: bool,
+) {
     update_clock(ui);
     ui.set_wan_connected(s.modem.connected);
     ui.set_wan_v4(
@@ -327,14 +561,21 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
 
     let cell = s.modem.primary.as_ref();
     let rat = cell.and_then(|c| c.rat);
-    let (badge, name, prefix) = match rat {
-        Some(Rat::NrSa) => ("5G", "NR SA", "n"),
-        Some(Rat::NrNsa) => ("5G", "NR NSA", "n"),
-        Some(Rat::Lte) => ("4G", "LTE", "B"),
-        None => ("--", "搜网中", ""),
+    let has_ca = !s.modem.ca.is_empty();
+    let is_nr = matches!(rat, Some(Rat::NrSa | Rat::NrNsa));
+    let (badge, rat_paren, name, prefix) = match rat {
+        Some(Rat::NrSa) => (if has_ca { "5G+" } else { "5G" }, "5G (SA)", "NR SA", "n"),
+        Some(Rat::NrNsa) => (
+            if has_ca { "5G+" } else { "5G" },
+            "5G (NSA)",
+            "NR NSA",
+            "n",
+        ),
+        Some(Rat::Lte) => (if has_ca { "4G+" } else { "4G" }, "4G (LTE)", "LTE", "B"),
+        None => ("--", "搜网中", "搜网中", ""),
     };
     let carrier = readable(s.modem.carrier.as_deref().unwrap_or_default(), "MU5250");
-    ui.set_carrier(carrier);
+    ui.set_carrier(carrier.clone());
     ui.set_rat(badge.into());
 
     let band_num = cell.and_then(|c| c.band);
@@ -344,7 +585,7 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
         band.push_str(&format!(" {prefix}{n}"));
     }
     if let Some(khz) = bw_khz {
-        band.push_str(&format!(" · {} MHz", khz as f64 / 1000.));
+        band.push_str(&format!(" · {} MHz", (khz as f64 / 1000.).round() as i64));
     }
     ui.set_band(band.into());
 
@@ -360,83 +601,293 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
     ui.set_status_rat_band(compact_rat_band.into());
 
     let rsrp = cell.and_then(|c| c.rsrp_dbm_x10);
+    let rsrq = cell.and_then(|c| c.rsrq_db_x10);
     let sinr = cell.and_then(|c| c.sinr_db_x10);
-    let signal = |value: Option<i16>, unit: &str| -> SharedString {
-        value
-            .map_or_else(
-                || format!("-- {unit}"),
-                |v| format!("{:.1} {unit}", v as f32 / 10.),
-            )
-            .into()
-    };
-    ui.set_rsrp(signal(rsrp, "dBm"));
-    ui.set_sinr(signal(sinr, "dB"));
+    let rssi = cell.and_then(|c| c.rssi_dbm_x10);
+    ui.set_rsrp(format_signal_x10(rsrp, "dBm"));
+    ui.set_rsrq(format_signal_x10(rsrq, "dB"));
+    ui.set_sinr(format_signal_x10(sinr, "dB"));
+    ui.set_rssi(format_signal_x10(rssi, "dBm"));
     ui.set_signal_bars(signal_bars(rsrp));
-    ui.set_strength(rsrp.map_or(0, |v| ((v as i32 + 1250) / 5).clamp(0, 100)));
-    ui.set_quality(sinr.map_or(0, |v| ((v as i32 + 100) / 4).clamp(0, 100)));
 
+    // Carrier Aggregation summary & Cellular Detail fields
+    let cc_count = if rat.is_some() {
+        1 + s.modem.ca.len()
+    } else {
+        0
+    };
+    let total_bw_khz: u32 = bw_khz.unwrap_or(0)
+        + s.modem
+            .ca
+            .iter()
+            .filter_map(|c| c.bandwidth_khz)
+            .sum::<u32>();
+    let total_bw_mhz = (total_bw_khz as f64 / 1000.0).round() as u32;
+    let primary_bw_mhz = bw_khz.map(|k| (k as f64 / 1000.0).round() as u32);
+
+    ui.set_cell_ca_badge(if has_ca {
+        format!("{cc_count}CC").into()
+    } else {
+        SharedString::new()
+    });
+
+    let cell_header = if rat.is_none() {
+        "搜网中".to_owned()
+    } else {
+        let mut parts = vec![rat_paren.to_owned()];
+        if let Some(n) = band_num {
+            parts.push(format!("{prefix}{n}"));
+        }
+        if total_bw_mhz > 0 {
+            parts.push(format!("{total_bw_mhz}MHz"));
+        }
+        parts.join(" · ")
+    };
+    ui.set_cell_header(cell_header.clone().into());
+
+    let diag_cell_title = if rat.is_none() {
+        "搜网中".to_owned()
+    } else {
+        let mut parts = vec![rat_paren.to_owned()];
+        if let Some(n) = band_num {
+            parts.push(format!("{prefix}{n}"));
+        }
+        if has_ca {
+            if total_bw_mhz > 0 {
+                parts.push(format!("{cc_count}CC {total_bw_mhz}MHz"));
+            } else {
+                parts.push(format!("{cc_count}CC"));
+            }
+        } else if let Some(mhz) = primary_bw_mhz {
+            parts.push(format!("{mhz}MHz"));
+        }
+        parts.join(" · ")
+    };
+    ui.set_diag_cell_title(diag_cell_title.into());
+
+    ui.set_diag_signal_line(
+        format!(
+            "RSRP {} · RSRQ {} · SINR {}",
+            format_signal_compact(rsrp),
+            format_signal_compact(rsrq),
+            format_signal_compact(sinr)
+        )
+        .into(),
+    );
+
+    let pci_str = cell
+        .and_then(|c| c.pci)
+        .map_or_else(|| "--".to_owned(), |v| v.to_string());
+    let stack_str = match (s.modem.ipv4.is_some(), s.modem.ipv6.is_some()) {
+        (true, true) => " · v4/v6",
+        (true, false) => " · v4",
+        (false, true) => " · v6",
+        (false, false) => "",
+    };
+    ui.set_diag_meta_line(format!("PCI {pci_str} · {carrier}{stack_str}").into());
+
+    let plmn = s
+        .modem
+        .plmn
+        .as_deref()
+        .map(|p| readable(p, "--"))
+        .unwrap_or_else(|| "--".into());
+    let roam_word = if roaming_active { "漫游" } else { "本地" };
+    ui.set_cell_operator_line(format!("{carrier} · PLMN {plmn} · {roam_word}").into());
+    let sim_name = match s.modem.sim_slot.unwrap_or_default() {
+        SimSlot::Slot1 => "SIM1",
+        SimSlot::Slot2 => "SIM2",
+    };
+    let conn_word = if s.modem.connected {
+        "已连接"
+    } else {
+        "未连接"
+    };
+    ui.set_cell_sim_line(format!("{sim_name} · {conn_word}").into());
+
+    let band_detail = match (band_num, primary_bw_mhz) {
+        (Some(n), Some(mhz)) => format!("{prefix}{n} · {mhz}MHz"),
+        (Some(n), None) => format!("{prefix}{n}"),
+        (None, Some(mhz)) => format!("{mhz}MHz"),
+        (None, None) => "--".to_owned(),
+    };
+    ui.set_cell_band_detail(band_detail.into());
+    ui.set_cell_pci(pci_str.into());
+    ui.set_cell_arfcn(
+        cell.and_then(|c| c.arfcn)
+            .map_or_else(|| "--".into(), |v| v.to_string().into()),
+    );
+    ui.set_cell_id(
+        s.modem
+            .cell_id
+            .map_or_else(|| "--".into(), |v| v.to_string().into()),
+    );
+    ui.set_cell_tac(
+        s.modem
+            .tac
+            .map_or_else(|| "--".into(), |v| v.to_string().into()),
+    );
+
+    let ca_detail = if !has_ca {
+        "单载波".to_owned()
+    } else {
+        let mut bands: Vec<String> = Vec::with_capacity(cc_count);
+        if let Some(n) = band_num {
+            bands.push(format!("{prefix}{n}"));
+        }
+        for scc in &s.modem.ca {
+            let p = match scc.rat {
+                Some(Rat::Lte) => "B",
+                _ => "n",
+            };
+            if let Some(n) = scc.band {
+                bands.push(format!("{p}{n}"));
+            }
+        }
+        let tech = if is_nr { "NR" } else { "LTE" };
+        if bands.is_empty() {
+            format!("{tech} {cc_count}CC")
+        } else {
+            format!("{tech} {cc_count}CC · {}", bands.join("+"))
+        }
+    };
+    ui.set_cell_ca_detail(ca_detail.into());
+
+    // Speed & fallback session traffic total
     let speed = |bps: u64| -> SharedString { format!("{:.1}", bps as f64 / 1e6).into() };
     ui.set_down(speed(s.traffic.downlink_bps));
     ui.set_up(speed(s.traffic.uplink_bps));
-    let bytes = s
-        .traffic
-        .downlink_bytes
-        .saturating_add(s.traffic.uplink_bytes);
-    ui.set_total(
-        if bytes < 1_000_000_000 {
-            format!("{:.1} MB", bytes as f64 / 1e6)
-        } else if bytes < 10_000_000_000 {
-            format!("{:.2} GB", bytes as f64 / 1e9)
-        } else {
-            format!("{:.1} GB", bytes as f64 / 1e9)
-        }
-        .into(),
-    );
-    let bar = if bytes == 0 {
-        0
-    } else {
-        ((bytes as f64 / 50_000_000_000.0) * 100.0).clamp(8.0, 100.0) as i32
-    };
-    ui.set_traffic_bar(bar);
+    if !has_history_total {
+        let bytes = s
+            .traffic
+            .downlink_bytes
+            .saturating_add(s.traffic.uplink_bytes);
+        ui.set_total(format_bytes(bytes).into());
+        ui.set_traffic_bar(traffic_bar_percent(bytes));
+        ui.set_traffic_rx_total(format_bytes(s.traffic.downlink_bytes).into());
+        ui.set_traffic_tx_total(format_bytes(s.traffic.uplink_bytes).into());
+    }
 
+    // Battery & thermal
     let bat = &s.battery;
     set_battery(ui, bat.level_percent, bat.power_mw);
     ui.set_charge(bat.policy.map_or(-1, |p| p as i32));
-    ui.set_charging(
-        match bat.policy {
-            Some(ChargePolicy::Bypass) => "0mA直供",
-            _ if bat.power_mw.is_some_and(|p| p > 0) => "充电中",
-            _ if bat.power_mw.is_some_and(|p| p < 0) => "电池供电",
-            Some(ChargePolicy::Limited) => "80%旁路",
-            _ if bat.level_percent == Some(100) => "已充满",
-            _ => "待机",
+    let charging_short = match bat.policy {
+        Some(ChargePolicy::Bypass) => "0mA直供",
+        Some(ChargePolicy::Limited) if bat.power_mw.is_some_and(|p| p > 0) => "充电中",
+        Some(ChargePolicy::Limited) => "80%旁路",
+        _ if bat.power_mw.is_some_and(|p| p > 0) => "充电中",
+        _ if bat.power_mw.is_some_and(|p| p < 0) => "电池供电",
+        _ if bat.level_percent == Some(100) => "已充满",
+        _ => "待机",
+    };
+    ui.set_charging(charging_short.into());
+
+    let power_detail = match bat.policy {
+        Some(ChargePolicy::Bypass) => {
+            if bat.current_ma.is_some_and(|c| c.abs() <= 50) {
+                "0mA直供 · 停充中"
+            } else {
+                "0mA直供 · 运行中"
+            }
         }
-        .into(),
+        Some(ChargePolicy::Limited) => {
+            if bat.power_mw.is_some_and(|p| p > 0) {
+                "80%旁路 · 充电中"
+            } else {
+                "80%旁路 · 停充中"
+            }
+        }
+        Some(ChargePolicy::Normal) => {
+            if bat.power_mw.is_some_and(|p| p > 0) {
+                "正常满充 · 充电中"
+            } else if bat.level_percent == Some(100) {
+                "正常满充 · 已充满"
+            } else {
+                "电池供电"
+            }
+        }
+        None => charging_short,
+    };
+    ui.set_power_status_detail(power_detail.into());
+
+    let ma_str = bat
+        .current_ma
+        .map_or_else(|| "-- mA".to_owned(), |v| format!("{v} mA"));
+    let v_str = bat
+        .voltage_mv
+        .map_or_else(|| "-- V".to_owned(), |v| format!("{:.2} V", v as f64 / 1000.0));
+    let w_str = bat
+        .power_mw
+        .map_or_else(|| "-- W".to_owned(), |v| format!("{:.2} W", (v as f64 / 1000.0).abs()));
+    ui.set_power_elec_line(format!("{ma_str} · {v_str} · {w_str}").into());
+    ui.set_battery_soh(
+        bat.soh_percent
+            .map_or_else(|| "--".into(), |v| format!("{v}%").into()),
     );
-    let temp = |mc: Option<i32>| -> SharedString {
+
+    let bat_mc = s.thermal.battery_mc.or(s.battery.temperature_mc);
+    let cpu_mc = s.thermal.cpu_mc;
+    let modem_mc = s.thermal.modem_mc;
+    let fmt_deg = |mc: Option<i32>| -> String {
         mc.map_or_else(
-            || "--°C".into(),
-            |v| format!("{:.1}°C", v as f32 / 1000.).into(),
+            || "--°".to_owned(),
+            |v| format!("{:.0}°", v as f32 / 1000.0),
         )
     };
-    ui.set_cpu(temp(s.thermal.cpu_mc));
-    ui.set_modem(temp(s.thermal.modem_mc));
-    let thermal_line = match (s.thermal.modem_mc, s.thermal.cpu_mc) {
-        (Some(m), Some(c)) => format!("{:.0}° · CPU {:.0}°", m as f32 / 1000., c as f32 / 1000.),
-        (None, Some(c)) => format!("CPU {:.0}°", c as f32 / 1000.),
-        (Some(m), None) => format!("基带 {:.0}°", m as f32 / 1000.),
+    let primary_temp = bat_mc.or(modem_mc);
+    let thermal_line = match (primary_temp, cpu_mc) {
+        (Some(b), Some(c)) => format!("{:.0}° · CPU {:.0}°", b as f32 / 1000.0, c as f32 / 1000.0),
+        (None, Some(c)) => format!("CPU {:.0}°", c as f32 / 1000.0),
+        (Some(b), None) => format!("电池 {:.0}°", b as f32 / 1000.0),
         (None, None) => "--° · CPU --°".to_owned(),
     };
     ui.set_thermal_line(thermal_line.into());
+    ui.set_thermal_detail(
+        format!(
+            "电池 {} · CPU {} · 基带 {}",
+            fmt_deg(bat_mc),
+            fmt_deg(cpu_mc),
+            fmt_deg(modem_mc)
+        )
+        .into(),
+    );
+    let max_temp_mc = [bat_mc, cpu_mc, modem_mc, s.thermal.pmic_mc]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+    let throttled = max_temp_mc >= 65_000;
+    ui.set_thermal_throttled(throttled);
+    ui.set_thermal_status(if throttled {
+        "温控状态：温控降频保护中".into()
+    } else {
+        "温控状态：正常（未限流）".into()
+    });
 
+    // Wi-Fi state, clients & blacklist
     ui.set_wifi(s.wifi.enabled);
     ui.set_wifi_ssid(readable(
         s.wifi.ssid.as_deref().unwrap_or_default(),
-        "Wi-Fi",
+        "MU5250",
     ));
+    let band_label = match s.wifi.band.unwrap_or(WifiBand::Ghz5) {
+        WifiBand::Ghz2_4 => "2.4 GHz",
+        WifiBand::Ghz5 => "5 GHz",
+    };
+    ui.set_wifi_band_label(band_label.into());
+    let ch = s.wifi.channel.unwrap_or(149);
+    ui.set_wifi_channel(ch as i32);
+    let bw_mhz = match s.wifi.bandwidth.unwrap_or(WifiBandwidth::Eht80) {
+        WifiBandwidth::Eht20 => 20,
+        WifiBandwidth::Eht40 => 40,
+        WifiBandwidth::Eht80 => 80,
+        WifiBandwidth::Eht160 => 160,
+    };
+    ui.set_wifi_bw_mhz(bw_mhz);
     let mut radio = String::new();
-    if let Some(ch) = s.wifi.channel {
-        radio.push_str(&format!("CH {ch}"));
+    if let Some(c) = s.wifi.channel {
+        radio.push_str(&format!("CH {c}"));
     }
     if let Some(bw) = s.wifi.bandwidth {
         let mhz = match bw {
@@ -451,17 +902,9 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
         radio.push_str(&format!("{mhz} MHz"));
     }
     ui.set_wifi_radio(radio.into());
-    ui.set_wifi_info(if s.wifi.enabled {
-        format!("Wi-Fi · {} 台设备", s.wifi.clients.len()).into()
-    } else {
-        "Wi-Fi 已关闭".into()
-    });
-    ui.set_wifi_short(if s.wifi.enabled {
-        format!("Wi-Fi · {} 台", s.wifi.clients.len()).into()
-    } else {
-        "Wi-Fi 已关".into()
-    });
+    wifi_clients(ui, &s.wifi.clients, &s.wifi.blacklist);
 
+    // Proxy
     let has_proxy = s.proxy.running || s.proxy.engine.is_some() || s.proxy.mode.is_some();
     ui.set_has_proxy(has_proxy);
     ui.set_proxy(s.proxy.mode.map_or(-1, |m| m as i32));
@@ -474,10 +917,11 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
     };
     ui.set_proxy_info(proxy_info.into());
 
+    // SIM / eSIM / Boot mode
     let esim_name = s.modem.active_esim_profile.as_deref().unwrap_or_default();
     let esim_display = readable(esim_name, "--");
     let has_esim = !esim_name.trim().is_empty();
-    ui.set_esim(esim_display.clone());
+    ui.set_esim(esim_display);
     ui.set_has_esim(has_esim);
     ui.set_sim_summary(sim_summary(
         s.modem.sim_slot.unwrap_or_default(),
@@ -493,33 +937,28 @@ pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
         .into(),
     );
 
-    // Status banner subtitle: rat/band/bw/rsrp/sinr (+ optional proxy/esim ONLY when active)
-    let mut sub_parts = Vec::new();
-    if rat.is_some() {
-        let mut head = format!("{badge} {name}");
+    // Home status card subtitle
+    let subtitle = if !s.modem.connected {
+        format!("{carrier} · 正在搜网或等待拨号")
+    } else if s.modem.ipv4.is_some() && s.modem.ipv6.is_some() && rat.is_none() {
+        format!("{carrier} · 双栈硬件加速运行稳定")
+    } else if rat.is_some() {
+        let mut detail = format!("{carrier} · {badge}");
         if let Some(n) = band_num {
-            head.push_str(&format!(" {prefix}{n}"));
+            detail.push_str(&format!(" {prefix}{n}"));
         }
-        sub_parts.push(head);
-        if let Some(khz) = bw_khz {
-            sub_parts.push(format!("{}MHz", (khz as f64 / 1000.).round() as i64));
+        if has_ca {
+            detail.push_str(&format!(" · {cc_count}CC"));
+        } else if s.modem.ipv4.is_some() && s.modem.ipv6.is_some() {
+            detail.push_str(" · 双栈稳定运行");
+        } else if let Some(mhz) = primary_bw_mhz {
+            detail.push_str(&format!(" · {mhz}MHz"));
         }
-        if let Some(v) = rsrp {
-            sub_parts.push(format!("{}dBm", (v as f32 / 10.).round() as i32));
-        }
-        if let Some(v) = sinr {
-            sub_parts.push(format!("SINR {}", (v as f32 / 10.).round() as i32));
-        }
+        detail
     } else {
-        sub_parts.push("正在搜网".into());
-    }
-    if has_proxy && s.proxy.running {
-        sub_parts.push(proxy_info.to_owned());
-    }
-    if has_esim {
-        sub_parts.push(esim_display.to_string());
-    }
-    ui.set_status_subtitle(sub_parts.join(" · ").into());
+        format!("{carrier} · 双栈硬件加速运行稳定")
+    };
+    ui.set_status_subtitle(subtitle.into());
     sync_status_title(ui);
 }
 
@@ -553,46 +992,159 @@ pub fn sample(ui: &MainWindow) {
     let mut s = TelemetrySnapshot::default();
     s.modem.connected = true;
     s.modem.carrier = Some("中国联通".into());
+    s.modem.plmn = Some("460-01".into());
+    s.modem.cell_id = Some(148_291_073);
+    s.modem.tac = Some(24_810);
     s.modem.apn = Some("3gnet".into());
     s.modem.roaming_enabled = true;
+    s.modem.roaming = Some(false);
+    s.modem.ipv4 = Some("100.64.12.88".parse().unwrap());
+    s.modem.ipv6 = Some("2408:8207::1".parse().unwrap());
+    s.modem.sim_slot = Some(SimSlot::Slot1);
     s.modem.primary = Some(CellTelemetry {
         rat: Some(Rat::NrSa),
         band: Some(78),
-        bandwidth_khz: Some(100000),
-        rsrp_dbm_x10: Some(-854),
-        sinr_db_x10: Some(212),
-        ..Default::default()
+        bandwidth_khz: Some(100_000),
+        pci: Some(282),
+        arfcn: Some(627_264),
+        rsrp_dbm_x10: Some(-840),
+        rsrq_db_x10: Some(-100),
+        sinr_db_x10: Some(185),
+        rssi_dbm_x10: Some(-560),
     });
-    s.modem.active_esim_profile = Some("漫游 5G".into());
-    s.traffic.downlink_bps = 291_400_000;
-    s.traffic.uplink_bps = 50_000_000;
-    s.traffic.downlink_bytes = 12_582_000_000;
-    s.battery.level_percent = Some(80);
-    s.battery.power_mw = Some(0);
+    s.modem.ca = vec![CellTelemetry {
+        rat: Some(Rat::NrSa),
+        band: Some(41),
+        bandwidth_khz: Some(100_000),
+        pci: Some(282),
+        arfcn: Some(504_990),
+        ..Default::default()
+    }];
+    s.traffic.downlink_bps = 284_400_000;
+    s.traffic.uplink_bps = 40_000_000;
+    s.traffic.downlink_bytes = 36_800_000_000;
+    s.traffic.uplink_bytes = 6_400_000_000;
+    s.battery.level_percent = Some(82);
+    s.battery.voltage_mv = Some(3910);
+    s.battery.current_ma = Some(-18);
+    s.battery.power_mw = Some(-70);
+    s.battery.soh_percent = Some(100);
     s.battery.policy = Some(ChargePolicy::Limited);
-    s.thermal.cpu_mc = Some(33000);
-    s.thermal.modem_mc = Some(26000);
+    s.thermal.battery_mc = Some(33_000);
+    s.thermal.cpu_mc = Some(41_000);
+    s.thermal.modem_mc = Some(39_000);
     s.wifi.enabled = true;
     s.wifi.ssid = Some("MU5250_5G".into());
+    s.wifi.band = Some(WifiBand::Ghz5);
     s.wifi.channel = Some(149);
     s.wifi.bandwidth = Some(WifiBandwidth::Eht80);
-    s.proxy.running = true;
-    s.proxy.mode = Some(ProxyMode::Rule);
+    s.wifi.clients = vec![
+        WifiClient {
+            mac: "02:aa:bb:01:23:45".into(),
+            hostname: Some("MacBook-Pro".into()),
+            ipv4: Some("192.168.0.102".parse().unwrap()),
+            rssi_dbm: Some(-48),
+            connected_secs: Some(5420),
+        },
+        WifiClient {
+            mac: "02:cc:dd:09:87:65".into(),
+            hostname: Some("iPhone-16".into()),
+            ipv4: Some("192.168.0.105".parse().unwrap()),
+            rssi_dbm: Some(-56),
+            connected_secs: Some(1860),
+        },
+        WifiClient {
+            mac: "02:ee:ff:11:22:33".into(),
+            hostname: Some("iPad-Air".into()),
+            ipv4: Some("192.168.0.108".parse().unwrap()),
+            rssi_dbm: Some(-61),
+            connected_secs: Some(640),
+        },
+    ];
+    s.wifi.blacklist = vec!["02:de:ad:be:ef:01".into()];
+    s.proxy.running = false;
     s.system.boot_mode = RunningMode::Custom;
     ui.set_online(true);
     telemetry(ui, &s);
     ui.set_clock("09:41".into());
 
+    // Sample QR code
+    wifi_credentials(
+        ui,
+        "MU5250_5G",
+        Some("mu5250-spring"),
+        WifiBand::Ghz5,
+        149,
+        WifiBandwidth::Eht80,
+    );
+
+    // Sample 14-day traffic history
+    let daily: Vec<DailyTraffic> = [
+        ("2026-12-10", 1_400_000_000u64, 210_000_000u64),
+        ("2026-12-11", 2_100_000_000, 320_000_000),
+        ("2026-12-12", 1_850_000_000, 290_000_000),
+        ("2026-12-13", 3_200_000_000, 510_000_000),
+        ("2026-12-14", 2_750_000_000, 440_000_000),
+        ("2026-12-15", 1_600_000_000, 260_000_000),
+        ("2026-12-16", 2_900_000_000, 480_000_000),
+        ("2026-12-17", 4_100_000_000, 620_000_000),
+        ("2026-12-18", 3_450_000_000, 530_000_000),
+        ("2026-12-19", 2_300_000_000, 390_000_000),
+        ("2026-12-20", 3_800_000_000, 610_000_000),
+        ("2026-12-21", 2_600_000_000, 420_000_000),
+        ("2026-12-22", 2_950_000_000, 510_000_000),
+        ("2026-12-23", 1_800_000_000, 300_000_000),
+    ]
+    .into_iter()
+    .map(|(date, rx, tx)| DailyTraffic {
+        date: date.into(),
+        rx_bytes: rx,
+        tx_bytes: tx,
+    })
+    .collect();
+    traffic_history(
+        ui,
+        &TrafficHistory {
+            total_rx_bytes: 36_800_000_000,
+            total_tx_bytes: 6_400_000_000,
+            today_rx_bytes: 1_800_000_000,
+            today_tx_bytes: 300_000_000,
+            daily,
+        },
+        theme.accent,
+    );
+
+    // Sample Device Identity
+    device_identity(
+        ui,
+        &DeviceIdentity {
+            model: "MU5250".into(),
+            product_name: "5G 移动热点".into(),
+            manufacturer: "中兴通讯股份有限公司".into(),
+            imei: Some("866012345674890".into()),
+            serial: Some("ZTEU60PRO2026001".into()),
+            iccid: Some("89860123456789080001".into()),
+            wifi_mac: Some("02:aa:bb:01:23:45".into()),
+            modem_firmware: Some("SDX75_B31_R01".into()),
+            stock_version: Some("BD_MU5250V1.0.0B31".into()),
+            os_version: "MU5250 Spring".into(),
+            rated_wh: "38.32Wh".into(),
+            rated_detail: "9800mAh · 3.91V".into(),
+            typical_capacity: "10000mAh".into(),
+        },
+        false,
+    );
+
     let mut wave = wallpaper::WaveformHistory::default();
     for v in [
         180.0, 210.0, 195.0, 240.0, 260.0, 250.0, 275.0, 290.0, 270.0, 285.0, 310.0, 295.0, 265.0,
-        280.0, 305.0, 290.0, 278.0, 296.0, 315.0, 302.0, 288.0, 294.0, 298.0, 291.4,
+        280.0, 305.0, 290.0, 278.0, 296.0, 315.0, 302.0, 288.0, 294.0, 298.0, 284.4,
     ] {
         wave.push(v);
     }
     ui.set_waveform(wave.render(theme.accent));
 
-    let items: Vec<_> = ["漫游 5G", "流量副卡", "工作号码", "备用配置"]
+    let items: Vec<_> = ["漫游 5G", "流量副卡", "工作号码"]
         .iter()
         .enumerate()
         .map(|(i, name)| EsimProfile {
@@ -615,7 +1167,7 @@ pub fn sample(ui: &MainWindow) {
         &[
             SmsMessage {
                 id: 2,
-                slot: SimSlot::Slot2,
+                slot: SimSlot::Slot1,
                 direction: SmsDirection::Incoming,
                 number: "10010".into(),
                 text: "【中国联通】您的本月剩余高速流量为 38.2 GB，请放心使用。".into(),
@@ -624,7 +1176,7 @@ pub fn sample(ui: &MainWindow) {
             },
             SmsMessage {
                 id: 1,
-                slot: SimSlot::Slot2,
+                slot: SimSlot::Slot1,
                 direction: SmsDirection::Incoming,
                 number: "10690000".into(),
                 text: "验证码：839201，5分钟内有效，请勿向他人泄露。".into(),
@@ -633,10 +1185,10 @@ pub fn sample(ui: &MainWindow) {
             },
         ],
     );
-    ui.set_has_slot2(true);
-    ui.set_network(1);
-    ui.set_bands(1);
-    ui.set_slot(2);
+    ui.set_has_slot2(false);
+    ui.set_network(0);
+    ui.set_bands(0);
+    ui.set_slot(1);
     ui.set_progress(80);
     ui.set_phase(0.48);
 }

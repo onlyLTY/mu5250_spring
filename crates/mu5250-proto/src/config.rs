@@ -77,6 +77,8 @@ pub struct WifiConfig {
     pub band: WifiBand,
     pub channel: u16,
     pub bandwidth: WifiBandwidth,
+    #[serde(default)]
+    pub blacklist: Vec<String>,
 }
 
 impl Default for WifiConfig {
@@ -88,6 +90,7 @@ impl Default for WifiConfig {
             band: WifiBand::Ghz5,
             channel: 149,
             bandwidth: WifiBandwidth::Eht80,
+            blacklist: Vec::new(),
         }
     }
 }
@@ -214,8 +217,33 @@ pub enum ConfigError {
     Invalid(&'static str),
 }
 
+pub fn valid_mac(mac: &str) -> bool {
+    mac.len() == 17
+        && mac != "00:00:00:00:00:00"
+        && mac
+            .split(':')
+            .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl WifiConfig {
+    pub fn set_blocked(&mut self, mac: &str, blocked: bool) -> Result<(), ConfigError> {
+        if !valid_mac(mac) {
+            return Err(ConfigError::Invalid("无效的 Wi-Fi 客户端 MAC 地址"));
+        }
+        if blocked {
+            if !self.blacklist.iter().any(|m| m.eq_ignore_ascii_case(mac)) {
+                self.blacklist.push(mac.to_ascii_lowercase());
+            }
+        } else {
+            self.blacklist.retain(|m| !m.eq_ignore_ascii_case(mac));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.blacklist.iter().any(|mac| !valid_mac(mac)) {
+            return Err(ConfigError::Invalid("Wi-Fi 黑名单中存在无效 MAC 地址"));
+        }
         if !(1..=32).contains(&self.ssid.len()) || self.ssid.contains(['\0', '\r', '\n']) {
             return Err(ConfigError::Invalid(
                 "SSID 须为 1 至 32 字节且不含 NUL 或换行",
@@ -371,6 +399,7 @@ mod tests {
             [wifi]
             ssid = "移动热点"
             passphrase = "example-key"
+            blacklist = ["02:AA:bb:01:23:45"]
             [power]
             policy = 2
             [proxy]
@@ -388,6 +417,7 @@ mod tests {
         assert!(config.modem.bands.lte.is_empty());
         assert_eq!(config.modem.bands.nr, [41, 78]);
         assert_eq!(config.wifi.channel, 149);
+        assert_eq!(config.wifi.blacklist, ["02:AA:bb:01:23:45"]);
         assert_eq!(config.power.policy, ChargePolicy::Bypass);
         assert_eq!(config.proxy.engine, ProxyEngine::SingBox);
         assert_eq!(config.esim.preferred_slot, SimSlot::Slot2);
@@ -410,6 +440,8 @@ mod tests {
             "[wifi]\nssid = ''",
             "[wifi]\nchannel = 1",
             "[wifi]\npassphrase = 'short'",
+            "[wifi]\nblacklist = ['00:00:00:00:00:00']",
+            "[wifi]\nblacklist = ['ab:cd:ef:01:23:45', 'bad']",
             "[lan]\nprefix_len = 33",
             "[screen]\nbrightness_percent = 101",
             "[power]\npolicy = 3",

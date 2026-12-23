@@ -1150,9 +1150,9 @@ html[data-material="prism"] .switch-input:checked + .switch-track { background: 
 
 .ov-signal-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0;
-  padding: 16px 0;
+  padding: 14px 0;
   border-top: 1px solid var(--surface-divider);
   border-bottom: 1px solid var(--surface-divider);
 }
@@ -1160,23 +1160,142 @@ html[data-material="prism"] .switch-input:checked + .switch-track { background: 
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 0 14px;
+  padding: 0 12px;
   border-left: 1px solid var(--surface-divider);
   min-width: 0;
 }
 .ov-signal-col:first-child { padding-left: 0; border-left: none; }
-.ov-signal-k { font-size: 12px; color: var(--text-muted); font-weight: 600; }
+.ov-signal-k { font-size: 11.5px; color: var(--text-muted); font-weight: 600; }
 .ov-signal-val {
-  font-size: 27px;
+  font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.1;
   color: var(--text-primary);
 }
-.ov-signal-unit { font-size: 12.5px; font-weight: 500; color: var(--text-muted); margin-left: 4px; }
+.ov-signal-unit { font-size: 11.5px; font-weight: 500; color: var(--text-muted); margin-left: 3px; }
+.cell-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.cell-meta-item {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--surface-divider);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.cell-meta-k { font-size: 11px; color: var(--text-muted); font-weight: 600; }
+.cell-meta-v {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
 .ov-carrier-summary { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .ov-carrier-main { font-weight: 700; color: var(--text-primary); overflow-wrap: anywhere; }
 .ov-carrier-sub { font-size: 12.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+
+/* 30-Day Traffic History Chart */
+.hist-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.hist-kpi-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--surface-border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.hist-kpi-val {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--text-primary);
+}
+.hist-chart-box {
+  padding: 12px 14px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--surface-divider);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hist-chart-svg {
+  width: 100%;
+  height: 152px;
+  display: block;
+  overflow: visible;
+}
+.hist-bar {
+  fill: var(--accent);
+  opacity: 0.36;
+  transition: opacity var(--dur-fast) var(--ease-out), fill var(--dur-fast) var(--ease-out);
+}
+.hist-bar.is-today { fill: var(--ok); opacity: 0.54; }
+.hist-bar.active { opacity: 0.92; }
+.hist-hit { fill: transparent; cursor: pointer; }
+.hist-axis-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* 3C Electronic Nameplate & Device Identity */
+.ccc-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--surface-border);
+  background: var(--surface-subtle);
+}
+.ccc-emblem {
+  width: 72px;
+  height: 46px;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--surface-border-strong);
+  background: var(--surface-bg);
+  display: grid;
+  place-items: center;
+  color: var(--text-primary);
+}
+.ccc-emblem svg { width: 58px; height: 34px; display: block; }
+.nameplate-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.identity-val-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.identity-val {
+  font-size: 13px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  text-align: right;
+}
 
 .ov-telemetry-grid {
   display: grid;
@@ -1668,8 +1787,15 @@ input[type="range"].glass-range {
   .clients-desktop { display: none; }
   .clients-mobile-list { display: grid; }
   .form-grid, .form-grid-3 { grid-template-columns: minmax(0, 1fr); }
-  .ov-signal-val { font-size: 20px; }
-  .ov-signal-col { padding: 0 8px; }
+  .ov-signal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 0; }
+  .ov-signal-col { padding: 0 10px; }
+  .ov-signal-col:nth-child(odd) { border-left: none; padding-left: 0; }
+  .ov-signal-val { font-size: 19px; }
+  .cell-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hist-kpi-row { grid-template-columns: minmax(0, 1fr); }
+  .nameplate-grid { grid-template-columns: minmax(0, 1fr); }
+  .identity-val-wrap { justify-content: flex-start; }
+  .identity-val { text-align: left; }
   .ov-tel-val { font-size: 17px; }
   .ov-traffic-val { font-size: 16px; }
   .stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1775,6 +1901,7 @@ input[type="range"].glass-range {
             <div class="hero-header">
               <div class="hero-operator">
                 <span class="rat-badge" id="ovRatBadge">离线</span>
+                <span class="pill accent mono" id="ovCaBadge" hidden>2CC</span>
                 <span class="signal-bars" id="ovSigBars" aria-label="信号强度">
                   <span class="signal-bar" style="height:28%"></span>
                   <span class="signal-bar" style="height:52%"></span>
@@ -1799,6 +1926,33 @@ input[type="range"].glass-range {
               <div class="ov-signal-col">
                 <span class="ov-signal-k">SINR</span>
                 <div class="mono"><span class="ov-signal-val" id="ovSinr">—</span><span class="ov-signal-unit">dB</span></div>
+              </div>
+              <div class="ov-signal-col">
+                <span class="ov-signal-k">RSSI</span>
+                <div class="mono"><span class="ov-signal-val" id="ovRssi">—</span><span class="ov-signal-unit">dBm</span></div>
+              </div>
+            </div>
+
+            <div class="cell-meta-grid">
+              <div class="cell-meta-item">
+                <span class="cell-meta-k">PLMN</span>
+                <span class="cell-meta-v mono" id="ovPlmn">—</span>
+              </div>
+              <div class="cell-meta-item">
+                <span class="cell-meta-k">PCI</span>
+                <span class="cell-meta-v mono" id="ovPci">—</span>
+              </div>
+              <div class="cell-meta-item">
+                <span class="cell-meta-k">ARFCN</span>
+                <span class="cell-meta-v mono" id="ovArfcn">—</span>
+              </div>
+              <div class="cell-meta-item">
+                <span class="cell-meta-k">小区 ID</span>
+                <span class="cell-meta-v mono" id="ovCellId">—</span>
+              </div>
+              <div class="cell-meta-item">
+                <span class="cell-meta-k">TAC</span>
+                <span class="cell-meta-v mono" id="ovTac">—</span>
               </div>
             </div>
 
@@ -1913,7 +2067,46 @@ input[type="range"].glass-range {
           </article>
         </div>
 
-        <!-- Row 3: 已连终端摘要卡 -->
+        <!-- Row 3: 历史流量总量与近 30 天趋势 -->
+        <article class="surface panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">历史流量总量与近 30 天趋势</h2>
+              <p class="panel-sub">持久记录蜂窝累计总用量与每日趋势</p>
+            </div>
+            <div class="btn-row">
+              <span class="pill mono" id="histHoverPill">等待加载历史账本…</span>
+              <button type="button" class="btn btn-compact" id="histRefreshBtn">刷新</button>
+            </div>
+          </div>
+          <div class="hist-kpi-row">
+            <div class="hist-kpi-box">
+              <span class="ov-tel-k">历史累计总用量</span>
+              <span class="hist-kpi-val mono" id="histTotalVal">—</span>
+              <span class="ov-tel-sub mono" id="histTotalSub">↓ — · ↑ —</span>
+            </div>
+            <div class="hist-kpi-box">
+              <span class="ov-tel-k">今日用量</span>
+              <span class="hist-kpi-val mono" id="histTodayVal">—</span>
+              <span class="ov-tel-sub mono" id="histTodaySub">↓ — · ↑ —</span>
+            </div>
+            <div class="hist-kpi-box">
+              <span class="ov-tel-k">近 30 天合计</span>
+              <span class="hist-kpi-val mono" id="hist30dVal">—</span>
+              <span class="ov-tel-sub mono" id="hist30dSub">日均 — · 单日峰值 —</span>
+            </div>
+          </div>
+          <div class="hist-chart-box">
+            <div class="row-between">
+              <span class="muted">近 30 天每日使用总量趋势（柱状 + 折线）</span>
+              <span class="muted mono" id="histChartPeak">峰值 —</span>
+            </div>
+            <div id="histChartWrap"></div>
+            <div class="hist-axis-row mono" id="histAxisRow"></div>
+          </div>
+        </article>
+
+        <!-- Row 4: 已连终端摘要卡 -->
         <article class="surface panel">
           <div class="panel-head">
             <h2 class="panel-title">已连终端摘要</h2>
@@ -1928,6 +2121,66 @@ input[type="range"].glass-range {
 
       <!-- ==================== 2. 蜂窝与锁频 ==================== -->
       <section class="page-view" id="v-modem">
+        <article class="surface panel">
+          <div class="hero-header">
+            <div class="hero-operator">
+              <span class="rat-badge" id="mdRatBadge">离线</span>
+              <span class="pill accent mono" id="mdCaBadge" hidden>2CC</span>
+              <span class="hero-op-name" id="mdCarrier">未连接</span>
+              <span class="pill" id="mdSlotPill">卡槽 —</span>
+            </div>
+            <span class="muted">实时蜂窝详参</span>
+          </div>
+
+          <div class="ov-signal-grid">
+            <div class="ov-signal-col">
+              <span class="ov-signal-k">RSRP</span>
+              <div class="mono"><span class="ov-signal-val" id="mdRsrp">—</span><span class="ov-signal-unit">dBm</span></div>
+            </div>
+            <div class="ov-signal-col">
+              <span class="ov-signal-k">RSRQ</span>
+              <div class="mono"><span class="ov-signal-val" id="mdRsrq">—</span><span class="ov-signal-unit">dB</span></div>
+            </div>
+            <div class="ov-signal-col">
+              <span class="ov-signal-k">SINR</span>
+              <div class="mono"><span class="ov-signal-val" id="mdSinr">—</span><span class="ov-signal-unit">dB</span></div>
+            </div>
+            <div class="ov-signal-col">
+              <span class="ov-signal-k">RSSI</span>
+              <div class="mono"><span class="ov-signal-val" id="mdRssi">—</span><span class="ov-signal-unit">dBm</span></div>
+            </div>
+          </div>
+
+          <div class="cell-meta-grid">
+            <div class="cell-meta-item">
+              <span class="cell-meta-k">PLMN</span>
+              <span class="cell-meta-v mono" id="mdPlmn">—</span>
+            </div>
+            <div class="cell-meta-item">
+              <span class="cell-meta-k">PCI</span>
+              <span class="cell-meta-v mono" id="mdPci">—</span>
+            </div>
+            <div class="cell-meta-item">
+              <span class="cell-meta-k">ARFCN</span>
+              <span class="cell-meta-v mono" id="mdArfcn">—</span>
+            </div>
+            <div class="cell-meta-item">
+              <span class="cell-meta-k">小区 ID</span>
+              <span class="cell-meta-v mono" id="mdCellId">—</span>
+            </div>
+            <div class="cell-meta-item">
+              <span class="cell-meta-k">TAC</span>
+              <span class="cell-meta-v mono" id="mdTac">—</span>
+            </div>
+          </div>
+
+          <div class="ov-carrier-summary">
+            <div class="ov-carrier-main mono" id="mdCarrierMain">等待主载波注册…</div>
+            <div class="ov-carrier-sub" id="mdCarrierSub">归属状态未知 · APN 自动</div>
+          </div>
+          <div class="stack" id="mdCaList" style="gap:8px"></div>
+        </article>
+
         <article class="surface panel">
           <div class="panel-head">
             <div>
@@ -2066,6 +2319,17 @@ input[type="range"].glass-range {
             <div id="wfClientsBox"></div>
           </article>
         </div>
+
+        <article class="surface panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">已拉黑设备黑名单</h2>
+              <p class="panel-sub">被拉黑的终端会被立即踢下线且无法重连本机 Wi-Fi 热点</p>
+            </div>
+            <span class="pill" id="wfBlacklistCnt">0 台已拉黑</span>
+          </div>
+          <div id="wfBlacklistBox"></div>
+        </article>
       </section>
 
       <!-- ==================== 4. 短信 ==================== -->
@@ -2479,6 +2743,68 @@ input[type="range"].glass-range {
             <button type="button" class="btn btn-danger" id="syShutdownBtn">安全关机</button>
           </div>
         </article>
+
+        <div class="grid-2">
+          <article class="surface panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">3C 认证与电子铭牌</h2>
+                <p class="panel-sub">中国强制性产品认证与电池额定铭牌参数</p>
+              </div>
+              <span class="pill ok">电子铭牌</span>
+            </div>
+            <div class="ccc-hero">
+              <div class="ccc-emblem" aria-label="CCC 中国强制性产品认证标识">
+                <svg viewBox="0 0 88 52" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <ellipse cx="44" cy="26" rx="40" ry="22" stroke="currentColor" stroke-width="2.6"/>
+                  <path d="M29.5 18.8A8.2 8.2 0 1 0 29.5 33.2" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
+                  <path d="M49.5 18.8A8.2 8.2 0 1 0 49.5 33.2" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
+                  <path d="M69.5 18.8A8.2 8.2 0 1 0 69.5 33.2" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="stack" style="gap:4px;flex:1">
+                <div class="btn-row">
+                  <strong style="font-size:15px" id="npProductName">MU5250 (U60 Pro) 5G 移动热点</strong>
+                </div>
+                <div class="btn-row">
+                  <span class="pill accent mono" id="npModelPill">MU5250</span>
+                  <span class="pill mono" id="npRatedWhPill">38.32Wh</span>
+                </div>
+              </div>
+            </div>
+            <div class="nameplate-grid">
+              <div class="item-row-box">
+                <span class="muted">设备型号</span>
+                <strong class="mono" id="npModel">MU5250</strong>
+              </div>
+              <div class="item-row-box">
+                <span class="muted">额定能量</span>
+                <strong class="mono" id="npRatedDetail">38.32Wh (9800mAh · 3.91V)</strong>
+              </div>
+              <div class="item-row-box">
+                <span class="muted">典型容量</span>
+                <strong class="mono" id="npTypicalCap">10000mAh</strong>
+              </div>
+              <div class="item-row-box">
+                <span class="muted">制造商</span>
+                <strong id="npManufacturer">中兴通讯股份有限公司</strong>
+              </div>
+            </div>
+          </article>
+
+          <article class="surface panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">设备识别码（只读脱敏）</h2>
+                <p class="panel-sub">敏感识别码默认首尾脱敏，查看完整后 15 秒自动重新遮蔽</p>
+              </div>
+              <button type="button" class="btn btn-compact" id="idRefreshBtn">刷新</button>
+            </div>
+            <div class="list-rows" id="devIdentityList">
+              <div class="empty-state">正在读取设备识别码…</div>
+            </div>
+          </article>
+        </div>
 
         <article class="surface panel">
           <div class="panel-head">
@@ -3108,6 +3434,13 @@ input[type="range"].glass-range {
     if (parts.length === 6) return `${parts[0]}:${parts[1]}:••:••:${parts[4]}:${parts[5]}`;
     return mac.length > 6 ? mac.slice(0, 4) + '••••' + mac.slice(-2) : mac;
   };
+  const maskEdge = (s, head, tail, rev) => {
+    if (!s) return '—';
+    if (rev || s.length <= head + tail) return s;
+    return s.slice(0, head) + ' •••••• ' + s.slice(-tail);
+  };
+  const maskImei = (s, rev) => maskEdge(s, 4, 4, rev);
+  const maskSerial = (s, rev) => maskEdge(s, 3, 3, rev);
 
   /* ========================================================================
      3. Application State & 15s Sensitive Reveal Manager
@@ -3169,12 +3502,17 @@ input[type="range"].glass-range {
     retry: 2000,
     pollTimer: null,
     wsTimer: null,
+    trafficHist: null,
+    trafficTimer: null,
+    selectedHistDate: null,
+    identity: null,
+    identityLoaded: false,
     authenticated: false,
   };
 
   const modemDraft = { apn: false, roaming: false };
 
-  // 15-second auto-remasking for MAC / ICCID / Wi-Fi passphrase
+  // 15-second auto-remasking for MAC / ICCID / Device Identity / Wi-Fi passphrase
   const revealTimers = new Map();
   const revealedKeys = new Set();
   function revealSecret(key, onExpire) {
@@ -3204,6 +3542,7 @@ input[type="range"].glass-range {
     }
     if (st.snap) renderClientLists(st.snap.wifi || {});
     if (st.tab === 'esim') { drawSlots(); drawProfs(st.profs); }
+    renderDeviceIdentity();
   }
 
   function hasSlot2() {
@@ -3358,6 +3697,7 @@ input[type="range"].glass-range {
     requestAnimationFrame(() => MuOptics.syncSegmentedThumbs(document, false));
     if (id === 'esim' && !st.esLoaded) refEsimAll();
     if (id === 'sms' && !st.smLoaded) loadSms(st.smSlot);
+    if (id === 'security' && !st.identityLoaded) loadDeviceIdentity(true);
     if (id === 'theme') renderThemePage();
   }
 
@@ -3428,6 +3768,33 @@ input[type="range"].glass-range {
     $('ulArea').setAttribute('d', ua);
   }
 
+  async function blockClient(btn, c, rev) {
+    const label = c.hostname || '未知设备';
+    const ok = await modal({
+      title: '拉黑并踢下线',
+      body: `设备：${label}\nIP：${c.ipv4 || '—'}\nMAC：${maskMac(c.mac, rev)}\n\n确认将该终端加入 Wi-Fi 黑名单并立即踢下线？解封前该设备将无法重新连接本机热点。`,
+      okText: '确认拉黑',
+      danger: true,
+    });
+    if (!ok) return;
+    await runAction(btn, async () => {
+      await post('wifi/blacklist/add', { mac: c.mac });
+      toast(`已拉黑并踢下线：${label}`, 'ok');
+      const snap = await api('status').catch(() => null);
+      if (snap) renderSnap(snap);
+    });
+  }
+
+  async function unblockClient(btn, mac) {
+    await runAction(btn, async () => {
+      await post('wifi/blacklist/remove', { mac });
+      hideSecret('bl:' + mac);
+      toast(`已从黑名单解封：${maskMac(mac, false)}`, 'ok');
+      const snap = await api('status').catch(() => null);
+      if (snap) renderSnap(snap);
+    });
+  }
+
   function renderClientTableInto(container, clients, compact) {
     clr(container);
     if (!clients.length) {
@@ -3472,11 +3839,16 @@ input[type="range"].glass-range {
         macCell,
         el('td', null, el('span', { c: 'pill mono ' + rssiCls }, rssi == null ? '—' : rssi + ' dBm')),
         el('td', { c: 'mono muted' }, compact ? fmtDurShort(c.connected_secs) : fmtDur(c.connected_secs)),
+        el('td', null, el('button', {
+          type: 'button',
+          c: 'btn btn-danger-soft btn-mini',
+          onclick: e => blockClient(e.currentTarget, c, rev),
+        }, '拉黑')),
       ));
     }
     const tableWrap = el('div', { c: 'table-wrap clients-desktop' },
       el('table', { c: 'data-table' },
-        el('thead', null, el('tr', null, ...['设备名', 'IP 地址', 'MAC 地址', '信号强度', '在线时长'].map(h => el('th', null, h)))),
+        el('thead', null, el('tr', null, ...['设备名', 'IP 地址', 'MAC 地址', '信号强度', '在线时长', '操作'].map(h => el('th', null, h)))),
         tbody,
       ),
     );
@@ -3504,6 +3876,7 @@ input[type="range"].glass-range {
               el('div', { c: 'btn-row' },
                 el('button', { type: 'button', c: 'btn btn-compact', onclick: () => toggleMac(c.mac, key) }, rev ? '遮蔽' : '查看'),
                 rev ? el('button', { type: 'button', c: 'btn btn-compact', onclick: () => copyText(c.mac, 'MAC 地址') }, '复制') : null,
+                el('button', { type: 'button', c: 'btn btn-danger-soft btn-compact', onclick: e => blockClient(e.currentTarget, c, rev) }, '拉黑'),
               ),
             ),
           ),
@@ -3513,10 +3886,470 @@ input[type="range"].glass-range {
     container.appendChild(mob);
   }
 
+  function renderWifiBlacklist(blacklist) {
+    const box = $('wfBlacklistBox');
+    if (!box) return;
+    const list = Array.isArray(blacklist) ? blacklist : [];
+    const cnt = $('wfBlacklistCnt');
+    if (cnt) {
+      cnt.textContent = list.length + ' 台已拉黑';
+      cnt.className = 'pill ' + (list.length ? 'danger' : '');
+    }
+    clr(box);
+    if (!list.length) {
+      box.appendChild(el('div', { c: 'empty-state' }, '黑名单为空，当前未限制任何无线终端'));
+      return;
+    }
+    const stack = el('div', { c: 'stack' });
+    for (const mac of list) {
+      const key = 'bl:' + mac;
+      const rev = revealedKeys.has(key);
+      stack.appendChild(el('div', { c: 'item-row-box', s: { padding: '12px 14px' } },
+        el('div', { c: 'row-between' },
+          el('div', { c: 'row-label' },
+            el('span', { c: 'row-title mono' }, maskMac(mac, rev)),
+            el('span', { c: 'row-desc' }, rev ? '完整 MAC 显示中 · 15 秒后自动重新遮蔽' : '已禁止接入热点 · 默认脱敏'),
+          ),
+          el('div', { c: 'btn-row' },
+            el('button', {
+              type: 'button',
+              c: 'btn btn-ghost btn-compact',
+              onclick: () => {
+                if (rev) hideSecret(key);
+                else revealSecret(key, () => { if (st.snap) renderWifiBlacklist((st.snap.wifi || {}).blacklist); });
+                renderWifiBlacklist(list);
+              },
+            }, rev ? '遮蔽' : '查看'),
+            rev ? el('button', {
+              type: 'button',
+              c: 'btn btn-ghost btn-compact',
+              onclick: () => copyText(mac, 'MAC 地址'),
+            }, '复制') : null,
+            el('button', {
+              type: 'button',
+              c: 'btn btn-ok btn-compact',
+              onclick: e => unblockClient(e.currentTarget, mac),
+            }, '解封'),
+          ),
+        ),
+      ));
+    }
+    box.appendChild(stack);
+  }
+
   function renderClientLists(wf) {
     const clients = Array.isArray(wf.clients) ? wf.clients : [];
     renderClientTableInto($('ovClientsBox'), clients.slice(0, 8), true);
     renderClientTableInto($('wfClientsBox'), clients, false);
+    renderWifiBlacklist(wf.blacklist);
+  }
+
+  /* ---- 30-Day Traffic History Chart & Totals ---- */
+  function localIsoDate(d = new Date()) {
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  function build30DaySeries(daily) {
+    const map = new Map();
+    let maxDate = localIsoDate();
+    for (const row of (Array.isArray(daily) ? daily : [])) {
+      if (!row || typeof row.date !== 'string') continue;
+      const rx = Number(row.rx_bytes || 0);
+      const tx = Number(row.tx_bytes || 0);
+      map.set(row.date, { rx, tx, total: rx + tx });
+      if (row.date > maxDate) maxDate = row.date;
+    }
+    const [y, mo, da] = maxDate.split('-').map(Number);
+    const endUtc = Date.UTC(y || 1970, (mo || 1) - 1, da || 1);
+    const out = [];
+    for (let i = 29; i >= 0; i--) {
+      const dt = new Date(endUtc - i * 86400000);
+      const yy = dt.getUTCFullYear();
+      const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+      const dd = String(dt.getUTCDate()).padStart(2, '0');
+      const iso = `${yy}-${mm}-${dd}`;
+      const hit = map.get(iso) || { rx: 0, tx: 0, total: 0 };
+      out.push({
+        date: iso,
+        short: `${mm}-${dd}`,
+        rx: hit.rx,
+        tx: hit.tx,
+        total: hit.total,
+        isToday: i === 0,
+      });
+    }
+    return out;
+  }
+
+  function renderTrafficHistory() {
+    const h = st.trafficHist;
+    const wrap = $('histChartWrap');
+    const axis = $('histAxisRow');
+    if (!wrap || !axis) return;
+    if (!h) {
+      txt('histTotalVal', '—');
+      txt('histTotalSub', '↓ — · ↑ —');
+      txt('histTodayVal', '—');
+      txt('histTodaySub', '↓ — · ↑ —');
+      txt('hist30dVal', '—');
+      txt('hist30dSub', '日均 — · 单日峰值 —');
+      txt('histChartPeak', '峰值 —');
+      txt('histHoverPill', '等待加载历史账本…');
+      clr(wrap);
+      clr(axis);
+      return;
+    }
+
+    const totalRx = Number(h.total_rx_bytes || 0);
+    const totalTx = Number(h.total_tx_bytes || 0);
+    const todayRx = Number(h.today_rx_bytes || 0);
+    const todayTx = Number(h.today_tx_bytes || 0);
+    txt('histTotalVal', fmtBytes(totalRx + totalTx));
+    txt('histTotalSub', `↓ ${fmtBytes(totalRx)} · ↑ ${fmtBytes(totalTx)}`);
+    txt('histTodayVal', fmtBytes(todayRx + todayTx));
+    txt('histTodaySub', `↓ ${fmtBytes(todayRx)} · ↑ ${fmtBytes(todayTx)}`);
+
+    const series = build30DaySeries(h.daily);
+    let sum30 = 0;
+    let peak = 0;
+    let latestNonZero = null;
+    for (const d of series) {
+      sum30 += d.total;
+      if (d.total > peak) peak = d.total;
+      if (d.total > 0) latestNonZero = d;
+    }
+    const avg30 = sum30 / series.length;
+    txt('hist30dVal', fmtBytes(sum30));
+    txt('hist30dSub', `日均 ${fmtBytes(avg30)} · 单日峰值 ${fmtBytes(peak)}`);
+    txt('histChartPeak', peak > 0 ? `峰值 ${fmtBytes(peak)}` : '暂无记录');
+
+    let activeDay = series.find(d => d.date === st.selectedHistDate) || latestNonZero || series[series.length - 1];
+    const updateReadout = d => {
+      if (!d) return;
+      st.selectedHistDate = d.date;
+      txt('histHoverPill', `${d.date} · ${fmtBytes(d.total)} (↓ ${fmtBytes(d.rx)} / ↑ ${fmtBytes(d.tx)})`);
+    };
+    updateReadout(activeDay);
+
+    const W = 600, H = 152, padT = 14, padB = 10, padX = 6;
+    const plotH = H - padT - padB;
+    const plotW = W - padX * 2;
+    const step = plotW / series.length;
+    const barW = Math.max(6, step * 0.56);
+    const scaleMax = peak > 0 ? peak * 1.12 : 1;
+
+    const mkSvg = (tag, attrs) => {
+      const n = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+      return n;
+    };
+
+    const svg = mkSvg('svg', {
+      viewBox: `0 0 ${W} ${H}`,
+      class: 'hist-chart-svg',
+      role: 'img',
+      'aria-label': '近 30 天历史流量总量趋势图',
+    });
+
+    const defs = mkSvg('defs');
+    const grad = mkSvg('linearGradient', { id: 'muHistArea', x1: '0', y1: '0', x2: '0', y2: '1' });
+    grad.appendChild(mkSvg('stop', { offset: '0%', 'stop-color': 'var(--accent)', 'stop-opacity': '0.28' }));
+    grad.appendChild(mkSvg('stop', { offset: '100%', 'stop-color': 'var(--accent)', 'stop-opacity': '0' }));
+    defs.appendChild(grad);
+    svg.appendChild(defs);
+
+    // Subtle horizontal gridlines
+    const grid = mkSvg('g', { stroke: 'currentColor', 'stroke-opacity': '0.10', 'stroke-width': '1' });
+    for (const frac of [0, 0.33, 0.66, 1]) {
+      const y = (padT + plotH * frac).toFixed(1);
+      grid.appendChild(mkSvg('line', { x1: padX, y1: y, x2: W - padX, y2: y }));
+    }
+    svg.appendChild(grid);
+
+    const pts = [];
+    const barNodes = [];
+    const dotNodes = [];
+    const barGroup = mkSvg('g');
+    const hitGroup = mkSvg('g');
+
+    series.forEach((d, idx) => {
+      const cx = padX + step * (idx + 0.5);
+      const ratio = peak > 0 ? clp(d.total / scaleMax, 0, 1) : 0;
+      const bh = d.total > 0 ? Math.max(3, ratio * plotH) : 2;
+      const y = padT + plotH - bh;
+      pts.push([cx, padT + plotH - ratio * plotH]);
+
+      const bar = mkSvg('rect', {
+        x: (cx - barW / 2).toFixed(1),
+        y: y.toFixed(1),
+        width: barW.toFixed(1),
+        height: bh.toFixed(1),
+        rx: '3',
+        class: 'hist-bar' + (d.isToday ? ' is-today' : '') + (activeDay && d.date === activeDay.date ? ' active' : ''),
+      });
+      barNodes.push(bar);
+      barGroup.appendChild(bar);
+
+      const hit = mkSvg('rect', {
+        x: (padX + step * idx).toFixed(1),
+        y: '0',
+        width: step.toFixed(1),
+        height: String(H),
+        class: 'hist-hit',
+      });
+      const activate = () => {
+        barNodes.forEach((bEl, j) => bEl.classList.toggle('active', j === idx));
+        dotNodes.forEach((dEl, j) => dEl.setAttribute('r', j === idx ? '4' : (series[j].total > 0 ? '2.2' : '0')));
+        updateReadout(d);
+      };
+      hit.addEventListener('pointerenter', activate);
+      hit.addEventListener('click', activate);
+      hitGroup.appendChild(hit);
+    });
+
+    if (peak > 0 && pts.length > 1) {
+      let linePath = '';
+      for (let i = 0; i < pts.length; i++) {
+        linePath += (i ? 'L' : 'M') + pts[i][0].toFixed(1) + ',' + pts[i][1].toFixed(1);
+      }
+      const baseY = (padT + plotH).toFixed(1);
+      const areaPath = linePath + `L${pts[pts.length - 1][0].toFixed(1)},${baseY}L${pts[0][0].toFixed(1)},${baseY}Z`;
+      svg.appendChild(mkSvg('path', { d: areaPath, fill: 'url(#muHistArea)' }));
+      svg.appendChild(barGroup);
+      svg.appendChild(mkSvg('path', { d: linePath, fill: 'none', stroke: 'var(--accent)', 'stroke-width': '2', 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    } else {
+      svg.appendChild(barGroup);
+      const emptyLabel = mkSvg('text', {
+        x: String(W / 2),
+        y: String(H / 2),
+        'text-anchor': 'middle',
+        fill: 'var(--text-muted)',
+        'font-size': '12.5',
+      });
+      emptyLabel.textContent = '暂无近 30 天历史记录，产生蜂窝流量后自动绘制趋势';
+      svg.appendChild(emptyLabel);
+    }
+
+    const dotGroup = mkSvg('g');
+    series.forEach((d, idx) => {
+      const isAct = activeDay && d.date === activeDay.date;
+      const dot = mkSvg('circle', {
+        cx: pts[idx][0].toFixed(1),
+        cy: pts[idx][1].toFixed(1),
+        r: isAct ? '4' : (d.total > 0 ? '2.2' : '0'),
+        fill: d.isToday ? 'var(--ok)' : 'var(--accent)',
+        stroke: 'var(--bg-base)',
+        'stroke-width': '1.2',
+      });
+      dotNodes.push(dot);
+      dotGroup.appendChild(dot);
+    });
+    svg.appendChild(dotGroup);
+    svg.appendChild(hitGroup);
+
+    clr(wrap);
+    wrap.appendChild(svg);
+
+    clr(axis);
+    const ticks = [0, 10, 20, 29];
+    for (const ti of ticks) {
+      const item = series[ti];
+      axis.appendChild(el('span', null, ti === 29 ? `${item.short} (今日)` : item.short));
+    }
+  }
+
+  async function loadTrafficHistory(silent = true) {
+    try {
+      const res = await api('traffic/history');
+      st.trafficHist = res.history || null;
+      renderTrafficHistory();
+    } catch (err) {
+      if (!silent) toast('读取历史流量失败：' + err.message, 'danger');
+    }
+  }
+
+  function startTrafficRefresh() {
+    if (st.trafficTimer || document.hidden || !st.authenticated) return;
+    st.trafficTimer = setInterval(() => {
+      if (!document.hidden && st.authenticated) loadTrafficHistory(true);
+    }, 30000);
+  }
+
+  function stopTrafficRefresh() {
+    if (st.trafficTimer) {
+      clearInterval(st.trafficTimer);
+      st.trafficTimer = null;
+    }
+  }
+
+  /* ---- 3C Nameplate & Read-only Masked Device Identity ---- */
+  function renderDeviceIdentity() {
+    const id = st.identity;
+    txt('npProductName', (id && id.product_name) || 'MU5250 (U60 Pro) 5G 移动热点');
+    txt('npModelPill', (id && id.model) || 'MU5250');
+    txt('npRatedWhPill', (id && id.rated_wh) || '38.32Wh');
+    txt('npModel', (id && id.model) || 'MU5250');
+    txt('npRatedDetail', (id && id.rated_detail) || '38.32Wh (9800mAh · 3.91V)');
+    txt('npTypicalCap', (id && id.typical_capacity) || '10000mAh');
+    txt('npManufacturer', (id && id.manufacturer) || '中兴通讯股份有限公司');
+
+    const box = $('devIdentityList');
+    if (!box) return;
+    clr(box);
+    if (!id) {
+      box.appendChild(el('div', { c: 'empty-state' }, st.authenticated ? '正在读取设备识别码…' : '登录后查看设备识别码'));
+      return;
+    }
+
+    const rows = [
+      { key: 'id:imei', label: 'IMEI', val: id.imei, sensitive: true, mask: maskImei },
+      { key: 'id:iccid', label: 'ICCID', val: id.iccid, sensitive: true, mask: maskIccid },
+      { key: 'id:wifi_mac', label: 'Wi-Fi MAC', val: id.wifi_mac, sensitive: true, mask: maskMac },
+      { key: 'id:serial', label: '序列号', val: id.serial, sensitive: true, mask: maskSerial },
+      { key: 'id:modem_fw', label: '基带版本', val: id.modem_firmware, sensitive: false },
+      { key: 'id:stock_ver', label: '底包版本', val: id.stock_version, sensitive: false },
+      { key: 'id:os_ver', label: '系统版本', val: id.os_version, sensitive: false },
+    ];
+
+    for (const r of rows) {
+      const hasVal = Boolean(r.val && String(r.val).trim());
+      const rev = r.sensitive && revealedKeys.has(r.key);
+      const displayVal = !hasVal ? '未读取' : r.sensitive ? r.mask(r.val, rev) : r.val;
+      const rightSide = el('div', { c: 'identity-val-wrap' },
+        el('span', { c: 'identity-val mono' + (hasVal ? '' : ' muted') }, displayVal),
+        hasVal && r.sensitive ? el('button', {
+          type: 'button',
+          c: 'btn btn-ghost btn-mini',
+          onclick: () => {
+            if (rev) hideSecret(r.key);
+            else revealSecret(r.key, renderDeviceIdentity);
+            renderDeviceIdentity();
+          },
+        }, rev ? '立即遮蔽' : '查看完整') : null,
+        hasVal && (!r.sensitive || rev) ? el('button', {
+          type: 'button',
+          c: 'btn btn-ghost btn-mini',
+          onclick: () => copyText(r.val, r.label),
+        }, '复制') : null,
+      );
+      box.appendChild(el('div', { c: 'list-row' },
+        el('div', { c: 'row-label' },
+          el('span', { c: 'row-title' }, r.label),
+          r.sensitive && rev ? el('span', { c: 'row-desc' }, '完整显示中 · 15 秒后自动重新遮蔽') : null,
+        ),
+        rightSide,
+      ));
+    }
+  }
+
+  async function loadDeviceIdentity(silent = true) {
+    try {
+      const res = await api('device/identity');
+      st.identity = res.identity || null;
+      st.identityLoaded = true;
+      renderDeviceIdentity();
+    } catch (err) {
+      if (!silent) toast('读取设备识别码失败：' + err.message, 'danger');
+    }
+  }
+
+  /* ---- Cellular Telemetry + True 5G CA Renderer (Overview + Modem) ---- */
+  function fmtBwKhz(khz) {
+    if (khz == null) return '—';
+    return (khz / 1000).toFixed(khz % 1000 ? 1 : 0) + ' MHz';
+  }
+
+  function renderCellularPanel(prefix, m, showEmptyCaHint) {
+    const pr = m.primary;
+    const caList = Array.isArray(m.ca) ? m.ca : [];
+    const rb = $(prefix + 'RatBadge');
+    if (rb) {
+      if (m.connected && pr && pr.rat) {
+        rb.textContent = ratLabel(pr.rat);
+        rb.className = 'rat-badge ' + (pr.rat === 'nr_sa' ? 'ok' : 'accent');
+      } else if (m.connected) {
+        rb.textContent = '已联网';
+        rb.className = 'rat-badge ok';
+      } else {
+        rb.textContent = '未连接';
+        rb.className = 'rat-badge danger';
+      }
+    }
+
+    const caBadge = $(prefix + 'CaBadge');
+    if (caBadge) {
+      if (caList.length > 0) {
+        caBadge.hidden = false;
+        caBadge.textContent = `${caList.length + 1}CC CA`;
+      } else {
+        caBadge.hidden = true;
+      }
+    }
+
+    const rsrpVal = pr && pr.rsrp_dbm_x10 != null ? pr.rsrp_dbm_x10 / 10 : null;
+    const rsrqVal = pr && pr.rsrq_db_x10 != null ? pr.rsrq_db_x10 / 10 : null;
+    const sinrVal = pr && pr.sinr_db_x10 != null ? pr.sinr_db_x10 / 10 : null;
+    const rssiVal = pr && pr.rssi_dbm_x10 != null ? pr.rssi_dbm_x10 / 10 : null;
+
+    if (prefix === 'ov') {
+      const litCount = rsrpVal == null ? 0 : rsrpVal >= -85 ? 4 : rsrpVal >= -98 ? 3 : rsrpVal >= -110 ? 2 : 1;
+      const barTone = litCount >= 3 ? '' : litCount === 2 ? ' warn' : ' danger';
+      const bars = $('ovSigBars').querySelectorAll('.signal-bar');
+      bars.forEach((barEl, idx) => {
+        barEl.className = 'signal-bar' + (idx < litCount ? ' lit' + barTone : '');
+      });
+    }
+
+    txt(prefix + 'Carrier', m.carrier || (m.connected ? '已注册网络' : '无服务'));
+    txt(prefix + 'SlotPill', m.sim_slot ? `卡槽 ${m.sim_slot} · ${m.connected ? '已注册' : '待机'}` : '卡槽 —');
+    txt(prefix + 'Rsrp', rsrpVal == null ? '—' : rsrpVal.toFixed(1));
+    txt(prefix + 'Rsrq', rsrqVal == null ? '—' : rsrqVal.toFixed(1));
+    txt(prefix + 'Sinr', sinrVal == null ? '—' : sinrVal.toFixed(1));
+    txt(prefix + 'Rssi', rssiVal == null ? '—' : rssiVal.toFixed(1));
+
+    txt(prefix + 'Plmn', m.plmn || '—');
+    txt(prefix + 'Pci', pr && pr.pci != null ? String(pr.pci) : '—');
+    txt(prefix + 'Arfcn', pr && pr.arfcn != null ? String(pr.arfcn) : '—');
+    txt(prefix + 'CellId', m.cell_id != null ? String(m.cell_id) : '—');
+    txt(prefix + 'Tac', m.tac != null ? String(m.tac) : '—');
+
+    if (pr) {
+      const caHint = caList.length ? ` · ${caList.length + 1}CC（+${caList.length} 辅载波）` : '';
+      txt(prefix + 'CarrierMain', `主载波 ${bandLabel(pr)} · ${fmtBwKhz(pr.bandwidth_khz)}${caHint}`);
+    } else {
+      txt(prefix + 'CarrierMain', m.connected ? '蜂窝已连接（等待小区测量）' : '等待主载波注册…');
+    }
+
+    const subBits = [
+      m.roaming == null ? '归属未知' : m.roaming ? '正在漫游' : '归属网络',
+      'APN: ' + (m.apn || '自动'),
+    ];
+    if (m.active_esim_profile) subBits.push('eSIM: ' + m.active_esim_profile);
+    txt(prefix + 'CarrierSub', subBits.join(' · '));
+
+    const caBox = $(prefix + 'CaList');
+    if (!caBox) return;
+    clr(caBox);
+    if (caList.length) {
+      const f1 = (v, u) => v != null ? (v / 10).toFixed(1) + u : '—';
+      caList.forEach((c, idx) => {
+        caBox.appendChild(el('div', { c: 'item-row-box', s: { padding: '9px 12px', gap: '4px' } },
+          el('div', { c: 'row-between' },
+            el('div', { c: 'btn-row' },
+              el('span', { c: 'pill accent mono' }, `SCC ${idx + 1}`),
+              c.rat ? el('span', { c: 'pill' }, ratLabel(c.rat)) : null,
+              el('strong', { c: 'mono' }, `${bandLabel(c)} · ${fmtBwKhz(c.bandwidth_khz)}`),
+            ),
+            el('span', { c: 'mono muted' }, `PCI ${c.pci ?? '—'} · ARFCN ${c.arfcn ?? '—'}`),
+          ),
+          el('div', { c: 'mono muted' },
+            `RSRP ${f1(c.rsrp_dbm_x10, ' dBm')} · RSRQ ${f1(c.rsrq_db_x10, ' dB')} · SINR ${f1(c.sinr_db_x10, ' dB')} · RSSI ${f1(c.rssi_dbm_x10, ' dBm')}`),
+        ));
+      });
+    } else if (showEmptyCaHint) {
+      caBox.appendChild(el('div', { c: 'muted' }, '当前为单载波驻网，触发 2CC / 3CC 载波聚合时将自动显示各辅载波详参。'));
+    }
   }
 
   function setRoamingSwitch(enabled) {
@@ -3586,69 +4419,10 @@ input[type="range"].glass-range {
     ipPill.textContent = ipStack;
     ipPill.className = 'pill ' + (m.ipv4 || m.ipv6 ? 'ok' : '');
 
-    // Overview Row 1 Left: Cellular Signal Card
+    // Overview & Modem: Cellular Signal + True 5G CA + Full Cell Details
     const pr = m.primary;
-    const rb = $('ovRatBadge');
-    if (m.connected && pr && pr.rat) {
-      rb.textContent = ratLabel(pr.rat);
-      rb.className = 'rat-badge ' + (pr.rat === 'nr_sa' ? 'ok' : 'accent');
-    } else if (m.connected) {
-      rb.textContent = '已联网';
-      rb.className = 'rat-badge ok';
-    } else {
-      rb.textContent = '未连接';
-      rb.className = 'rat-badge danger';
-    }
-
-    const rsrpVal = pr && pr.rsrp_dbm_x10 != null ? pr.rsrp_dbm_x10 / 10 : null;
-    const rsrqVal = pr && pr.rsrq_db_x10 != null ? pr.rsrq_db_x10 / 10 : null;
-    const sinrVal = pr && pr.sinr_db_x10 != null ? pr.sinr_db_x10 / 10 : null;
-
-    // 4-bar visual signal meter
-    const litCount = rsrpVal == null ? 0 : rsrpVal >= -85 ? 4 : rsrpVal >= -98 ? 3 : rsrpVal >= -110 ? 2 : 1;
-    const barTone = litCount >= 3 ? '' : litCount === 2 ? ' warn' : ' danger';
-    const bars = $('ovSigBars').querySelectorAll('.signal-bar');
-    bars.forEach((barEl, idx) => {
-      barEl.className = 'signal-bar' + (idx < litCount ? ' lit' + barTone : '');
-    });
-
-    txt('ovCarrier', m.carrier || (m.connected ? '已注册网络' : '无服务'));
-    txt('ovSlotPill', m.sim_slot ? `卡槽 ${m.sim_slot} · ${m.connected ? '已注册' : '待机'}` : '卡槽 —');
-    txt('ovRsrp', rsrpVal == null ? '—' : rsrpVal.toFixed(1));
-    txt('ovRsrq', rsrqVal == null ? '—' : rsrqVal.toFixed(1));
-    txt('ovSinr', sinrVal == null ? '—' : sinrVal.toFixed(1));
-
-    if (pr) {
-      const bwStr = pr.bandwidth_khz != null ? ((pr.bandwidth_khz / 1000).toFixed(pr.bandwidth_khz % 1000 ? 1 : 0) + ' MHz') : '—';
-      const caCnt = Array.isArray(m.ca) ? m.ca.length : 0;
-      txt('ovCarrierMain', `${bandLabel(pr)} · ${bwStr} · PCI ${pr.pci ?? '—'} · ARFCN ${pr.arfcn ?? '—'}${caCnt ? ` · +${caCnt} 辅载波` : ''}`);
-    } else {
-      txt('ovCarrierMain', m.connected ? '蜂窝已连接（等待小区测量）' : '等待主载波注册…');
-    }
-    const subBits = [
-      m.roaming == null ? '归属未知' : m.roaming ? '正在漫游' : '归属网络',
-      'APN: ' + (m.apn || '自动'),
-    ];
-    if (m.active_esim_profile) subBits.push('eSIM: ' + m.active_esim_profile);
-    txt('ovCarrierSub', subBits.join(' · '));
-
-    const caBox = $('ovCaList');
-    clr(caBox);
-    if (Array.isArray(m.ca) && m.ca.length) {
-      for (const c of m.ca) {
-        const f1 = (v, u) => v != null ? (v / 10).toFixed(1) + u : '—';
-        caBox.appendChild(el('div', { c: 'item-row-box', s: { padding: '9px 12px', gap: '4px' } },
-          el('div', { c: 'row-between' },
-            el('div', { c: 'btn-row' },
-              el('span', { c: 'pill accent' }, ratLabel(c.rat)),
-              el('strong', { c: 'mono' }, `${bandLabel(c)} · ${c.bandwidth_khz != null ? (c.bandwidth_khz / 1000) + ' MHz' : '—'}`),
-            ),
-            el('span', { c: 'mono muted' }, `PCI ${c.pci ?? '—'} · ARFCN ${c.arfcn ?? '—'}`),
-          ),
-          el('div', { c: 'mono muted' }, `RSRP ${f1(c.rsrp_dbm_x10, ' dBm')} · RSRQ ${f1(c.rsrq_db_x10, ' dB')} · SINR ${f1(c.sinr_db_x10, ' dB')}`),
-        ));
-      }
-    }
+    renderCellularPanel('ov', m, false);
+    renderCellularPanel('md', m, true);
 
     // Overview Row 1 Right: System Health 2x3
     if (Array.isArray(sy.load_avg_x1000) && sy.load_avg_x1000.length >= 3) {
@@ -4423,13 +5197,16 @@ input[type="range"].glass-range {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       stopPoll();
+      stopTrafficRefresh();
       clearAllRevealed();
     } else if (st.authenticated) {
       if (!st.ws || st.ws.readyState !== WebSocket.OPEN) {
         startPoll();
         connectWs();
       }
+      startTrafficRefresh();
       api('status').then(renderSnap).catch(() => {});
+      loadTrafficHistory(true);
     }
   });
 
@@ -4439,11 +5216,17 @@ input[type="range"].glass-range {
   function lockSession(message) {
     st.authenticated = false;
     stopPoll();
+    stopTrafficRefresh();
     if (st.wsTimer) { clearTimeout(st.wsTimer); st.wsTimer = null; }
     const ws = st.ws;
     st.ws = null;
     if (ws) ws.close();
+    st.trafficHist = null;
+    st.selectedHistDate = null;
+    st.identity = null;
+    st.identityLoaded = false;
     clearAllRevealed();
+    renderTrafficHistory();
     $('passwordForm').reset();
     $('loginForm').reset();
     txt('loginError', message || '');
@@ -4455,11 +5238,14 @@ input[type="range"].glass-range {
     st.authenticated = true;
     if ($('login').open) $('login').close();
     connectWs();
+    startTrafficRefresh();
     const [h, s] = await Promise.all([
       api('health').catch(() => ({ ok: false, mode: 'monitor' })),
       api('status').catch(() => null),
       loadCfg().catch(e => toast('读取配置失败：' + e.message, 'warn')),
       refreshSimSlots(),
+      loadTrafficHistory(true),
+      loadDeviceIdentity(true),
     ]);
     if (h && h.mode) st.healthMode = h.mode;
     if (s) renderSnap(s);
@@ -4532,11 +5318,13 @@ input[type="range"].glass-range {
           api('health').catch(() => null),
           api('status'),
           loadCfg().catch(() => {}),
+          loadTrafficHistory(true),
         ]);
         if (h && h.mode) st.healthMode = h.mode;
         renderSnap(s);
         if (st.tab === 'esim') await refEsimAll();
         if (st.tab === 'sms') await loadSms(st.smSlot);
+        if (st.tab === 'security') await loadDeviceIdentity(true);
         toast('状态已刷新', 'ok', 1600);
       } catch (err) {
         toast('刷新失败：' + err.message, 'danger');
@@ -4544,6 +5332,15 @@ input[type="range"].glass-range {
         btn.classList.remove('is-busy');
       }
     };
+
+    $('histRefreshBtn').onclick = e => runAction(e.currentTarget, async () => {
+      await loadTrafficHistory(false);
+      toast('历史流量账本已刷新', 'ok', 1600);
+    });
+    $('idRefreshBtn').onclick = e => runAction(e.currentTarget, async () => {
+      await loadDeviceIdentity(false);
+      toast('设备识别码已刷新', 'ok', 1600);
+    });
 
     $('polarityToggleBtn').onclick = () => {
       const cur = MuOptics.getState().effectivePolarity;

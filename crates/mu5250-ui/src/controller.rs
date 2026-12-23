@@ -5,16 +5,18 @@ use crate::{
     Action, MainWindow,
 };
 use mu5250_proto::{
-    config::{BandSelection, ChargePolicy, NetworkMode, ProxyMode},
+    config::{BandSelection, ChargePolicy, NetworkMode, ProxyMode, WifiBand, WifiBandwidth, WifiConfig},
     esim::{EsimProfile, SimKind, SimSlot, SimSlotInfo},
     ipc::ErrorCode,
     sms::SmsMessage,
+    telemetry::{DeviceIdentity, TrafficHistory, WifiClient},
     IpcEvent, IpcRequest, IpcResponse,
 };
 use slint::Model;
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
+const SECRET_REVEAL_SECS: u64 = 15;
+
 pub struct Controller {
     slot: SimSlot,
     slots: Vec<SimSlotInfo>,
@@ -22,13 +24,57 @@ pub struct Controller {
     sms_messages: Vec<SmsMessage>,
     carrier: Option<String>,
     active_esim_profile: Option<String>,
+    wifi_clients: Vec<WifiClient>,
+    wifi_blacklist: Vec<String>,
+    wifi_enabled: bool,
+    wifi_ssid: String,
+    wifi_band: WifiBand,
+    wifi_channel: u16,
+    wifi_bandwidth: WifiBandwidth,
+    traffic_history: Option<TrafficHistory>,
+    device_identity: Option<DeviceIdentity>,
     refresh_pending: bool,
     sms_refresh_pending: bool,
+    traffic_refresh_pending: bool,
     sms_event_seen: bool,
     sleeping: bool,
     wallpaper_id: usize,
     waveform: WaveformHistory,
     pub toast_expiry: Option<Instant>,
+    pub qr_pass_expiry: Option<Instant>,
+    pub identity_reveal_expiry: Option<Instant>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            slot: SimSlot::default(),
+            slots: Vec::new(),
+            profiles: Vec::new(),
+            sms_messages: Vec::new(),
+            carrier: None,
+            active_esim_profile: None,
+            wifi_clients: Vec::new(),
+            wifi_blacklist: Vec::new(),
+            wifi_enabled: true,
+            wifi_ssid: "MU5250".into(),
+            wifi_band: WifiBand::Ghz5,
+            wifi_channel: 149,
+            wifi_bandwidth: WifiBandwidth::Eht80,
+            traffic_history: None,
+            device_identity: None,
+            refresh_pending: false,
+            sms_refresh_pending: false,
+            traffic_refresh_pending: false,
+            sms_event_seen: false,
+            sleeping: false,
+            wallpaper_id: 0,
+            waveform: WaveformHistory::default(),
+            toast_expiry: None,
+            qr_pass_expiry: None,
+            identity_reveal_expiry: None,
+        }
+    }
 }
 
 const NETWORKS: [NetworkMode; 4] = [
@@ -59,25 +105,151 @@ impl Controller {
         self.toast_expiry = Some(Instant::now() + Duration::from_secs(2));
     }
 
+    fn hide_secrets(&mut self, ui: &MainWindow) {
+        self.qr_pass_expiry = None;
+        self.identity_reveal_expiry = None;
+        ui.set_qr_pass_revealed(false);
+        ui.set_qr_pass_countdown(0);
+        ui.set_identity_revealed(false);
+        ui.set_identity_countdown(0);
+        if let Some(id) = &self.device_identity {
+            model::device_identity(ui, id, false);
+        }
+    }
+
+    /// Advances toast and 15-second secret reveal timers, returning the delay until the next tick.
+    pub fn tick(&mut self, ui: &MainWindow, now: Instant) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        let mut schedule = |d: Duration| {
+            next = Some(next.map_or(d, |cur| cur.min(d)));
+        };
+
+        if let Some(end) = self.toast_expiry {
+            if now >= end {
+                ui.set_toast("".into());
+                self.toast_expiry = None;
+            } else {
+                schedule(end - now);
+            }
+        }
+
+        if let Some(end) = self.qr_pass_expiry {
+            if now >= end {
+                self.qr_pass_expiry = None;
+                ui.set_qr_pass_revealed(false);
+                ui.set_qr_pass_countdown(0);
+            } else {
+                let rem = end.saturating_duration_since(now);
+                let secs = rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0));
+                ui.set_qr_pass_countdown(secs.clamp(1, SECRET_REVEAL_SECS) as i32);
+                schedule(rem.min(Duration::from_millis(500)));
+            }
+        }
+
+        if let Some(end) = self.identity_reveal_expiry {
+            if now >= end {
+                self.identity_reveal_expiry = None;
+                ui.set_identity_revealed(false);
+                ui.set_identity_countdown(0);
+                if let Some(id) = &self.device_identity {
+                    model::device_identity(ui, id, false);
+                }
+            } else {
+                let rem = end.saturating_duration_since(now);
+                let secs = rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0));
+                ui.set_identity_countdown(secs.clamp(1, SECRET_REVEAL_SECS) as i32);
+                schedule(rem.min(Duration::from_millis(500)));
+            }
+        }
+
+        next
+    }
+
     pub fn action(&mut self, ui: &MainWindow, action: Action, value: i32) -> Option<IpcRequest> {
         use IpcRequest::*;
         let index = value as usize;
-        if action == Action::Timeout {
-            ui.set_timeout(value);
-            self.toast(ui, "息屏时间已更新", false);
-            return None;
+        match action {
+            Action::Timeout => {
+                ui.set_timeout(value);
+                self.toast(ui, "息屏时间已更新", false);
+                return None;
+            }
+            Action::Wallpaper => {
+                let id = value.rem_euclid(WALLPAPER_COUNT as i32) as usize;
+                self.wallpaper_id = id;
+                let theme = wallpaper::apply(ui, id);
+                ui.set_waveform(self.waveform.render(theme.accent));
+                if let Some(history) = &self.traffic_history {
+                    model::traffic_history(ui, history, theme.accent);
+                }
+                self.toast(ui, &format!("壁纸已切换 · {}", theme.label), false);
+                return None;
+            }
+            Action::Back => {
+                self.hide_secrets(ui);
+                return None;
+            }
+            Action::OpenSubpage => {
+                if value != 1 {
+                    self.qr_pass_expiry = None;
+                    ui.set_qr_pass_revealed(false);
+                    ui.set_qr_pass_countdown(0);
+                }
+                if value != 11 {
+                    self.identity_reveal_expiry = None;
+                    ui.set_identity_revealed(false);
+                    ui.set_identity_countdown(0);
+                    if let Some(id) = &self.device_identity {
+                        model::device_identity(ui, id, false);
+                    }
+                }
+                if !ui.get_online() {
+                    return None;
+                }
+                return match value {
+                    1 => Some(GetWifiCredentials),
+                    4 => Some(GetTrafficHistory),
+                    9..=11 => Some(GetDeviceIdentity),
+                    _ => None,
+                };
+            }
+            Action::ToggleQrPass => {
+                if ui.get_qr_pass_revealed() {
+                    self.qr_pass_expiry = None;
+                    ui.set_qr_pass_revealed(false);
+                    ui.set_qr_pass_countdown(0);
+                } else {
+                    self.qr_pass_expiry = Some(Instant::now() + Duration::from_secs(SECRET_REVEAL_SECS));
+                    ui.set_qr_pass_revealed(true);
+                    ui.set_qr_pass_countdown(SECRET_REVEAL_SECS as i32);
+                }
+                return None;
+            }
+            Action::ToggleIdentity => {
+                if value == 0 {
+                    self.identity_reveal_expiry = None;
+                    ui.set_identity_revealed(false);
+                    ui.set_identity_countdown(0);
+                    if let Some(id) = &self.device_identity {
+                        model::device_identity(ui, id, false);
+                    }
+                } else {
+                    self.identity_reveal_expiry =
+                        Some(Instant::now() + Duration::from_secs(SECRET_REVEAL_SECS));
+                    ui.set_identity_revealed(true);
+                    ui.set_identity_countdown(SECRET_REVEAL_SECS as i32);
+                    if let Some(id) = &self.device_identity {
+                        model::device_identity(ui, id, true);
+                    }
+                }
+                return None;
+            }
+            Action::Brightness => {
+                ui.set_brightness((ui.get_brightness() + value).clamp(10, 100));
+            }
+            _ => {}
         }
-        if action == Action::Wallpaper {
-            let id = value.rem_euclid(WALLPAPER_COUNT as i32) as usize;
-            self.wallpaper_id = id;
-            let theme = wallpaper::apply(ui, id);
-            ui.set_waveform(self.waveform.render(theme.accent));
-            self.toast(ui, &format!("壁纸已切换 · {}", theme.label), false);
-            return None;
-        }
-        if action == Action::Brightness {
-            ui.set_brightness((ui.get_brightness() + value).clamp(10, 100));
-        }
+
         if !ui.get_online() {
             self.toast(ui, "设备服务离线", true);
             return None;
@@ -113,6 +285,69 @@ impl Controller {
             Action::Wifi => SetWifiEnabled {
                 enabled: value != 0,
             },
+            Action::WifiBandwidth => {
+                let bandwidth = match value {
+                    20 => WifiBandwidth::Eht20,
+                    40 => WifiBandwidth::Eht40,
+                    80 => WifiBandwidth::Eht80,
+                    160 => WifiBandwidth::Eht160,
+                    _ => return None,
+                };
+                let (band, channel) = if matches!(bandwidth, WifiBandwidth::Eht80 | WifiBandwidth::Eht160)
+                    && self.wifi_band == WifiBand::Ghz2_4
+                {
+                    (WifiBand::Ghz5, 149)
+                } else {
+                    (self.wifi_band, self.wifi_channel)
+                };
+                SetWifiConfig {
+                    config: WifiConfig {
+                        enabled: self.wifi_enabled,
+                        ssid: self.wifi_ssid.clone(),
+                        passphrase: None,
+                        band,
+                        channel,
+                        bandwidth,
+                        blacklist: self.wifi_blacklist.clone(),
+                    },
+                }
+            }
+            Action::WifiChannel => {
+                let ch = u16::try_from(value).ok()?;
+                let band = if ch >= 32 {
+                    WifiBand::Ghz5
+                } else {
+                    WifiBand::Ghz2_4
+                };
+                let bandwidth = if band == WifiBand::Ghz2_4
+                    && matches!(
+                        self.wifi_bandwidth,
+                        WifiBandwidth::Eht80 | WifiBandwidth::Eht160
+                    ) {
+                    WifiBandwidth::Eht40
+                } else {
+                    self.wifi_bandwidth
+                };
+                SetWifiConfig {
+                    config: WifiConfig {
+                        enabled: self.wifi_enabled,
+                        ssid: self.wifi_ssid.clone(),
+                        passphrase: None,
+                        band,
+                        channel: ch,
+                        bandwidth,
+                        blacklist: self.wifi_blacklist.clone(),
+                    },
+                }
+            }
+            Action::BlockClient => {
+                let mac = self.wifi_clients.get(index)?.mac.clone();
+                BlockWifiClient { mac }
+            }
+            Action::UnblockClient => {
+                let mac = self.wifi_blacklist.get(index)?.clone();
+                UnblockWifiClient { mac }
+            }
             Action::Proxy => SetProxyMode {
                 mode: *PROXIES.get(index)?,
             },
@@ -134,6 +369,10 @@ impl Controller {
                 self.sms_refresh_pending = true;
                 ListSms { slot }
             }
+            Action::RefreshTraffic => {
+                self.traffic_refresh_pending = true;
+                GetTrafficHistory
+            }
             Action::Enable => EnableEsimProfile {
                 slot,
                 iccid: self.profiles.get(index)?.iccid.clone(),
@@ -144,7 +383,12 @@ impl Controller {
             Action::Stock => SwitchToStock,
             Action::Reboot => Reboot,
             Action::Poweroff => Shutdown,
-            Action::Timeout | Action::Wallpaper => unreachable!(),
+            Action::Timeout
+            | Action::Wallpaper
+            | Action::OpenSubpage
+            | Action::Back
+            | Action::ToggleQrPass
+            | Action::ToggleIdentity => unreachable!(),
         };
         self.toast(ui, "正在发送请求...", false);
         Some(req)
@@ -240,6 +484,9 @@ impl Controller {
 
     pub fn sleep(&mut self, ui: &MainWindow, sleeping: bool) -> Vec<IpcRequest> {
         self.sleeping = sleeping;
+        if sleeping {
+            self.hide_secrets(ui);
+        }
         if !ui.get_online() {
             return vec![];
         }
@@ -285,6 +532,8 @@ impl Controller {
                 if !online {
                     ui.set_confirm(-1);
                     ui.set_apn_picker(false);
+                    ui.set_block_confirm_index(-1);
+                    self.hide_secrets(ui);
                     model::sync_status_title(ui);
                     self.toast(ui, "设备服务已断开", true);
                 } else {
@@ -292,6 +541,9 @@ impl Controller {
                     self.slots.clear();
                     self.carrier = None;
                     self.active_esim_profile = None;
+                    self.wifi_clients.clear();
+                    self.wifi_blacklist.clear();
+                    self.traffic_history = None;
                     self.waveform.clear();
                     let accent = wallpaper::theme(self.wallpaper_id).accent;
                     ui.set_waveform(self.waveform.render(accent));
@@ -304,6 +556,7 @@ impl Controller {
                     if self.sleeping {
                         return vec![Unsubscribe];
                     }
+                    return vec![GetTrafficHistory];
                 }
             }
             Event(IpcEvent::ScreenControl {
@@ -316,17 +569,75 @@ impl Controller {
             | Reply(_, IpcResponse::Status { snapshot }) => {
                 self.carrier = snapshot.modem.carrier.clone();
                 self.active_esim_profile = snapshot.modem.active_esim_profile.clone();
+                self.wifi_enabled = snapshot.wifi.enabled;
+                if let Some(ssid) = &snapshot.wifi.ssid {
+                    if !ssid.is_empty() {
+                        self.wifi_ssid = ssid.clone();
+                    }
+                }
+                if let Some(band) = snapshot.wifi.band {
+                    self.wifi_band = band;
+                }
+                if let Some(ch) = snapshot.wifi.channel {
+                    self.wifi_channel = ch;
+                }
+                if let Some(bw) = snapshot.wifi.bandwidth {
+                    self.wifi_bandwidth = bw;
+                }
+                self.wifi_clients = snapshot.wifi.clients.clone();
+                self.wifi_blacklist = snapshot.wifi.blacklist.clone();
+
                 self.waveform
                     .push((snapshot.traffic.downlink_bps as f64 / 1e6) as f32);
                 let accent = wallpaper::theme(self.wallpaper_id).accent;
                 ui.set_waveform(self.waveform.render(accent));
-                model::telemetry(ui, &snapshot);
+                model::telemetry_with_history_flag(ui, &snapshot, self.traffic_history.is_some());
                 if let Some(slot) = snapshot.modem.sim_slot {
                     let requests = self.select(ui, slot);
                     self.sync_sim_state(ui);
                     return requests;
                 }
                 self.sync_sim_state(ui);
+            }
+            Reply(
+                _,
+                IpcResponse::WifiCredentials {
+                    ssid,
+                    passphrase,
+                    band,
+                    channel,
+                    bandwidth,
+                    enabled,
+                },
+            ) => {
+                self.wifi_enabled = enabled;
+                if !ssid.is_empty() {
+                    self.wifi_ssid = ssid.clone();
+                }
+                self.wifi_band = band;
+                self.wifi_channel = channel;
+                self.wifi_bandwidth = bandwidth;
+                ui.set_wifi(enabled);
+                model::wifi_credentials(
+                    ui,
+                    &ssid,
+                    passphrase.as_deref(),
+                    band,
+                    channel,
+                    bandwidth,
+                );
+            }
+            Reply(_, IpcResponse::TrafficHistory { history }) => {
+                let accent = wallpaper::theme(self.wallpaper_id).accent;
+                model::traffic_history(ui, &history, accent);
+                self.traffic_history = Some(history);
+                if std::mem::take(&mut self.traffic_refresh_pending) {
+                    self.toast(ui, "流量账本已刷新", false);
+                }
+            }
+            Reply(_, IpcResponse::DeviceIdentity { identity }) => {
+                model::device_identity(ui, &identity, ui.get_identity_revealed());
+                self.device_identity = Some(identity);
             }
             Event(IpcEvent::SimSlotsChanged { slots })
             | Reply(_, IpcResponse::SimSlots { slots }) => return self.slots(ui, &slots),
@@ -351,7 +662,6 @@ impl Controller {
                 let mut incoming: Vec<SmsMessage> =
                     messages.into_iter().filter(|m| m.slot == slot).collect();
                 if !manual && self.sms_event_seen {
-                    // Merge older snapshot with already-received live SMS without overwriting newer entries.
                     for msg in incoming {
                         if let Some(existing) = self.sms_messages.iter_mut().find(|m| m.id == msg.id)
                         {
@@ -385,7 +695,34 @@ impl Controller {
                     SetDataRoaming { enabled } => ui.set_roaming_enabled(enabled),
                     SetApn { apn } => model::set_apn(ui, apn.as_deref()),
                     SetChargePolicy { policy } => ui.set_charge(policy as i32),
-                    SetWifiEnabled { enabled } => ui.set_wifi(enabled),
+                    SetWifiEnabled { enabled } => {
+                        self.wifi_enabled = enabled;
+                        ui.set_wifi(enabled);
+                    }
+                    SetWifiConfig { config } => {
+                        self.wifi_enabled = config.enabled;
+                        self.wifi_ssid = config.ssid;
+                        self.wifi_band = config.band;
+                        self.wifi_channel = config.channel;
+                        self.wifi_bandwidth = config.bandwidth;
+                        ui.set_wifi_channel(config.channel as i32);
+                        ui.set_wifi_bw_mhz(match config.bandwidth {
+                            WifiBandwidth::Eht20 => 20,
+                            WifiBandwidth::Eht40 => 40,
+                            WifiBandwidth::Eht80 => 80,
+                            WifiBandwidth::Eht160 => 160,
+                        });
+                        self.toast(ui, "Wi-Fi 设置已更新", false);
+                        return vec![GetStatus];
+                    }
+                    BlockWifiClient { .. } => {
+                        self.toast(ui, "已拉黑并断开设备", false);
+                        return vec![GetStatus];
+                    }
+                    UnblockWifiClient { .. } => {
+                        self.toast(ui, "已解除黑名单", false);
+                        return vec![GetStatus];
+                    }
                     SetProxyMode { mode } => {
                         ui.set_has_proxy(true);
                         ui.set_proxy(mode as i32);
@@ -418,6 +755,12 @@ impl Controller {
                 if let ListSms { slot } = req {
                     if slot == self.slot {
                         self.sms_refresh_pending = false;
+                    }
+                }
+                if matches!(req, GetTrafficHistory) {
+                    let manual = std::mem::take(&mut self.traffic_refresh_pending);
+                    if !manual && code == ErrorCode::Unsupported {
+                        return vec![];
                     }
                 }
                 self.toast(

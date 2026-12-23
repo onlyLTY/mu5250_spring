@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 pub const WALLPAPER_COUNT: usize = 5;
 pub const WAVEFORM_WIDTH: usize = 296;
-pub const WAVEFORM_HEIGHT: usize = 34;
+pub const WAVEFORM_HEIGHT: usize = 38;
 pub const WAVEFORM_CAPACITY: usize = 24;
 
 // 4x4 Bayer threshold matrix (0..15). Centered amplitude is ~±4/255, matching
@@ -635,13 +635,13 @@ impl WaveformHistory {
             *cy = y_of(val.max(0.0)).clamp(2.0, h as f32 - 3.0);
         }
 
-        // Line highlight mixes white with accent for crisp luminous visibility on all wallpapers.
-        let stroke_r = ((accent[0] as u16 + 255 * 2) / 3) as f32;
-        let stroke_g = ((accent[1] as u16 + 255 * 2) / 3) as f32;
-        let stroke_b = ((accent[2] as u16 + 255 * 2) / 3) as f32;
-        let fill_r = accent[0] as f32;
-        let fill_g = accent[1] as f32;
-        let fill_b = accent[2] as f32;
+        // Pure luminous white stroke + soft white-tinted fade beneath curve (matches reference look).
+        let stroke_r = ((accent[0] as u16 + 255 * 4) / 5) as f32;
+        let stroke_g = ((accent[1] as u16 + 255 * 4) / 5) as f32;
+        let stroke_b = ((accent[2] as u16 + 255 * 4) / 5) as f32;
+        let fill_r = ((accent[0] as u16 + 255 * 2) / 3) as f32;
+        let fill_g = ((accent[1] as u16 + 255 * 2) / 3) as f32;
+        let fill_b = ((accent[2] as u16 + 255 * 2) / 3) as f32;
 
         for y in 0..h {
             let yf = y as f32 + 0.5;
@@ -653,11 +653,11 @@ impl WaveformHistory {
                     .min(((w - 1 - x) as f32) / 14.0)
                     .clamp(0.0, 1.0);
                 // Anti-aliased luminous stroke (~1.6px half-width)
-                let line_cov = (1.65 - dist.abs()).clamp(0.0, 1.0) * 0.92;
-                // Soft vertical gradient fill underneath curve
+                let line_cov = (1.65 - dist.abs()).clamp(0.0, 1.0) * 0.94;
+                // Soft vertical gradient fill underneath curve fading smoothly to zero at bottom
                 let fill_cov = if dist > 0.0 {
                     let frac = (1.0 - (yf - cy) / (h as f32 - cy).max(1.0)).clamp(0.0, 1.0);
-                    frac * frac * 0.34
+                    frac * frac * 0.24
                 } else {
                     0.0
                 };

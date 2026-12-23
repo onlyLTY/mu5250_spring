@@ -32,6 +32,8 @@ const POSTS: &[(&str, &str)] = &[
     ("/api/modem/bands", "lock_bands"),
     ("/api/modem/unlock-bands", "unlock_bands"),
     ("/api/wifi/toggle", "set_wifi_enabled"),
+    ("/api/wifi/blacklist/add", "block_wifi_client"),
+    ("/api/wifi/blacklist/remove", "unblock_wifi_client"),
     ("/api/power/charge-policy", "set_charge_policy"),
     ("/api/screen/brightness", "set_brightness"),
     ("/api/screen/power", "set_screen_power"),
@@ -137,6 +139,14 @@ pub fn router(app: App) -> Router {
         )
         .route("/api/ws", get(ws))
         .route("/api/config", get(config).put(save))
+        .route(
+            "/api/traffic/history",
+            get(async |State(a): State<App>| dispatch(&a, IpcRequest::GetTrafficHistory).await),
+        )
+        .route(
+            "/api/device/identity",
+            get(async |State(a): State<App>| dispatch(&a, IpcRequest::GetDeviceIdentity).await),
+        )
         .route("/api/wifi/config", put(operation))
         .route(
             "/api/proxy/status",
@@ -361,6 +371,9 @@ async fn subscription(State(app): State<App>, Json(s): Json<Subscription>) -> Re
     done(app.subscribe_proxy(&s.url).await)
 }
 async fn dispatch(app: &App, req: IpcRequest) -> Response {
+    if matches!(req, IpcRequest::GetWifiCredentials) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     static IDS: AtomicU64 = AtomicU64::new(1);
     reply(app.dispatch(IDS.fetch_add(1, Ordering::Relaxed), req).await)
 }
@@ -479,6 +492,117 @@ mod tests {
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WireMessage};
 
     #[tokio::test]
+    async fn wifi_acl_updates_persist_and_roll_back_without_restarting_ap() {
+        struct Hotspot(Arc<std::sync::Mutex<Vec<String>>>);
+        impl Device for Hotspot {
+            fn read(&self, path: &str) -> Option<String> {
+                match path {
+                    "/tmp/mu5250/hostapd/wlan2" => Some(String::new()),
+                    "/data/vendor/wifi/hostapd-wlan2.conf" => {
+                        Some("ssid=Factory\nwpa_passphrase=factory-key\n".into())
+                    }
+                    _ => None,
+                }
+            }
+            fn mkdir(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn save(&self, path: &str, data: &[u8]) -> Result<()> {
+                assert_eq!(path, "/tmp/mu5250/hostapd.deny");
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8(data.to_owned())?);
+                Ok(())
+            }
+            fn run(&self, p: &str, args: &[&str]) -> Result<String> {
+                assert_eq!(p, "hostapd_cli");
+                self.0.lock().unwrap().push(args[4..].join(" "));
+                Ok("OK\n".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let path = dir.path().join("config.toml");
+        let app = App::new_with_wifi(
+            Mode::Takeover,
+            path.clone(),
+            AppConfig::default(),
+            Box::new(Hotspot(log.clone())),
+        )
+        .unwrap();
+        let token = app.auth.login("mu5250".into()).await.unwrap();
+        let routes = router(app.clone());
+        let post = |op, mac: &str| {
+            let request = axum::extract::Request::builder()
+                .method("POST")
+                .uri(format!("/api/wifi/blacklist/{op}"))
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(json!({"mac":mac}).to_string()))
+                .unwrap();
+            routes.clone().oneshot(request)
+        };
+        let mac = "02:03:04:05:aa:bb";
+        assert_eq!(
+            post("add", "00:00:00:00:00:00").await.unwrap().status(),
+            400
+        );
+        assert_eq!(
+            post("add", &mac.to_uppercase()).await.unwrap().status(),
+            200
+        );
+        assert_eq!(post("add", mac).await.unwrap().status(), 200);
+        assert_eq!(AppConfig::load(&path).unwrap().wifi.blacklist, [mac]);
+        assert_eq!(app.status().wifi.blacklist, [mac]);
+        assert_eq!(post("remove", mac).await.unwrap().status(), 200);
+        assert!(app.status().wifi.blacklist.is_empty());
+        assert!(AppConfig::load(&path).unwrap().wifi.blacklist.is_empty());
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                format!("{mac}\n"),
+                format!("deny_acl ADD_MAC {mac}"),
+                format!("deauthenticate {mac}"),
+                format!("disassociate {mac}"),
+                String::new(),
+                format!("deny_acl DEL_MAC {mac}"),
+            ]
+        );
+        std::fs::write(&path, "[invalid").unwrap();
+        assert_eq!(post("add", mac).await.unwrap().status(), 502);
+        assert!(app.config().wifi.blacklist.is_empty());
+        assert!(log
+            .lock()
+            .unwrap()
+            .ends_with(&[String::new(), format!("deny_acl DEL_MAC {mac}")]));
+        assert!(
+            matches!(app.dispatch(1,IpcRequest::GetWifiCredentials).await,
+            IpcResponse::WifiCredentials { ssid, passphrase: Some(pass), .. }
+                if ssid == "Factory" && pass == "factory-key")
+        );
+        assert_eq!(
+            dispatch(&app, IpcRequest::GetWifiCredentials)
+                .await
+                .status(),
+            403
+        );
+        let request = axum::extract::Request::builder()
+            .uri("/api/config")
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = routes.oneshot(request).await.unwrap();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert!(serde_json::from_slice::<AppConfig>(&bytes)
+            .unwrap()
+            .wifi
+            .passphrase
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn modem_settings_are_saved_and_published_while_roaming_is_blocked() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = AppConfig::default();
@@ -559,6 +683,35 @@ mod tests {
                 "{route}"
             );
         }
+        let history: Value = c
+            .get(url("/api/traffic/history"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(history["result"], "traffic_history");
+        assert_eq!(history["history"]["daily"], json!([]));
+        let device: Value = c
+            .get(url("/api/device/identity"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(device["result"], "device_identity");
+        assert_eq!(device["identity"]["model"], "MU5250");
+        assert_eq!(device["identity"]["rated_wh"], "38.32Wh");
+        assert_eq!(
+            c.get(url("/api/wifi/credentials"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
         let mut cfg = app.config();
         cfg.screen.timeout_secs = 99;
         assert_eq!(
@@ -579,6 +732,16 @@ mod tests {
             .unwrap();
         assert_eq!(check.status(), 400);
         for (route, body, expected) in [
+            (
+                "/api/wifi/blacklist/add",
+                json!({"mac":"02:00:00:00:00:01"}),
+                409,
+            ),
+            (
+                "/api/wifi/blacklist/remove",
+                json!({"mac":"02:00:00:00:00:01"}),
+                409,
+            ),
             ("/api/modem/redial", json!({}), 409),
             ("/api/modem/roaming", json!({"enabled":true}), 409),
             ("/api/modem/roaming", json!({"enabled":"on"}), 400),
@@ -697,6 +860,12 @@ mod tests {
         ] {
             for p in ["/", "/api/health", "/api/auth/status"] {
                 check(host, p, "GET", 200).await;
+            }
+            for p in ["/api/traffic/history", "/api/device/identity"] {
+                check(host, p, "GET", 401).await;
+            }
+            for p in ["/api/wifi/blacklist/add", "/api/wifi/blacklist/remove"] {
+                check(host, p, "POST", 401).await;
             }
         }
         for bad in [

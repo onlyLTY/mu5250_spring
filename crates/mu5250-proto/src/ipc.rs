@@ -1,9 +1,12 @@
 //! Unix Domain Socket 上的 NDJSON 协议。客户端按 id 匹配响应，事件可穿插在响应之间。
 
-use crate::config::{BandSelection, ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, WifiConfig};
+use crate::config::{
+    valid_mac, BandSelection, ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, WifiBand,
+    WifiBandwidth, WifiConfig,
+};
 use crate::esim::{ActivationCode, EsimNotification, EsimProfile, EuiccInfo, SimSlot, SimSlotInfo};
 use crate::sms::{SendSmsRequest, SmsMessage};
-use crate::telemetry::TelemetrySnapshot;
+use crate::telemetry::{DeviceIdentity, TelemetrySnapshot, TrafficHistory};
 use crate::SecretString;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read};
@@ -25,6 +28,16 @@ pub enum IpcMessage {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
     GetStatus,
+    GetTrafficHistory,
+    GetDeviceIdentity,
+    /// 仅用于本机 Unix 套接字上的屏幕配网。
+    GetWifiCredentials,
+    BlockWifiClient {
+        mac: String,
+    },
+    UnblockWifiClient {
+        mac: String,
+    },
     /// 独立于遥测的屏幕控制订阅，连接关闭时自动释放。
     RegisterScreen,
     Subscribe {
@@ -139,6 +152,13 @@ pub enum ErrorCode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "IPC 公共接口直接返回 DeviceIdentity 值"
+    )
+)]
 pub enum IpcResponse {
     Ok,
     Error {
@@ -147,6 +167,20 @@ pub enum IpcResponse {
     },
     Status {
         snapshot: Box<TelemetrySnapshot>,
+    },
+    WifiCredentials {
+        ssid: String,
+        passphrase: Option<String>,
+        band: WifiBand,
+        channel: u16,
+        bandwidth: WifiBandwidth,
+        enabled: bool,
+    },
+    TrafficHistory {
+        history: TrafficHistory,
+    },
+    DeviceIdentity {
+        identity: DeviceIdentity,
     },
     SmsList {
         messages: Vec<SmsMessage>,
@@ -249,6 +283,9 @@ impl IpcRequest {
                 "锁频需要至少一个有效频段"
             }
             SetWifiConfig { config } if config.validate().is_err() => "Wi-Fi 配置无效",
+            BlockWifiClient { mac } | UnblockWifiClient { mac } if !valid_mac(mac) => {
+                "无效的 Wi-Fi 客户端 MAC 地址"
+            }
             SendSms { message } if message.to.trim().is_empty() || message.text.is_empty() => {
                 "收件人和短信内容不能为空"
             }
