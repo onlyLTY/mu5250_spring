@@ -7,6 +7,9 @@ use mu5250_proto::{
 };
 use std::{fmt::Write, time::Duration};
 
+mod probe;
+pub use probe::HostnameResolver;
+
 const INI: &str = "/etc/misc/wifi/WCNSS_qcom_cfg.ini";
 const RAM_INI: &str = "/tmp/mu5250/WCNSS_qcom_cfg.ini";
 const CONF: &str = "/tmp/mu5250/hostapd.conf";

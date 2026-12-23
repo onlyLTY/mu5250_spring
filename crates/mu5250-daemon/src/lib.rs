@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use mu5250_proto::{
     config::*,
     ipc::{ErrorCode, IpcEvent, IpcMessage, IpcRequest, IpcResponse},
-    telemetry::{ProxyTelemetry, RunningMode, TelemetrySnapshot},
+    telemetry::{ProxyTelemetry, RunningMode, TelemetrySnapshot, WifiTelemetry},
 };
 use mu5250_qmi::{codec::QmiError, euicc::apdu::NotEuicc, nas::Nas};
 use mu5250_sys::{firewall::Firewall, lan, net, power, proxy, time, wifi, Device, Linux, Services};
@@ -47,6 +47,7 @@ pub struct Inner {
     stop: watch::Sender<Option<Action>>,
     ready: watch::Sender<bool>,
     state: Mutex<Runtime>,
+    hostnames: std::sync::Mutex<wifi::HostnameResolver>,
     traffic: Mutex<traffic::Ledger>,
     sms: modem::Sms,
     device: Box<dyn Device>,
@@ -121,6 +122,7 @@ impl App {
             stop: watch::channel(None).0,
             ready: watch::channel(mode == Mode::Monitor).0,
             state: Mutex::new(Runtime::default()),
+            hostnames: std::sync::Mutex::default(),
             tuning: Mutex::new(power::Tuning::default()),
             charging: Mutex::new(power::Charging::default()),
         })))
@@ -294,9 +296,13 @@ impl App {
             });
         }
     }
+    fn resolve_wifi(&self, mut wifi: WifiTelemetry) -> WifiTelemetry {
+        self.hostnames.lock().unwrap().resolve(&mut wifi.clients);
+        wifi
+    }
     fn sample_stock_network(&self, d: &dyn Device) {
         let (ipv4, ipv6) = net::wan_addresses(d);
-        let wifi = wifi::stock_status(d);
+        let wifi = self.resolve_wifi(wifi::stock_status(d));
         self.snapshot.send_modify(|s| {
             s.modem.connected = ipv4.is_some() || ipv6.is_some();
             s.modem.ipv4 = ipv4;
@@ -698,10 +704,16 @@ impl Runtime {
                 tracing::warn!("Wi-Fi 启动失败，{e:#}")
             }
         }
-        let wifi = self.wifi.status(&*app.device, &c.wifi);
-        self.supervise_ipacm(&Linux, wifi.enabled, Instant::now());
-        app.snapshot.send_modify(|s| s.wifi = wifi);
+        self.sample_takeover_wifi(app, &c.wifi).await?;
         self.tick_link(app, &c.modem).await
+    }
+    async fn sample_takeover_wifi(&mut self, app: &App, cfg: &WifiConfig) -> Result<()> {
+        let wifi = self.wifi.status(&*app.device, cfg);
+        self.supervise_ipacm(&Linux, wifi.enabled, Instant::now());
+        let worker = app.clone();
+        let wifi = tokio::task::spawn_blocking(move || worker.resolve_wifi(wifi)).await?;
+        app.snapshot.send_modify(|s| s.wifi = wifi);
+        Ok(())
     }
     async fn tick_link(&mut self, app: &App, c: &ModemConfig) -> Result<()> {
         if self.enforce_roaming(app, c).await? {
@@ -1176,6 +1188,7 @@ mod boot_tests {
                     match path {
                         "/sys/class/net/wlan2/operstate" => self.1,
                         "/sys/class/net/wlan0/operstate" => "down",
+                        "/tmp/dhcp.leases" => "0 02:00:00:00:00:01 127.0.0.1 * *",
                         _ => return None,
                     }
                     .to_owned(),
@@ -1185,7 +1198,7 @@ mod boot_tests {
                 Ok(match (cmd, args) {
                     ("ip", ["addr", "show", "dev", "rmnet_data0"]) => self.0,
                     ("iw", ["dev", "wlan2", "info"]) => "type AP\nssid B31 5G",
-                    ("iw", ["dev", "wlan2", "station", "dump"]) => "",
+                    ("iw", ["dev", "wlan2", "station", "dump"]) => "Station 02:00:00:00:00:01",
                     _ => panic!("unexpected command {cmd} {args:?}"),
                 }
                 .to_owned())
@@ -1198,6 +1211,10 @@ mod boot_tests {
             AppConfig::default(),
         )
         .unwrap();
+        *app.hostnames.lock().unwrap() = wifi::HostnameResolver::with_probe(|ip| {
+            assert_eq!(ip, std::net::Ipv4Addr::LOCALHOST);
+            Some("phone".into())
+        });
         app.snapshot
             .send_modify(|s| s.modem.carrier = Some("中国联通".into()));
         app.sample_stock_network(&Stock("inet 10.1.2.3/30 scope global", "up"));
@@ -1205,6 +1222,7 @@ mod boot_tests {
         assert!(s.modem.connected && s.wifi.enabled);
         assert_eq!(s.modem.ipv4.unwrap().to_string(), "10.1.2.3");
         assert_eq!(s.wifi.ssid.as_deref(), Some("B31 5G"));
+        assert_eq!(s.wifi.clients[0].hostname.as_deref(), Some("phone"));
 
         app.sample_stock_network(&Stock("inet6 2408::1/64 scope global", "down"));
         let s = app.status();
@@ -1216,6 +1234,50 @@ mod boot_tests {
         let s = app.status();
         assert!(!s.modem.connected && s.modem.ipv4.is_none() && s.modem.ipv6.is_none());
         assert_eq!(s.modem.carrier.as_deref(), Some("中国联通"));
+    }
+
+    #[tokio::test]
+    async fn takeover_resolves_missing_names_off_the_async_thread_and_reuses_them() {
+        struct Hotspot;
+        impl Device for Hotspot {
+            fn read(&self, path: &str) -> Option<String> {
+                (path == "/tmp/mu5250/dnsmasq.leases")
+                    .then(|| "0 02:00:00:00:00:01 127.0.0.1 * *".into())
+            }
+            fn run(&self, cmd: &str, args: &[&str]) -> Result<String> {
+                Ok(match (cmd, args.last()) {
+                    ("hostapd_cli", Some(&"status")) => "state=ENABLED",
+                    ("hostapd_cli", Some(&"all_sta")) => "02:00:00:00:00:01",
+                    _ => "",
+                }
+                .into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new_with_device(
+            Mode::Takeover,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+            Box::new(Hotspot),
+        )
+        .unwrap();
+        let async_thread = std::thread::current().id();
+        let mut name = Some("laptop".to_owned());
+        *app.hostnames.lock().unwrap() = wifi::HostnameResolver::with_probe(move |ip| {
+            assert_ne!(std::thread::current().id(), async_thread);
+            assert_eq!(ip, std::net::Ipv4Addr::LOCALHOST);
+            name.take()
+        });
+        let mut rt = Runtime::default();
+        for _ in 0..2 {
+            rt.sample_takeover_wifi(&app, &app.config().wifi)
+                .await
+                .unwrap();
+            assert_eq!(
+                app.status().wifi.clients[0].hostname.as_deref(),
+                Some("laptop")
+            );
+        }
     }
 
     #[tokio::test]
