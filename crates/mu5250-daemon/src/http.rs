@@ -35,6 +35,9 @@ const POSTS: &[(&str, &str)] = &[
     ("/api/wifi/blacklist/add", "block_wifi_client"),
     ("/api/wifi/blacklist/remove", "unblock_wifi_client"),
     ("/api/power/charge-policy", "set_charge_policy"),
+    ("/api/power/typec-role", "swap_typec_power_role"),
+    ("/api/power/powerbank", "set_powerbank_enabled"),
+    ("/api/power/usb-mode", "set_usb_mode"),
     ("/api/screen/brightness", "set_brightness"),
     ("/api/screen/power", "set_screen_power"),
     ("/api/proxy/start", "start_proxy"),
@@ -376,9 +379,15 @@ async fn dispatch(app: &App, req: IpcRequest) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     static IDS: AtomicU64 = AtomicU64::new(1);
-    let mark_read = matches!(req, IpcRequest::MarkSmsRead { .. });
+    let simple_ok = matches!(
+        req,
+        IpcRequest::MarkSmsRead { .. }
+            | IpcRequest::SwapTypecPowerRole { .. }
+            | IpcRequest::SetPowerbankEnabled { .. }
+            | IpcRequest::SetUsbMode { .. }
+    );
     match app.dispatch(IDS.fetch_add(1, Ordering::Relaxed), req).await {
-        IpcResponse::Ok if mark_read => Json(json!({"ok": true})).into_response(),
+        IpcResponse::Ok if simple_ok => Json(json!({"ok": true})).into_response(),
         response => reply(response),
     }
 }
@@ -506,6 +515,86 @@ mod tests {
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WireMessage};
 
     #[tokio::test]
+    async fn power_routes_authenticate_validate_and_publish_live_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (app, _) = power_control::tests::fixture(path.clone(), AppConfig::default());
+        let token = app.auth.login("mu5250".into()).await.unwrap();
+        let routes = router(app.clone());
+        let post = |op: &str, body: Value, auth: bool| {
+            let mut request = axum::extract::Request::builder()
+                .method("POST")
+                .uri(format!("/api/power/{op}"))
+                .header("host", "localhost");
+            if auth {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            routes
+                .clone()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        };
+        for (op, body) in [
+            ("typec-role", json!({"to_source": true})),
+            ("powerbank", json!({"enabled": true})),
+            ("usb-mode", json!({"mode": "charging"})),
+        ] {
+            assert_eq!(post(op, body.clone(), false).await.unwrap().status(), 401);
+            assert_eq!(post(op, json!({}), true).await.unwrap().status(), 400);
+            let response = post(op, body, true).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"ok":true})
+            );
+            if op == "typec-role" {
+                assert!(!path.exists());
+                assert_eq!(
+                    app.status().battery.typec_power_role,
+                    mu5250_proto::telemetry::TypecPowerRole::Source
+                );
+            }
+        }
+        let response = post("usb-mode", json!({"mode":"debug"}), true)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["message"],
+            "请先关闭充电宝模式"
+        );
+        assert_eq!(
+            post("usb-mode", json!({"mode":"invalid"}), true)
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        let power = AppConfig::load(&path).unwrap().power;
+        assert!(power.powerbank_enabled);
+        assert_eq!(power.usb_mode, Some(UsbMode::Charging));
+        assert_eq!(
+            post("powerbank", json!({"enabled":false}), true)
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        for mode in [UsbMode::Auto, UsbMode::Rndis, UsbMode::Debug] {
+            assert_eq!(
+                post("usb-mode", json!({"mode":mode}), true)
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(app.status().battery.usb_mode, Some(mode));
+            assert_eq!(AppConfig::load(&path).unwrap().power.usb_mode, Some(mode));
+        }
+    }
+
+    #[tokio::test]
     async fn wifi_acl_updates_persist_and_roll_back_without_restarting_ap() {
         struct Hotspot(Arc<std::sync::Mutex<Vec<String>>>);
         impl Device for Hotspot {
@@ -538,7 +627,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let path = dir.path().join("config.toml");
-        let app = App::new_with_wifi(
+        let app = App::new_with_device(
             Mode::Takeover,
             path.clone(),
             AppConfig::default(),

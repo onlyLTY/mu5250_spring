@@ -71,6 +71,22 @@ fn all_requests_roundtrip() {
         SetChargePolicy {
             policy: ChargePolicy::Bypass,
         },
+        SwapTypecPowerRole { to_source: true },
+        SwapTypecPowerRole { to_source: false },
+        SetPowerbankEnabled { enabled: true },
+        SetPowerbankEnabled { enabled: false },
+        SetUsbMode {
+            mode: UsbMode::Auto,
+        },
+        SetUsbMode {
+            mode: UsbMode::Charging,
+        },
+        SetUsbMode {
+            mode: UsbMode::Rndis,
+        },
+        SetUsbMode {
+            mode: UsbMode::Debug,
+        },
         StartProxy {
             engine: ProxyEngine::Mihomo,
         },
@@ -201,6 +217,12 @@ fn snapshot() -> Box<TelemetrySnapshot> {
             temperature_mc: Some(30200),
             soh_percent: Some(98),
             policy: Some(ChargePolicy::Normal),
+            cycle_count: Some(223),
+            typec_attached: true,
+            typec_power_role: TypecPowerRole::Sink,
+            powerbank_enabled: false,
+            usb_attached: true,
+            usb_mode: Some(UsbMode::Auto),
         },
         thermal: ThermalTelemetry {
             cpu_mc: Some(49000),
@@ -215,6 +237,11 @@ fn snapshot() -> Box<TelemetrySnapshot> {
             current_node: Some("node-1".into()),
         },
         system: SystemTelemetry {
+            cpu_usage_percent: Some(58),
+            cpu_freq_khz: Some(1324800),
+            cpu_governor: Some("schedutil".into()),
+            data_total_bytes: Some(1 << 34),
+            data_used_bytes: Some(1 << 32),
             load_avg_x1000: Some([1000, 250, 125]),
             memory_total_bytes: Some(1 << 30),
             memory_available_bytes: Some(1 << 29),
@@ -563,4 +590,26 @@ fn documented_ndjson_examples_are_valid_messages() {
         }
         assert!(count > 0);
     }
+}
+
+#[test]
+fn older_power_and_system_snapshots_default_new_fields() {
+    let battery: BatteryTelemetry = serde_json::from_str(r#"{"level_percent":82}"#).unwrap();
+    assert_eq!(
+        battery,
+        BatteryTelemetry {
+            level_percent: Some(82),
+            ..Default::default()
+        }
+    );
+    let system: SystemTelemetry =
+        serde_json::from_str(r#"{"boot_mode":"custom","uptime_secs":42}"#).unwrap();
+    assert_eq!(
+        system,
+        SystemTelemetry {
+            boot_mode: RunningMode::Custom,
+            uptime_secs: 42,
+            ..Default::default()
+        }
+    );
 }

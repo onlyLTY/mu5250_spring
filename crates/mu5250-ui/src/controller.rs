@@ -5,7 +5,10 @@ use crate::{
     Action, MainWindow,
 };
 use mu5250_proto::{
-    config::{BandSelection, ChargePolicy, NetworkMode, ProxyMode, WifiBand, WifiBandwidth, WifiConfig},
+    config::{
+        BandSelection, ChargePolicy, NetworkMode, ProxyMode, UsbMode, WifiBand, WifiBandwidth,
+        WifiConfig,
+    },
     esim::{EsimProfile, SimKind, SimSlot, SimSlotInfo},
     ipc::ErrorCode,
     sms::{SmsDirection, SmsMessage},
@@ -97,6 +100,12 @@ const CHARGES: [ChargePolicy; 3] = [
     ChargePolicy::Normal,
     ChargePolicy::Limited,
     ChargePolicy::Bypass,
+];
+const USB_MODES: [UsbMode; 4] = [
+    UsbMode::Auto,
+    UsbMode::Rndis,
+    UsbMode::Charging,
+    UsbMode::Debug,
 ];
 // B31 DEFAULT_NR in mu5250-qmi/nas.rs, excluding n1. Empty LTE means all bands.
 const AVOID_N1: &[u16] = &[
@@ -371,6 +380,15 @@ impl Controller {
             Action::Charge => SetChargePolicy {
                 policy: *CHARGES.get(index)?,
             },
+            Action::SwapTypecRole => SwapTypecPowerRole {
+                to_source: value != 0,
+            },
+            Action::Powerbank => SetPowerbankEnabled {
+                enabled: value != 0,
+            },
+            Action::UsbMode => SetUsbMode {
+                mode: *USB_MODES.get(index)?,
+            },
             Action::Slot => SwitchSimSlot {
                 slot: if value == 1 {
                     SimSlot::Slot1
@@ -589,6 +607,7 @@ impl Controller {
                 if !online {
                     self.last_traffic_bytes = None;
                     ui.set_confirm(-1);
+                    ui.set_powerbank_confirm(false);
                     ui.set_apn_picker(false);
                     ui.set_block_confirm_index(-1);
                     self.hide_secrets(ui);
@@ -796,6 +815,19 @@ impl Controller {
                     SetDataRoaming { enabled } => ui.set_roaming_enabled(enabled),
                     SetApn { apn } => model::set_apn(ui, apn.as_deref()),
                     SetChargePolicy { policy } => ui.set_charge(policy as i32),
+                    SwapTypecPowerRole { to_source } => {
+                        ui.set_typec_attached(true);
+                        ui.set_typec_role(if to_source { 2 } else { 1 });
+                        return vec![GetStatus];
+                    }
+                    SetPowerbankEnabled { enabled } => {
+                        ui.set_powerbank_enabled(enabled);
+                        return vec![GetStatus];
+                    }
+                    SetUsbMode { mode } => {
+                        ui.set_usb_mode(USB_MODES.iter().position(|&v| v == mode).unwrap() as i32);
+                        return vec![GetStatus];
+                    }
                     SetWifiEnabled { enabled } => {
                         self.wifi_enabled = enabled;
                         ui.set_wifi(enabled);

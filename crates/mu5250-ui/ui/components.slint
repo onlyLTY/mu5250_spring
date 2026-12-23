@@ -223,6 +223,7 @@ export component GlassButton inherits Rectangle {
     in property <bool> selected;
     in property <bool> white-selected: false;
     in property <bool> danger;
+    in property <bool> warn: false;
     in property <bool> large;
     in property <bool> dark-surface: false;
     in property <length> radius: 14px;
@@ -234,12 +235,14 @@ export component GlassButton inherits Rectangle {
         root.white-selected && root.selected ? Palette.pill-white :
         root.selected ? Palette.accent.with-alpha(0.32) :
         root.danger ? Palette.bad.with-alpha(0.24) :
+        root.warn ? Palette.warn.with-alpha(0.26) :
         root.dark-surface ? Palette.sub-card :
         Palette.glass-btn;
     border-width: 1px;
     border-color: root.white-selected && root.selected ? #ffffff :
         root.selected ? Palette.accent.with-alpha(0.85) :
         root.danger ? Palette.bad.with-alpha(0.68) :
+        root.warn ? Palette.warn.with-alpha(0.75) :
         root.dark-surface ? Palette.sub-rim :
         Palette.glass-rim;
 
@@ -259,7 +262,8 @@ export component GlassButton inherits Rectangle {
         text: root.label;
         font-size: root.large ? 16px : 14px;
         color: root.white-selected && root.selected ? Palette.ink-dark :
-            root.danger ? #ffd6d6 : Palette.white;
+            root.danger ? #ffd6d6 :
+            root.warn ? #ffe8bd : Palette.white;
     }
 
     if root.dot: Rectangle {

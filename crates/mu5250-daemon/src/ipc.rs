@@ -150,6 +150,39 @@ pub fn request(path: &Path, data: IpcRequest) -> Result<IpcResponse> {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn monitor_rejects_power_commands_on_the_local_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Monitor,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        let path = dir.path().join("ipc.sock");
+        let task = tokio::spawn(serve(bind(&path).unwrap(), app.clone()));
+        tokio::task::spawn_blocking(move || {
+            for command in [
+                IpcRequest::SwapTypecPowerRole { to_source: true },
+                IpcRequest::SetPowerbankEnabled { enabled: true },
+                IpcRequest::SetUsbMode {
+                    mode: UsbMode::Debug,
+                },
+            ] {
+                assert!(matches!(
+                    request(&path, command).unwrap(),
+                    IpcResponse::Error {
+                        code: ErrorCode::Unsupported,
+                        ..
+                    }
+                ));
+            }
+        })
+        .await
+        .unwrap();
+        app.request_exit(Action::Exit);
+        task.await.unwrap().unwrap();
+    }
+    #[tokio::test]
     async fn local_wifi_credentials_and_history_survive_shutdown() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = AppConfig::default();

@@ -6,13 +6,13 @@ use crate::wallpaper::{
     self, WaveformHistory, WALLPAPER_COUNT, WAVEFORM_CAPACITY, WAVEFORM_HEIGHT, WAVEFORM_WIDTH,
 };
 use mu5250_proto::{
-    config::{ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, WifiBand, WifiBandwidth},
+    config::{ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth},
     esim::{EsimProfile, ProfileClass, ProfileState, SimKind, SimSlot, SimSlotInfo},
     ipc::ErrorCode,
     sms::{SmsDirection, SmsMessage},
     telemetry::{
         CellTelemetry, DailyTraffic, DeviceIdentity, Rat, RunningMode, TelemetrySnapshot,
-        TrafficHistory, WifiClient,
+        TrafficHistory, TypecPowerRole, WifiClient,
     },
     IpcEvent, IpcRequest, IpcResponse,
 };
@@ -218,6 +218,7 @@ fn all_main_screens_subpages_and_special_screens_render_cleanly() {
         SubpageCheck { name: "sub9_about", page: 9, area: (30, 242, 200, 40), check_dark: false },
         SubpageCheck { name: "sub10_3c", page: 10, area: (98, 76, 96, 60), check_dark: true },
         SubpageCheck { name: "sub11_identity", page: 11, area: (30, 62, 240, 140), check_dark: false },
+        SubpageCheck { name: "sub12_usb", page: 12, area: (30, 120, 240, 260), check_dark: false },
     ];
     for SubpageCheck { name, page: sp, area, check_dark } in subpages {
         screen.ui.set_subpage(sp);
@@ -234,6 +235,26 @@ fn all_main_screens_subpages_and_special_screens_render_cleanly() {
             ink(&screen.frame, area)
         };
         assert!(count > 40, "missing content on {name}, {area:?} (got {count})");
+    }
+
+    // Subpage 2 scrolled to bottom: verify all 4 new hardware/power cards render cleanly
+    screen.ui.set_subpage(2);
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    for _ in 0..3 {
+        drag(&mut screen, (160, 420), (160, 120), 10);
+    }
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    export_frame_if_requested(&screen.frame, "power_bottom_v2");
+    for area in [
+        (24, 56, 260, 82),   // Card 6: Type-C role
+        (24, 154, 260, 74),  // Card 7: Powerbank mode
+        (24, 246, 260, 66),  // Card 8: USB mode entry
+        (24, 330, 260, 136), // Card 9: Hardware resources
+    ] {
+        assert!(
+            ink(&screen.frame, area) > 30,
+            "missing content on power_bottom_v2, {area:?}"
+        );
     }
 
     // Dynamic Chinese SMS text in full reader modal
@@ -1733,4 +1754,272 @@ fn quick_and_system_actions_match_the_protocol() {
     ] {
         assert_eq!(c.action(ui, action, index), Some(request));
     }
+}
+
+fn scroll_subpage2_to_bottom(screen: &mut Screen) {
+    screen.ui.set_screen(0);
+    screen.ui.set_subpage(2);
+    screen.draw(true);
+    for _ in 0..3 {
+        drag(screen, (160, 420), (160, 120), 10);
+    }
+    screen.draw(true);
+}
+
+#[test]
+fn typec_power_role_status_visibility_and_swap_action() {
+    let mut screen = Screen::new().unwrap();
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    // Detached + None: no swap button visible; tapping button coordinates emits nothing
+    let mut snap = TelemetrySnapshot::default();
+    snap.battery.typec_attached = false;
+    snap.battery.typec_power_role = TypecPowerRole::None;
+    model::telemetry(&screen.ui, &snap);
+    assert!(!screen.ui.get_typec_attached());
+    assert_eq!(screen.ui.get_typec_role(), 0);
+
+    scroll_subpage2_to_bottom(&mut screen);
+    emitted.borrow_mut().clear();
+    // At max scroll (514px), Card 6 (y=518..608) sits at screen y=48+4..94 (52..142),
+    // swap button (x=14+164..278=178..292, y=52+17..55=69..107)
+    tap_at(&mut screen, 235, 88);
+    assert!(
+        emitted.borrow().is_empty(),
+        "swap button must be hidden when Type-C is detached and not Source"
+    );
+
+    // Sink attached: tapping capsule emits Action::SwapTypecRole(1) -> to_source: true
+    snap.battery.typec_attached = true;
+    snap.battery.typec_power_role = TypecPowerRole::Sink;
+    model::telemetry(&screen.ui, &snap);
+    assert!(screen.ui.get_typec_attached());
+    assert_eq!(screen.ui.get_typec_role(), 1);
+    screen.draw(true);
+
+    emitted.borrow_mut().clear();
+    tap_at(&mut screen, 235, 88);
+    assert_eq!(*emitted.borrow(), vec![(Action::SwapTypecRole, 1)]);
+    let req = c.action(&screen.ui, Action::SwapTypecRole, 1).unwrap();
+    assert_eq!(req, IpcRequest::SwapTypecPowerRole { to_source: true });
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+    assert_eq!(screen.ui.get_typec_role(), 2);
+
+    // Source (even if typec_attached is false): button remains visible and swaps back to Sink (0)
+    snap.battery.typec_attached = false;
+    snap.battery.typec_power_role = TypecPowerRole::Source;
+    model::telemetry(&screen.ui, &snap);
+    assert_eq!(screen.ui.get_typec_role(), 2);
+    screen.draw(true);
+
+    emitted.borrow_mut().clear();
+    tap_at(&mut screen, 235, 88);
+    assert_eq!(*emitted.borrow(), vec![(Action::SwapTypecRole, 0)]);
+    let req = c.action(&screen.ui, Action::SwapTypecRole, 0).unwrap();
+    assert_eq!(req, IpcRequest::SwapTypecPowerRole { to_source: false });
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+    assert_eq!(screen.ui.get_typec_role(), 1);
+
+    // Unknown attached role maps to 3
+    snap.battery.typec_attached = true;
+    snap.battery.typec_power_role = TypecPowerRole::Unknown;
+    model::telemetry(&screen.ui, &snap);
+    assert_eq!(screen.ui.get_typec_role(), 3);
+}
+
+#[test]
+fn powerbank_enable_requires_confirmation_and_disable_sends_immediately() {
+    let mut screen = Screen::new().unwrap();
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    let mut snap = TelemetrySnapshot::default();
+    snap.battery.powerbank_enabled = false;
+    model::telemetry(&screen.ui, &snap);
+    assert!(!screen.ui.get_powerbank_enabled());
+    assert!(!screen.ui.get_powerbank_confirm());
+
+    scroll_subpage2_to_bottom(&mut screen);
+    emitted.borrow_mut().clear();
+
+    // At max scroll (514px), Card 7 (y=618..700) sits at screen y=48+104..186 (152..234),
+    // ToggleSwitch sits at x=14+228..276 (242..290), y=152+12..40 (164..192)
+    tap_at(&mut screen, 266, 178);
+    assert!(
+        screen.ui.get_powerbank_confirm(),
+        "enabling powerbank mode must open confirmation modal"
+    );
+    assert!(
+        emitted.borrow().is_empty(),
+        "opening powerbank modal must not immediately send IPC action"
+    );
+
+    // Edge-swipe back (start x=20 < 36, inside modal card) must be blocked while modal is open
+    drag(&mut screen, (20, 240), (120, 240), 6);
+    assert_eq!(screen.ui.get_subpage(), 2);
+    assert!(screen.ui.get_powerbank_confirm());
+
+    // Tapping "取消" (x=14+14..141=28..155, y=148+118..164=266..312) cancels without action
+    tap_at(&mut screen, 90, 290);
+    assert!(!screen.ui.get_powerbank_confirm());
+    assert!(emitted.borrow().is_empty());
+
+    // Re-open modal and tap "确认开启" (x=14+151..278=165..292, y=266..312)
+    tap_at(&mut screen, 266, 178);
+    assert!(screen.ui.get_powerbank_confirm());
+    tap_at(&mut screen, 228, 290);
+    assert!(!screen.ui.get_powerbank_confirm());
+    assert_eq!(*emitted.borrow(), vec![(Action::Powerbank, 1)]);
+
+    let req = c.action(&screen.ui, Action::Powerbank, 1).unwrap();
+    assert_eq!(req, IpcRequest::SetPowerbankEnabled { enabled: true });
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+    assert!(screen.ui.get_powerbank_enabled());
+
+    // When already enabled, tapping ToggleSwitch sends disable immediately without confirmation modal
+    emitted.borrow_mut().clear();
+    tap_at(&mut screen, 266, 178);
+    assert!(!screen.ui.get_powerbank_confirm());
+    assert_eq!(*emitted.borrow(), vec![(Action::Powerbank, 0)]);
+    let req = c.action(&screen.ui, Action::Powerbank, 0).unwrap();
+    assert_eq!(req, IpcRequest::SetPowerbankEnabled { enabled: false });
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+    assert!(!screen.ui.get_powerbank_enabled());
+
+    // Disconnect dismisses open modal
+    screen.ui.set_powerbank_confirm(true);
+    c.update(&screen.ui, Update::Connected(false));
+    assert!(!screen.ui.get_powerbank_confirm());
+}
+
+#[test]
+fn usb_mode_subpage_navigation_status_and_all_four_modes() {
+    let mut screen = Screen::new().unwrap();
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    let mut snap = TelemetrySnapshot::default();
+    snap.battery.usb_attached = true;
+    snap.battery.usb_mode = Some(UsbMode::Debug);
+    model::telemetry(&screen.ui, &snap);
+    assert!(screen.ui.get_usb_attached());
+    assert_eq!(screen.ui.get_usb_mode(), 3);
+
+    // Tap Card 8 (USB 模式与调试) on scrolled subpage 2:
+    // At max scroll (514px), Card 8 (y=710..782) sits at screen y=48+196..268 (244..316)
+    scroll_subpage2_to_bottom(&mut screen);
+    emitted.borrow_mut().clear();
+    tap_at(&mut screen, 160, 280);
+    assert_eq!(screen.ui.get_subpage(), 12);
+    assert_eq!(screen.ui.get_subpage_prev(), 2);
+    assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 12)]);
+
+    // Tap all 4 mode option cards (y=120..178, 190..248, 260..318, 330..388)
+    let cases = [
+        (149, 0, UsbMode::Auto),
+        (219, 1, UsbMode::Rndis),
+        (289, 2, UsbMode::Charging),
+        (359, 3, UsbMode::Debug),
+    ];
+    for (tap_y, expected_idx, expected_mode) in cases {
+        emitted.borrow_mut().clear();
+        tap_at(&mut screen, 160, tap_y);
+        assert_eq!(*emitted.borrow(), vec![(Action::UsbMode, expected_idx)]);
+        let req = c.action(&screen.ui, Action::UsbMode, expected_idx).unwrap();
+        assert_eq!(req, IpcRequest::SetUsbMode { mode: expected_mode });
+        let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+        assert_eq!(follow, vec![IpcRequest::GetStatus]);
+        assert_eq!(screen.ui.get_usb_mode(), expected_idx);
+    }
+
+    // "< 返回" returns to subpage 2
+    emitted.borrow_mut().clear();
+    tap_at(&mut screen, 36, 24);
+    assert_eq!(screen.ui.get_subpage(), 2);
+    assert_eq!(*emitted.borrow(), vec![(Action::Back, 12)]);
+
+    // Left-edge swipe back with subpage_prev == -1 also defaults back to subpage 2
+    screen.ui.set_subpage(12);
+    screen.ui.set_subpage_prev(-1);
+    screen.draw(true);
+    emitted.borrow_mut().clear();
+    drag(&mut screen, (14, 240), (110, 244), 6);
+    assert_eq!(screen.ui.get_subpage(), 2);
+    assert_eq!(*emitted.borrow(), vec![(Action::Back, 12)]);
+
+    // Detached & none usb_mode maps cleanly to -1
+    snap.battery.usb_attached = false;
+    snap.battery.usb_mode = None;
+    model::telemetry(&screen.ui, &snap);
+    assert!(!screen.ui.get_usb_attached());
+    assert_eq!(screen.ui.get_usb_mode(), -1);
+}
+
+#[test]
+fn hardware_resources_telemetry_formatting_and_honest_fallbacks() {
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+
+    let mut snap = TelemetrySnapshot::default();
+    snap.battery.cycle_count = Some(10);
+    snap.system.cpu_usage_percent = Some(24);
+    snap.system.cpu_freq_khz = Some(1_651_200);
+    snap.system.cpu_governor = Some("schedutil".into());
+    snap.system.memory_total_bytes = Some(1_717_986_918); // ~1.6 GiB
+    snap.system.memory_available_bytes = Some(1_458_986_918); // ~247 MiB used (15%)
+    snap.system.data_total_bytes = Some(1_932_735_283); // ~1.8 GiB
+    snap.system.data_used_bytes = Some(105_906_176); // ~101 MiB used (5%)
+    snap.thermal.cpu_mc = Some(42_000);
+    model::telemetry(ui, &snap);
+
+    assert!(!ui.get_thermal_throttled());
+    assert_eq!(ui.get_cpu_freq_text(), "1.65 GHz");
+    assert_eq!(ui.get_cpu_usage_pct(), 24);
+    assert_eq!(ui.get_cpu_usage_text(), "24%");
+    assert_eq!(ui.get_cpu_gov(), "schedutil");
+    assert_eq!(ui.get_mem_usage_pct(), 15);
+    assert_eq!(ui.get_mem_usage_text(), "247M / 1.6G (15%)");
+    assert_eq!(ui.get_data_usage_text(), "101M / 1.8G (5%)");
+    assert_eq!(ui.get_cycle_text(), "10 次");
+
+    // Sub-GHz CPU frequency renders in MHz; high thermal sets throttled flag
+    snap.system.cpu_freq_khz = Some(844_800);
+    snap.thermal.cpu_mc = Some(68_000);
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cpu_freq_text(), "845 MHz");
+    assert!(ui.get_thermal_throttled());
+
+    // Missing hardware readings honestly render as "--" and 0%
+    model::telemetry(ui, &TelemetrySnapshot::default());
+    assert_eq!(ui.get_cpu_freq_text(), "--");
+    assert_eq!(ui.get_cpu_usage_pct(), 0);
+    assert_eq!(ui.get_cpu_usage_text(), "--");
+    assert_eq!(ui.get_cpu_gov(), "--");
+    assert_eq!(ui.get_mem_usage_pct(), 0);
+    assert_eq!(ui.get_mem_usage_text(), "--");
+    assert_eq!(ui.get_data_usage_text(), "--");
+    assert_eq!(ui.get_cycle_text(), "--");
 }

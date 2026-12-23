@@ -1,6 +1,6 @@
 //! 快照使用整数和显式单位，缺失的硬件测量为 None。
 
-use crate::config::{ChargePolicy, ProxyEngine, ProxyMode, WifiBand, WifiBandwidth};
+use crate::config::{ChargePolicy, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth};
 use crate::esim::SimSlot;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -130,6 +130,16 @@ pub struct WifiTelemetry {
     pub blacklist: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypecPowerRole {
+    #[default]
+    None,
+    Sink,
+    Source,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatteryTelemetry {
     pub level_percent: Option<u8>,
@@ -140,6 +150,18 @@ pub struct BatteryTelemetry {
     pub temperature_mc: Option<i32>,
     pub soh_percent: Option<u8>,
     pub policy: Option<ChargePolicy>,
+    #[serde(default)]
+    pub cycle_count: Option<u32>,
+    #[serde(default)]
+    pub typec_attached: bool,
+    #[serde(default)]
+    pub typec_power_role: TypecPowerRole,
+    #[serde(default)]
+    pub powerbank_enabled: bool,
+    #[serde(default)]
+    pub usb_attached: bool,
+    #[serde(default)]
+    pub usb_mode: Option<UsbMode>,
 }
 
 /// 毫摄氏度。各组温区过滤无效样本之后取最高值。
@@ -170,6 +192,16 @@ pub enum RunningMode {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemTelemetry {
+    #[serde(default)]
+    pub cpu_usage_percent: Option<u8>,
+    #[serde(default)]
+    pub cpu_freq_khz: Option<u32>,
+    #[serde(default)]
+    pub cpu_governor: Option<String>,
+    #[serde(default)]
+    pub data_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub data_used_bytes: Option<u64>,
     /// 1、5、15 分钟平均负载乘 1000。
     pub load_avg_x1000: Option<[u32; 3]>,
     pub memory_total_bytes: Option<u64>,

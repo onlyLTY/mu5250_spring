@@ -3,7 +3,11 @@ use crate::{Device, Linux, BACKLIGHT};
 use anyhow::{ensure, Result};
 use mu5250_proto::{
     config::ChargePolicy,
-    telemetry::{BatteryTelemetry, RunningMode, SystemTelemetry, ThermalTelemetry},
+    telemetry::{BatteryTelemetry, RunningMode, SystemTelemetry, ThermalTelemetry, TypecPowerRole},
+};
+mod usb;
+pub use usb::{
+    apply_usb_mode, check_reverse_power, detect_usb_mode, set_powerbank, swap_typec_power_role,
 };
 
 const LIMIT: &str = "/sys/class/power_supply/battery/charge_control_limit";
@@ -15,6 +19,8 @@ const UDC: &str = "/sys/kernel/config/usb_gadget/g1/UDC";
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Usb {
+    pub role: TypecPowerRole,
+    pub powerbank_enabled: bool,
     pub online: bool,
     pub otg: bool,
     pub voltage_mv: Option<i64>,
@@ -33,13 +39,17 @@ impl Usb {
             || active("/sys/class/power_supply/usb/online")
             || active("/sys/class/power/zte_power/event_charger_connected")
             || active("/sys/class/power/zte_power/charger_zte/present_mbb");
-        let otg = active("/sys/class/power/zte_power/event_otg_power_bank_status")
+        let role = usb::role(d, online);
+        let powerbank_enabled = usb::powerbank_online(d);
+        let otg = powerbank_enabled
+            || active("/sys/class/power/zte_power/event_otg_power_bank_status")
             || active("/sys/class/power/zte_power/event_power_bank_status")
-            || d.read("/sys/class/typec/port0/power_role")
-                .is_some_and(|s| s.contains("[source]"))
+            || role == TypecPowerRole::Source
             || d.read("/sys/class/power_supply/usb/uevent")
                 .is_some_and(|s| s.contains("USB_OTG_MBB=1"));
         Self {
+            role,
+            powerbank_enabled,
             online,
             otg,
             voltage_mv,
@@ -52,6 +62,14 @@ impl Usb {
 }
 
 pub fn battery(d: &dyn Device, policy: Option<ChargePolicy>) -> BatteryTelemetry {
+    battery_with_usb(d, policy, Usb::read(d))
+}
+pub fn battery_with_usb(
+    d: &dyn Device,
+    policy: Option<ChargePolicy>,
+    usb: Usb,
+) -> BatteryTelemetry {
+    let (usb_attached, usb_mode) = usb::detect(d, usb.online);
     let num = |key: &str| d.number(&format!("/sys/class/power_supply/battery/{key}"));
     let voltage_mv = num("voltage_now").and_then(|v| u32::try_from(v / 1000).ok());
     let current_ma = num("current_now").and_then(|v| i32::try_from(v / 1000).ok());
@@ -64,6 +82,12 @@ pub fn battery(d: &dyn Device, policy: Option<ChargePolicy>) -> BatteryTelemetry
             (total > 0 && now > 0).then(|| (now * 100 / total).clamp(1, 100))
         });
     BatteryTelemetry {
+        cycle_count: num("cycle_count").and_then(|v| u32::try_from(v).ok()),
+        typec_attached: usb.role != TypecPowerRole::None,
+        typec_power_role: usb.role,
+        powerbank_enabled: usb.powerbank_enabled,
+        usb_attached,
+        usb_mode,
         level_percent: num("capacity")
             .filter(|v| (0..=100).contains(v))
             .map(|n| n as u8),
@@ -72,7 +96,9 @@ pub fn battery(d: &dyn Device, policy: Option<ChargePolicy>) -> BatteryTelemetry
         power_mw: voltage_mv
             .zip(current_ma)
             .map(|(v, i)| (v as i64 * i as i64 / 1000) as i32),
-        temperature_mc: num("temp").filter(|v| *v >= -400).map(|v| (v * 100) as i32),
+        temperature_mc: num("temp")
+            .filter(|v| *v >= -400)
+            .and_then(|v| i32::try_from(v).ok()?.checked_mul(100)),
         soh_percent: soh.map(|n| n as u8),
         policy: policy.or_else(|| {
             Some(if d.number(CHG)? == 1 && d.number(CUR) == Some(0) {
@@ -118,6 +144,34 @@ pub fn thermal(d: &dyn Device) -> ThermalTelemetry {
     }
     t
 }
+#[derive(Default)]
+pub struct CpuMeter {
+    last: Option<(u64, u64)>,
+}
+impl CpuMeter {
+    pub fn sample(&mut self, d: &dyn Device) -> Option<u8> {
+        let stat = d.read("/proc/stat")?;
+        let line = stat.lines().find_map(|l| l.strip_prefix("cpu "))?;
+        let mut fields = line.split_ascii_whitespace();
+        // guest 和 guest_nice 已分别计入 user 和 nice。
+        let mut times = [0u64; 8];
+        for (index, counter) in times.iter_mut().enumerate() {
+            match fields.next() {
+                Some(v) => *counter = v.parse().ok()?,
+                None if index < 4 => return None,
+                None => break,
+            }
+        }
+        let total = times.into_iter().try_fold(0u64, u64::checked_add)?;
+        let idle = times[3] + times[4];
+        let (old_total, old_idle) = self.last.replace((total, idle))?;
+        let elapsed = total.checked_sub(old_total)?;
+        let busy = elapsed.checked_sub(idle.checked_sub(old_idle)?)?;
+        (elapsed != 0)
+            .then(|| ((busy as u128 * 100 + (elapsed / 2) as u128) / elapsed as u128) as u8)
+    }
+}
+
 pub fn system(d: &dyn Device, boot_mode: RunningMode) -> SystemTelemetry {
     let mem = d.read("/proc/meminfo").unwrap_or_default();
     let kb = |name: &str| {
@@ -139,7 +193,28 @@ pub fn system(d: &dyn Device, boot_mode: RunningMode) -> SystemTelemetry {
         let mut load = || Some((f.next()?.parse::<f64>().ok()? * 1000.).round() as u32);
         Some([load()?, load()?, load()?])
     });
+    let data = d
+        .filesystem_blocks("/data")
+        .and_then(|(blocks, free, size)| {
+            if size == 0 {
+                return None;
+            }
+            Some((
+                blocks.checked_mul(size)?,
+                blocks.checked_sub(free)?.checked_mul(size)?,
+            ))
+        });
     SystemTelemetry {
+        cpu_usage_percent: None,
+        cpu_freq_khz: d
+            .number("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
+            .and_then(|v| v.try_into().ok()),
+        cpu_governor: d
+            .read("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        data_total_bytes: data.map(|v| v.0),
+        data_used_bytes: data.map(|v| v.1),
         boot_mode,
         memory_total_bytes: kb("MemTotal:"),
         memory_available_bytes: kb("MemAvailable:"),
@@ -253,7 +328,7 @@ impl Charging {
 }
 /// 即使中间一个节点写入失败，也要尝试剩下所有复位操作。
 pub fn reset(d: &dyn Device) -> Result<()> {
-    let mut result = Ok(());
+    let mut result = usb::powerbank_path(d).map_or(Ok(()), |path| d.set(path, "0"));
     for (path, value) in [(CHG, "0"), (CUR, "1000000"), (LIMIT, "0"), (UI, "0")] {
         if let Err(e) = d.set(path, value) {
             result = Err(e)
@@ -533,5 +608,58 @@ mod tests {
         usb.otg = true;
         t.sync(&d, usb, Some(50000));
         assert_eq!(d.number(p), Some(691200));
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    use crate::mock::Fake;
+
+    #[test]
+    fn cpu_deltas_skip_guest_idle_and_iowait_and_recover_after_reset() {
+        let d = Fake::default();
+        let mut meter = CpuMeter::default();
+        for (line, expected) in [
+            ("cpu0 1 2 3 4", None),
+            ("cpu  100 0 20 500 20 0 0 0 50 0", None),
+            ("cpu  115 0 24 565 30 1 2 3 65 0", Some(25)),
+            ("cpu  115 0 24 565 30 1 2 3 65 0", None),
+            ("cpu  120 0 24 565 30 1 2 3 65 0", Some(100)),
+            ("cpu  120 0 24 570 30 1 2 3 65 0", Some(0)),
+            ("cpu  0 0 0 0", None),
+            ("cpu  1 X 2 3", None),
+            ("cpu  1 0 0 2", Some(33)),
+        ] {
+            d.put("/proc/stat", line);
+            assert_eq!(meter.sample(&d), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn system_uses_free_blocks_and_rejects_invalid_capacity() {
+        struct Resources(u64, u64);
+        impl Device for Resources {
+            fn filesystem_blocks(&self, path: &str) -> Option<(u64, u64, u64)> {
+                assert_eq!(path, "/data");
+                Some((self.0, self.1, 4096))
+            }
+            fn read(&self, path: &str) -> Option<String> {
+                match path.strip_prefix("/sys/devices/system/cpu/cpufreq/policy0/")? {
+                    "scaling_cur_freq" => Some("1324800\n".into()),
+                    "scaling_governor" => Some("schedutil\n".into()),
+                    _ => None,
+                }
+            }
+        }
+        let sys = system(&Resources(1024, 300), RunningMode::Custom);
+        assert_eq!(sys.cpu_freq_khz, Some(1324800));
+        assert_eq!(sys.cpu_governor.as_deref(), Some("schedutil"));
+        assert_eq!(sys.data_total_bytes, Some(1024 * 4096));
+        assert_eq!(sys.data_used_bytes, Some(724 * 4096));
+        for d in [Resources(1, 2), Resources(u64::MAX, 0)] {
+            let sys = system(&d, RunningMode::Stock);
+            assert_eq!((sys.data_total_bytes, sys.data_used_bytes), (None, None));
+        }
     }
 }

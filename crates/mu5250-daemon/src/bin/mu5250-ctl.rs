@@ -15,6 +15,7 @@ const HELP: &str = "mu5250-ctl [--socket <path>] [--json] <command>
   lock-bands <LTE列表|-> <NR列表|-> | unlock-bands
   wifi on|off | wifi config '<JSON>' | wifi block <mac> | wifi unblock <mac>
   charge normal|limited|bypass|0|1|2
+  typec-role source|sink | powerbank on|off | usb-mode auto|rndis|charging|debug
   proxy start [mihomo|sing-box] | proxy stop | proxy mode direct|rule|global | proxy status
   sms list <槽位> | sms send <槽位> <号码> <正文> | sms delete <槽位> <ID>
   sim slots | sim switch <槽位>
@@ -99,6 +100,13 @@ fn parse(args: &[&str]) -> Result<IpcRequest> {
                 _ => bail!("充电策略无效"),
             },
         },
+        ["typec-role", role @ ("source" | "sink")] => SwapTypecPowerRole {
+            to_source: *role == "source",
+        },
+        ["powerbank", s] => SetPowerbankEnabled {
+            enabled: switch(s)?,
+        },
+        ["usb-mode", m] => SetUsbMode { mode: value(m)? },
         ["proxy", "start"] => StartProxy {
             engine: Default::default(),
         },
@@ -216,6 +224,25 @@ fn main() -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn power_commands() {
+        assert_eq!(
+            parse(&["typec-role", "source"]).unwrap(),
+            IpcRequest::SwapTypecPowerRole { to_source: true }
+        );
+        assert_eq!(
+            parse(&["powerbank", "off"]).unwrap(),
+            IpcRequest::SetPowerbankEnabled { enabled: false }
+        );
+        assert_eq!(
+            parse(&["usb-mode", "auto"]).unwrap(),
+            IpcRequest::SetUsbMode {
+                mode: mu5250_proto::config::UsbMode::Auto
+            }
+        );
+        assert!(parse(&["typec-role", "invalid"]).is_err());
+        assert!(parse(&["usb-mode", "invalid"]).is_err());
+    }
     #[test]
     fn history_identity_and_client_commands() {
         assert_eq!(parse(&["traffic"]).unwrap(), IpcRequest::GetTrafficHistory);

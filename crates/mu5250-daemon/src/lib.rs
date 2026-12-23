@@ -18,7 +18,9 @@ mod auth;
 pub mod http;
 pub mod ipc;
 mod modem;
+mod power_control;
 mod traffic;
+use power_control::PortChange;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -47,7 +49,7 @@ pub struct Inner {
     state: Mutex<Runtime>,
     traffic: Mutex<traffic::Ledger>,
     sms: modem::Sms,
-    wifi_device: Box<dyn Device>,
+    device: Box<dyn Device>,
     // 长时间拨号或下载 Profile 时仍需响应拔电、温度变化和限充阈值。
     tuning: Mutex<power::Tuning>,
     charging: Mutex<power::Charging>,
@@ -70,6 +72,7 @@ struct Runtime {
     last_ipacm_start: Option<Instant>,
     screen_off: bool,
     radio_changed: bool,
+    ports_initialized: bool,
     started: bool,
 }
 
@@ -80,16 +83,16 @@ fn sync_modem_settings(snapshot: &mut TelemetrySnapshot, c: &ModemConfig) {
 
 impl App {
     pub fn new(mode: Mode, path: PathBuf, config: AppConfig) -> Result<Self> {
-        Self::new_with_wifi(mode, path, config, Box::new(Linux))
+        Self::new_with_device(mode, path, config, Box::new(Linux))
     }
-    fn new_with_wifi(
+    fn new_with_device(
         mode: Mode,
         path: PathBuf,
         mut config: AppConfig,
-        wifi_device: Box<dyn Device>,
+        device: Box<dyn Device>,
     ) -> Result<Self> {
         if mode == Mode::Takeover {
-            wifi::Factory::read(&*wifi_device, config.wifi.band).migrate(&mut config.wifi);
+            wifi::Factory::read(&*device, config.wifi.band).migrate(&mut config.wifi);
         }
         config.validate()?;
         let mut snapshot = TelemetrySnapshot::default();
@@ -109,7 +112,7 @@ impl App {
                 path.with_file_name("state").join("traffic_history.json"),
             )?),
             sms: modem::Sms::open(path.with_file_name("state").join("sms_read.json"))?,
-            wifi_device,
+            device,
             path,
             config: watch::channel(config).0,
             snapshot: watch::channel(snapshot).0,
@@ -246,34 +249,20 @@ impl App {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let start = Instant::now();
         let mut meter = net::Meter::default();
+        let mut cpu = power::CpuMeter::default();
+        let device = &*self.device;
         loop {
             tick.tick().await;
-            let sys = power::system(
-                &Linux,
+            let mut sys = power::system(
+                device,
                 if self.takeover() {
                     RunningMode::Custom
                 } else {
                     RunningMode::Stock
                 },
             );
-            let mut thermal = power::thermal(&Linux);
-            let battery =
-                power::battery(&Linux, self.takeover().then(|| self.config().power.policy));
-            thermal.battery_mc = thermal.battery_mc.or(battery.temperature_mc);
-            if self.takeover() && !self.stopping() {
-                let usb = power::Usb::read(&Linux);
-                self.tuning.lock().await.sync(&Linux, usb, thermal.cpu_mc);
-                let mut charging = self.charging.lock().await;
-                if let Err(e) = charging.sync(
-                    &Linux,
-                    self.config().power.policy,
-                    battery.level_percent,
-                    usb.external(),
-                    sys.uptime_secs,
-                ) {
-                    tracing::warn!("充电策略应用失败，{e:#}");
-                }
-            }
+            sys.cpu_usage_percent = cpu.sample(device);
+            let mut thermal = power::thermal(device);
             let counters = net::Counters::read(&Linux);
             {
                 let mut ledger = self.traffic.lock().await;
@@ -283,6 +272,10 @@ impl App {
                 }
             }
             let traffic = counters.map(|c| meter.update(c, start.elapsed()));
+            let mut charging = self.charging.lock().await;
+            let battery = self
+                .sample_power(&mut charging, sys.uptime_secs, &mut thermal)
+                .await;
             self.snapshot.send_modify(|s| {
                 sync_modem_settings(s, &self.config.borrow().modem);
                 s.timestamp_ms = SystemTime::now()
@@ -355,7 +348,7 @@ impl App {
         let mut rt = self.state.lock().await;
         let power_result =
             if self.takeover() || self.charging.lock().await.active() || action != Action::Exit {
-                power::reset_charging_for_shutdown()
+                power::reset(&*self.device)
             } else {
                 Ok(())
             };
@@ -384,7 +377,8 @@ impl App {
         tokio::spawn(async move {
             let mut rt = app.state.lock().await;
             ensure!(!app.stopping(), "守护进程正在退出");
-            rt.update(&app, c, false).await
+            let ports = PortChange::between(&app.config.borrow().power, &c.power);
+            rt.update(&app, c, false, ports).await
         })
         .await?
     }
@@ -429,7 +423,7 @@ impl App {
         }
         if matches!(req, IpcRequest::GetWifiCredentials) {
             let mut cfg = self.config().wifi;
-            wifi::Factory::read(&*self.wifi_device, cfg.band).migrate(&mut cfg);
+            wifi::Factory::read(&*self.device, cfg.band).migrate(&mut cfg);
             return IpcResponse::WifiCredentials {
                 ssid: cfg.ssid,
                 passphrase: cfg.passphrase.map(|s| s.expose().to_owned()),
@@ -452,6 +446,9 @@ impl App {
                     | IpcRequest::SetDataRoaming { .. }
                     | IpcRequest::SetApn { .. }
                     | IpcRequest::SetChargePolicy { .. }
+                    | IpcRequest::SwapTypecPowerRole { .. }
+                    | IpcRequest::SetPowerbankEnabled { .. }
+                    | IpcRequest::SetUsbMode { .. }
                     | IpcRequest::SetBrightness { .. }
                     | IpcRequest::SetScreenPower { .. }
                     | IpcRequest::SetWifiEnabled { .. }
@@ -510,13 +507,14 @@ fn profile_error_code(e: &anyhow::Error) -> ErrorCode {
     }
 }
 
-fn sync_charge(charging: &mut power::Charging, policy: ChargePolicy) -> Result<()> {
+fn sync_charge(d: &dyn Device, charging: &mut power::Charging, policy: ChargePolicy) -> Result<()> {
+    let usb = power::Usb::read(d);
     charging.sync(
-        &Linux,
+        d,
         policy,
-        power::battery(&Linux, None).level_percent,
-        power::Usb::read(&Linux).external(),
-        power::system(&Linux, RunningMode::Custom).uptime_secs,
+        power::battery_with_usb(d, None, usb).level_percent,
+        usb.external(),
+        power::system(d, RunningMode::Custom).uptime_secs,
     )
 }
 impl Runtime {
@@ -674,6 +672,12 @@ impl Runtime {
             Linux.mkdir("/tmp/mu5250")?;
             self.firewall.apply(&Linux, &ProxyConfig::default())?;
             net::bridge(&Linux, &c.lan)?;
+            if !self.ports_initialized {
+                self.ports_initialized = true;
+                if let Err(e) = app.start_ports().await {
+                    tracing::warn!("恢复 USB 与充电宝设置失败，{e:#}");
+                }
+            }
             app.tuning.lock().await.prepare(&Linux);
             if c.modem.network_mode != NetworkMode::Auto
                 || c.modem.bands != BandSelection::default()
@@ -690,11 +694,11 @@ impl Runtime {
         }
         if c.wifi.enabled && !self.services.running("hostapd") {
             self.wifi = wifi::AccessPoint::default();
-            if let Err(e) = wifi::start(&*app.wifi_device, &mut self.services, &c.wifi) {
+            if let Err(e) = wifi::start(&*app.device, &mut self.services, &c.wifi) {
                 tracing::warn!("Wi-Fi 启动失败，{e:#}")
             }
         }
-        let wifi = self.wifi.status(&*app.wifi_device, &c.wifi);
+        let wifi = self.wifi.status(&*app.device, &c.wifi);
         self.supervise_ipacm(&Linux, wifi.enabled, Instant::now());
         app.snapshot.send_modify(|s| s.wifi = wifi);
         self.tick_link(app, &c.modem).await
@@ -758,7 +762,13 @@ impl Runtime {
         }
         Ok(())
     }
-    async fn update(&mut self, app: &App, mut next: AppConfig, force_save: bool) -> Result<()> {
+    async fn update(
+        &mut self,
+        app: &App,
+        mut next: AppConfig,
+        force_save: bool,
+        ports: PortChange,
+    ) -> Result<()> {
         let old = app.config();
         if next.wifi.passphrase.is_none() {
             next.wifi.passphrase = old.wifi.passphrase.clone()
@@ -776,7 +786,7 @@ impl Runtime {
                     && old.modem.roaming == next.modem.roaming),
             "monitor 模式不接管网络、电源与屏幕"
         );
-        if old == next && !force_save {
+        if old == next && !force_save && ports.is_empty() {
             return Ok(());
         }
         if old.modem.apn != next.modem.apn {
@@ -786,7 +796,7 @@ impl Runtime {
             .validate()?;
         }
         if next.wifi.enabled && radio_changed(&old.wifi, &next.wifi) {
-            let f = wifi::Factory::read(&*app.wifi_device, next.wifi.band);
+            let f = wifi::Factory::read(&*app.device, next.wifi.band);
             wifi::hostapd(&next.wifi, f.country.as_deref().unwrap_or("CN"))?;
         }
         if old.lan != next.lan {
@@ -794,41 +804,28 @@ impl Runtime {
         }
         proxy::config_path(&next.proxy)?;
         let applied = self.apply(app, &old, &next).await;
-        let mut charge = if applied.is_ok() && next.power != old.power {
-            Some(app.charging.lock().await)
-        } else {
-            None
-        };
-        let result = applied.and_then(|()| -> Result<()> {
-            if let Some(guard) = charge.as_mut() {
-                sync_charge(guard, next.power.policy)?
+        let mut charge = app.charging.lock().await;
+        // 网络操作期间，采样任务可能已触发低电或过温关停。
+        next.power.powerbank_enabled = ports
+            .bank
+            .unwrap_or(app.config.borrow().power.powerbank_enabled);
+        let change_policy = applied.is_ok() && old.power.policy != next.power.policy;
+        let result = async {
+            applied?;
+            if change_policy {
+                sync_charge(&*app.device, &mut charge, next.power.policy)?;
             }
-            let _boot_lock = app.lock_boot_state()?;
-            if app.path.try_exists()? {
-                next.boot = AppConfig::load(&app.path)
-                    .map_err(|_| anyhow::anyhow!("无法读取最新启动配置"))?
-                    .boot;
-            }
-            next.save(&app.path)?;
-            Ok(())
-        });
+            app.commit_settings(&next, ports).await
+        }
+        .await;
         if result.is_err() {
-            if let Some(guard) = charge.as_mut() {
-                let _ = sync_charge(guard, old.power.policy);
+            if change_policy {
+                let _ = sync_charge(&*app.device, &mut charge, old.power.policy);
             }
             drop(charge);
             if let Err(e) = self.apply(app, &next, &old).await {
                 tracing::warn!("配置恢复失败，{e:#}")
             }
-        } else {
-            app.config.send_replace(next);
-            app.snapshot.send_modify(|s| {
-                let config = app.config.borrow();
-                sync_modem_settings(s, &config.modem);
-                if app.takeover() {
-                    s.wifi.blacklist.clone_from(&config.wifi.blacklist);
-                }
-            });
         }
         result
     }
@@ -877,7 +874,7 @@ impl Runtime {
             lan::dns(&Linux, &mut self.services, &next.lan)?;
         }
         if radio_changed(&old.wifi, &next.wifi) {
-            wifi::start(&*app.wifi_device, &mut self.services, &next.wifi)?;
+            wifi::start(&*app.device, &mut self.services, &next.wifi)?;
             self.wifi = wifi::AccessPoint::default();
         } else if old.wifi.blacklist != next.wifi.blacklist {
             let unique = |list: &[String]| {
@@ -888,10 +885,10 @@ impl Runtime {
             let old_list = unique(&old.wifi.blacklist);
             let new_list = unique(&next.wifi.blacklist);
             for mac in new_list.difference(&old_list) {
-                wifi::block_client(&*app.wifi_device, &next.wifi, mac)?;
+                wifi::block_client(&*app.device, &next.wifi, mac)?;
             }
             for mac in old_list.difference(&new_list) {
-                wifi::unblock_client(&*app.wifi_device, &next.wifi, mac)?;
+                wifi::unblock_client(&*app.device, &next.wifi, mac)?;
             }
         }
         if old.proxy != next.proxy {
@@ -908,6 +905,7 @@ impl Runtime {
     async fn handle(&mut self, app: &App, id: u64, req: IpcRequest) -> Result<IpcResponse> {
         use IpcRequest::*;
         let mut c = app.config();
+        let mut ports = PortChange::default();
         let save_modem = matches!(req, SetApn { .. } | SetDataRoaming { .. });
         match req {
             Redial => self.redial(app, &c.modem).await?,
@@ -946,9 +944,21 @@ impl Runtime {
             UnblockWifiClient { mac } => c.wifi.set_blocked(&mac, false)?,
             SetChargePolicy { policy } => {
                 if policy == c.power.policy {
-                    sync_charge(&mut *app.charging.lock().await, policy)?
+                    sync_charge(&*app.device, &mut *app.charging.lock().await, policy)?
                 }
                 c.power.policy = policy
+            }
+            SwapTypecPowerRole { to_source } => {
+                app.swap_role(to_source).await?;
+                return Ok(IpcResponse::Ok);
+            }
+            SetPowerbankEnabled { enabled } => {
+                c.power.powerbank_enabled = enabled;
+                ports.bank = Some(enabled);
+            }
+            SetUsbMode { mode } => {
+                c.power.usb_mode = Some(mode);
+                ports.usb = Some(mode);
             }
             SetBrightness { percent } => {
                 if percent == c.screen.brightness_percent {
@@ -1028,7 +1038,7 @@ impl Runtime {
             | ListEsimNotifications { .. }
             | ReportEsimNotification { .. } => return modem::command(app, id, req).await,
         }
-        self.update(app, c, save_modem).await?;
+        self.update(app, c, save_modem, ports).await?;
         Ok(IpcResponse::Ok)
     }
 }

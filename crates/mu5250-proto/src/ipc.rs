@@ -1,7 +1,7 @@
 //! Unix Domain Socket 上的 NDJSON 协议。客户端按 id 匹配响应，事件可穿插在响应之间。
 
 use crate::config::{
-    valid_mac, BandSelection, ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, WifiBand,
+    valid_mac, BandSelection, ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, UsbMode, WifiBand,
     WifiBandwidth, WifiConfig,
 };
 use crate::esim::{ActivationCode, EsimNotification, EsimProfile, EuiccInfo, SimSlot, SimSlotInfo};
@@ -66,6 +66,15 @@ pub enum IpcRequest {
     },
     SetChargePolicy {
         policy: ChargePolicy,
+    },
+    SwapTypecPowerRole {
+        to_source: bool,
+    },
+    SetPowerbankEnabled {
+        enabled: bool,
+    },
+    SetUsbMode {
+        mode: UsbMode,
     },
     StartProxy {
         engine: ProxyEngine,

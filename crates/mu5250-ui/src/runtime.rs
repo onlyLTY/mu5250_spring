@@ -249,6 +249,7 @@ pub fn run(opts: Options) -> Result<()> {
                 } else {
                     screen.dispatch_pointer(WindowEvent::PointerExited);
                     screen.ui.set_confirm(-1);
+                    screen.ui.set_powerbank_confirm(false);
                     screen.ui.set_apn_picker(false);
                     screen.ui.set_sms_open(-1);
                     screen.ui.set_block_confirm_index(-1);

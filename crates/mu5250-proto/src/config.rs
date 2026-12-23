@@ -123,10 +123,24 @@ pub enum ChargePolicy {
     Bypass = 2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsbMode {
+    Auto,
+    Rndis,
+    Charging,
+    Debug,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PowerConfig {
     pub policy: ChargePolicy,
+    #[serde(default)]
+    pub powerbank_enabled: bool,
+    /// 未指定时保留开机时的 USB Gadget。
+    #[serde(default)]
+    pub usb_mode: Option<UsbMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +433,8 @@ mod tests {
         assert_eq!(config.wifi.channel, 149);
         assert_eq!(config.wifi.blacklist, ["02:AA:bb:01:23:45"]);
         assert_eq!(config.power.policy, ChargePolicy::Bypass);
+        assert!(!config.power.powerbank_enabled);
+        assert_eq!(config.power.usb_mode, None);
         assert_eq!(config.proxy.engine, ProxyEngine::SingBox);
         assert_eq!(config.esim.preferred_slot, SimSlot::Slot2);
         assert_eq!(config.boot.mode, BootMode::Once);

@@ -1,11 +1,11 @@
 use crate::{graphics, wallpaper, ClientRow, MainWindow, ProfileRow, SmsRow};
 use mu5250_proto::{
-    config::{ChargePolicy, ProxyMode, WifiBand, WifiBandwidth},
+    config::{ChargePolicy, ProxyMode, UsbMode, WifiBand, WifiBandwidth},
     esim::{EsimProfile, ProfileState, SimSlot},
     sms::{SmsDirection, SmsMessage},
     telemetry::{
         DailyTraffic, DeviceIdentity, Rat, RunningMode, TelemetrySnapshot, TrafficHistory,
-        WifiClient,
+        TypecPowerRole, WifiClient,
     },
 };
 use slint::{SharedString, VecModel};
@@ -106,6 +106,45 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} GB", bytes as f64 / 1e9)
     }
+}
+
+pub fn format_compact_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1}G", b / GIB)
+    } else if b >= MIB {
+        format!("{}M", (b / MIB).round() as u64)
+    } else if b >= KIB {
+        format!("{}K", (b / KIB).round() as u64)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_cpu_freq(khz: Option<u32>) -> SharedString {
+    match khz {
+        None | Some(0) => "--".into(),
+        Some(v) if v >= 1_000_000 => format!("{:.2} GHz", v as f64 / 1_000_000.0).into(),
+        Some(v) => format!("{} MHz", (v as f64 / 1000.0).round() as u32).into(),
+    }
+}
+
+fn format_usage_ratio(used: u64, total: u64) -> (i32, SharedString) {
+    if total == 0 {
+        return (0, "--".into());
+    }
+    let pct = ((used as f64 / total as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as i32;
+    let text = format!(
+        "{} / {} ({pct}%)",
+        format_compact_bytes(used),
+        format_compact_bytes(total)
+    );
+    (pct, text.into())
 }
 
 pub fn format_duration(secs: Option<u64>) -> String {
@@ -813,6 +852,65 @@ pub fn telemetry_with_history_flag(
         bat.soh_percent
             .map_or_else(|| "--".into(), |v| format!("{v}%").into()),
     );
+    ui.set_typec_attached(bat.typec_attached);
+    ui.set_typec_role(match bat.typec_power_role {
+        TypecPowerRole::None => 0,
+        TypecPowerRole::Sink => 1,
+        TypecPowerRole::Source => 2,
+        TypecPowerRole::Unknown => 3,
+    });
+    ui.set_powerbank_enabled(bat.powerbank_enabled);
+    ui.set_usb_attached(bat.usb_attached);
+    ui.set_usb_mode(match bat.usb_mode {
+        None => -1,
+        Some(UsbMode::Auto) => 0,
+        Some(UsbMode::Rndis) => 1,
+        Some(UsbMode::Charging) => 2,
+        Some(UsbMode::Debug) => 3,
+    });
+    ui.set_cycle_text(
+        bat.cycle_count
+            .map_or_else(|| "--".into(), |c| format!("{c} 次").into()),
+    );
+
+    // Hardware resources
+    ui.set_cpu_freq_text(format_cpu_freq(s.system.cpu_freq_khz));
+    if let Some(usage) = s.system.cpu_usage_percent {
+        let clamped = usage.min(100);
+        ui.set_cpu_usage_pct(i32::from(clamped));
+        ui.set_cpu_usage_text(format!("{clamped}%").into());
+    } else {
+        ui.set_cpu_usage_pct(0);
+        ui.set_cpu_usage_text("--".into());
+    }
+    ui.set_cpu_gov(
+        s.system
+            .cpu_governor
+            .as_deref()
+            .filter(|g| !g.trim().is_empty())
+            .map_or_else(|| "--".into(), |g| readable(g, "--")),
+    );
+    match (s.system.memory_total_bytes, s.system.memory_available_bytes) {
+        (Some(total), Some(avail)) if total > 0 => {
+            let used = total.saturating_sub(avail);
+            let (pct, text) = format_usage_ratio(used, total);
+            ui.set_mem_usage_pct(pct);
+            ui.set_mem_usage_text(text);
+        }
+        _ => {
+            ui.set_mem_usage_pct(0);
+            ui.set_mem_usage_text("--".into());
+        }
+    }
+    match (s.system.data_total_bytes, s.system.data_used_bytes) {
+        (Some(total), Some(used)) if total > 0 => {
+            let (_, text) = format_usage_ratio(used, total);
+            ui.set_data_usage_text(text);
+        }
+        _ => {
+            ui.set_data_usage_text("--".into());
+        }
+    }
 
     let bat_mc = s.thermal.battery_mc.or(s.battery.temperature_mc);
     let cpu_mc = s.thermal.cpu_mc;
@@ -1018,9 +1116,22 @@ pub fn sample(ui: &MainWindow) {
     s.battery.power_mw = Some(-70);
     s.battery.soh_percent = Some(100);
     s.battery.policy = Some(ChargePolicy::Limited);
+    s.battery.cycle_count = Some(10);
+    s.battery.typec_attached = true;
+    s.battery.typec_power_role = TypecPowerRole::Sink;
+    s.battery.powerbank_enabled = false;
+    s.battery.usb_attached = true;
+    s.battery.usb_mode = Some(UsbMode::Auto);
     s.thermal.battery_mc = Some(33_000);
     s.thermal.cpu_mc = Some(41_000);
     s.thermal.modem_mc = Some(39_000);
+    s.system.cpu_usage_percent = Some(24);
+    s.system.cpu_freq_khz = Some(1_651_200);
+    s.system.cpu_governor = Some("schedutil".into());
+    s.system.memory_total_bytes = Some(1_717_986_918);
+    s.system.memory_available_bytes = Some(1_458_986_918);
+    s.system.data_total_bytes = Some(1_932_735_283);
+    s.system.data_used_bytes = Some(105_906_176);
     s.wifi.enabled = true;
     s.wifi.ssid = Some("MU5250_5G".into());
     s.wifi.band = Some(WifiBand::Ghz5);

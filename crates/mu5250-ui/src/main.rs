@@ -133,6 +133,7 @@ impl Screen {
     #[cfg(any(test, target_os = "linux"))]
     fn modal_open(&self) -> bool {
         self.ui.get_confirm() >= 0
+            || self.ui.get_powerbank_confirm()
             || self.ui.get_apn_picker()
             || self.ui.get_sms_open() >= 0
             || self.ui.get_block_confirm_index() >= 0

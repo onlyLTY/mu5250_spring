@@ -26,6 +26,19 @@ pub trait Device: Send + Sync {
     fn list(&self, _path: &str) -> Vec<String> {
         vec![]
     }
+    fn read_link(&self, path: &str) -> Option<String> {
+        self.read(path)
+    }
+    fn symlink(&self, _target: &str, path: &str) -> Result<()> {
+        bail!("无法创建符号链接 {path}")
+    }
+    fn unlink(&self, path: &str) -> Result<()> {
+        bail!("无法移除符号链接 {path}")
+    }
+    /// 文件系统总块数、空闲块数和每块字节数。
+    fn filesystem_blocks(&self, _path: &str) -> Option<(u64, u64, u64)> {
+        None
+    }
     fn write(&self, path: &str, _value: &str) -> Result<()> {
         bail!("无法写入 {path}")
     }
@@ -75,6 +88,37 @@ pub trait Process: Send {
 pub struct Linux;
 #[cfg(not(target_os = "linux"))]
 impl Device for Linux {}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn statvfs_blocks(path: &str) -> Option<(u64, u64, u64)> {
+    let path = std::ffi::CString::new(path).ok()?;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: path 以 NUL 结尾，statvfs 成功时填充整个结构。
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    // fsblkcnt_t 和 unsigned long 的宽度随平台变化。
+    fn widen(value: impl Into<u64>) -> u64 {
+        value.into()
+    }
+    Some((
+        widen(stat.f_blocks),
+        widen(stat.f_bfree),
+        widen(stat.f_frsize),
+    ))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn statvfs_reports_a_real_filesystem_and_handles_missing_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (total, free, size) = statvfs_blocks(dir.path().to_str().unwrap()).unwrap();
+    assert!(total > 0 && free <= total && size > 0);
+    assert!(statvfs_blocks(dir.path().join("missing").to_str().unwrap()).is_none());
+}
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn save_public_file(path: &str, data: &[u8], replace: bool) -> Result<()> {
@@ -152,6 +196,22 @@ mod linux {
         }
         fn exists(&self, path: &str) -> bool {
             Path::new(path).exists()
+        }
+        fn read_link(&self, path: &str) -> Option<String> {
+            fs::read_link(path)
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok()
+        }
+        fn symlink(&self, target: &str, path: &str) -> Result<()> {
+            std::os::unix::fs::symlink(target, path).with_context(|| path.to_owned())
+        }
+        fn unlink(&self, path: &str) -> Result<()> {
+            fs::remove_file(path).with_context(|| path.to_owned())
+        }
+        fn filesystem_blocks(&self, path: &str) -> Option<(u64, u64, u64)> {
+            statvfs_blocks(path)
         }
         fn list(&self, path: &str) -> Vec<String> {
             fs::read_dir(path)
@@ -345,6 +405,19 @@ pub(crate) mod mock {
         }
     }
     impl Device for Fake {
+        fn symlink(&self, target: &str, path: &str) -> Result<()> {
+            self.put(path, target);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("link {path} -> {target}"));
+            Ok(())
+        }
+        fn unlink(&self, path: &str) -> Result<()> {
+            self.files.lock().unwrap().remove(path);
+            self.log.lock().unwrap().push(format!("unlink {path}"));
+            Ok(())
+        }
         fn mkdir(&self, _: &str) -> Result<()> {
             Ok(())
         }

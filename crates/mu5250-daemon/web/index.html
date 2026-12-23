@@ -2579,6 +2579,67 @@ input[type="range"].glass-range {
         <div class="grid-2">
           <article class="surface panel">
             <div class="panel-head">
+              <div>
+                <h2 class="panel-title">当前 C 口供电方向</h2>
+                <p class="panel-sub">监测 Type-C 连接与 PD 供电角色，已插线时可手动切换</p>
+              </div>
+              <span class="pill" id="devTypecPill">未连接</span>
+            </div>
+            <div class="item-row-box">
+              <span class="muted">供电状态</span>
+              <strong style="font-size:15px" id="devTypecStatus">未连接</strong>
+              <span class="muted" id="devTypecDesc">未检测到 Type-C 线缆或外设，插线后可切换供电方向</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" id="devTypecToSourceBtn" hidden>改为给对方供电</button>
+              <button type="button" class="btn btn-ok" id="devTypecToSinkBtn" hidden>改为给本机供电</button>
+              <span class="muted" id="devTypecIdleHint">插入 Type-C 线缆或外设后可切换供电方向</span>
+            </div>
+          </article>
+
+          <article class="surface panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">充电宝模式</h2>
+                <p class="panel-sub">启用升压经 C 口为外设供电，开启前需二次确认</p>
+              </div>
+              <span class="pill" id="devPbPill">已关闭</span>
+            </div>
+            <div class="item-row-box">
+              <div class="row-between">
+                <div class="row-label">
+                  <span class="row-title">C 口反向供电开关</span>
+                  <span class="row-desc" id="devPbDesc">未开启 · 可临时经 C 口为手机等外设充电</span>
+                </div>
+                <label class="switch-wrap">
+                  <input type="checkbox" class="switch-input" id="devPbSwitch" aria-label="充电宝模式开关">
+                  <span class="switch-track"><span class="switch-knob"></span></span>
+                </label>
+              </div>
+            </div>
+            <div class="notice warn" id="devPbNotice" hidden>
+              <span>已启用升压经 C 口为外设供电并消耗电量，低电量或过温时将自动保护关闭。</span>
+            </div>
+          </article>
+        </div>
+
+        <article class="surface panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">USB 模式与调试</h2>
+              <p class="panel-sub">切换 USB 网络共享、仅充电或 ADB 调试通道</p>
+            </div>
+            <div class="btn-row">
+              <span class="pill" id="devUsbConnPill">USB 未连接</span>
+              <span class="pill" id="devUsbModePill">未指定</span>
+            </div>
+          </div>
+          <div class="choice-grid" id="usbModeGrid"></div>
+        </article>
+
+        <div class="grid-2">
+          <article class="surface panel">
+            <div class="panel-head">
               <h2 class="panel-title">实时电池详情</h2>
               <span class="pill" id="devFlowPill">—</span>
             </div>
@@ -2613,6 +2674,57 @@ input[type="range"].glass-range {
             <div class="stack" id="devThermBox"></div>
           </article>
         </div>
+
+        <article class="surface panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">硬件资源</h2>
+              <p class="panel-sub">实时 CPU 频率与调度器、内存用量、/data 存储空间与电池循环统计</p>
+            </div>
+            <span class="pill accent mono" id="devCpuGovPill">调度器 —</span>
+          </div>
+          <div class="grid-3">
+            <div class="item-row-box">
+              <span class="muted">CPU 频率</span>
+              <strong class="ov-tel-val mono" id="devCpuFreq">—</strong>
+              <span class="muted" id="devCpuFreqSub">实时主频</span>
+            </div>
+            <div class="item-row-box">
+              <span class="muted">CPU 占用与调度器</span>
+              <strong class="ov-tel-val sm mono" id="devCpuUsage">—</strong>
+              <div class="progress-track">
+                <div class="progress-fill ok" id="devCpuBar" style="width:0%"></div>
+              </div>
+            </div>
+            <div class="item-row-box">
+              <span class="muted">电池循环次数</span>
+              <strong class="ov-tel-val sm mono" id="devBatCycles">循环 —</strong>
+              <span class="muted mono" id="devBatCyclesSub">健康度 SOH —</span>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="item-row-box">
+              <div class="row-between">
+                <span class="secondary">内存用量</span>
+                <strong class="mono" id="devMemPct">—</strong>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="devMemBar" style="width:0%"></div>
+              </div>
+              <span class="muted mono" id="devMemDetail">已用 — / 总计 —</span>
+            </div>
+            <div class="item-row-box">
+              <div class="row-between">
+                <span class="secondary">/data 分区空间</span>
+                <strong class="mono" id="devDataPct">—</strong>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill ok" id="devDataBar" style="width:0%"></div>
+              </div>
+              <span class="muted mono" id="devDataDetail">已用 — / 总计 —</span>
+            </div>
+          </div>
+        </article>
 
         <article class="surface panel">
           <div class="panel-head">
@@ -3426,6 +3538,19 @@ input[type="range"].glass-range {
     unknown: '未知',
   }[k] || String(k || '未知'));
   const policyLabel = p => p === 0 ? '正常满充' : p === 1 ? '80% 旁路直供' : p === 2 ? '0mA 全程旁路直供' : '原厂默认';
+  const usbModeLabel = m => ({
+    auto: '自动共享 (CDC-NCM)',
+    rndis: 'RNDIS 共享',
+    charging: '仅充电',
+    debug: 'ADB 调试',
+  }[m] || '未指定');
+  const fmtCpuFreq = khz => {
+    if (khz == null || !isFinite(khz)) return '—';
+    const v = Number(khz);
+    if (v >= 1000000) return (v / 1000000).toFixed(2) + ' GHz';
+    if (v >= 1000) return Math.round(v / 1000) + ' MHz';
+    return Math.round(v) + ' kHz';
+  };
   const maskIccid = (s, rev) => !s ? '—' : (rev || s.length <= 10) ? s : s.slice(0, 6) + ' •••• •••• ' + s.slice(-4);
   const maskMac = (mac, rev) => {
     if (!mac) return '—';
@@ -3508,6 +3633,8 @@ input[type="range"].glass-range {
     identity: null,
     identityLoaded: false,
     authenticated: false,
+    pbBusy: false,
+    cfgUsbMode: null,
   };
 
   const modemDraft = { apn: false, roaming: false };
@@ -4530,7 +4657,9 @@ input[type="range"].glass-range {
     // Device & Power Page
     txt('devPolicyPill', policyLabel(b.policy));
     txt('devBatPct', pctBat == null ? '—' : pctBat + '%');
-    txt('devBatSoh', '健康度 SOH ' + (b.soh_percent == null ? '—' : b.soh_percent + '%'));
+    const sohStr = '健康度 SOH ' + (b.soh_percent == null ? '—' : b.soh_percent + '%');
+    const cycleStr = b.cycle_count == null ? '循环 —' : `循环 ${b.cycle_count} 次`;
+    txt('devBatSoh', b.cycle_count == null ? sohStr : `${sohStr} · ${cycleStr}`);
     $('devBatBar').style.width = (pctBat == null ? 0 : clp(pctBat, 0, 100)) + '%';
     $('devBatBar').className = 'progress-fill ' + (pctBat == null ? '' : pctBat < 20 ? 'danger' : pctBat < 45 ? 'warn' : 'ok');
     const fp = $('devFlowPill');
@@ -4543,6 +4672,122 @@ input[type="range"].glass-range {
     txt('devPower', b.power_mw == null ? '—' : (b.power_mw > 0 ? '+' : '') + (b.power_mw / 1000).toFixed(2) + ' W');
     if (b.policy != null) {
       qa('#chGrid .choice-card').forEach(x => x.classList.toggle('selected', Number(x.dataset.cp) === b.policy));
+    }
+
+    // Device & Power: Type-C Power Role
+    const tcAttached = Boolean(b.typec_attached);
+    const tcRole = b.typec_power_role || 'none';
+    const tcPill = $('devTypecPill');
+    const toSrcBtn = $('devTypecToSourceBtn');
+    const toSinkBtn = $('devTypecToSinkBtn');
+    const tcIdle = $('devTypecIdleHint');
+    if (!tcAttached) {
+      tcPill.textContent = '未连接';
+      tcPill.className = 'pill';
+      txt('devTypecStatus', '未连接');
+      txt('devTypecDesc', '未检测到 Type-C 线缆或外设，插线后可切换供电方向');
+      toSrcBtn.hidden = true;
+      toSinkBtn.hidden = true;
+      tcIdle.hidden = false;
+    } else if (tcRole === 'sink') {
+      tcPill.textContent = '正在给本机供电';
+      tcPill.className = 'pill ok';
+      txt('devTypecStatus', '正在给本机供电');
+      txt('devTypecDesc', '外部电源或设备正经 C 口向本机供电（受电角色 / Sink）');
+      toSrcBtn.hidden = false;
+      toSinkBtn.hidden = true;
+      tcIdle.hidden = true;
+    } else if (tcRole === 'source') {
+      tcPill.textContent = '正在给对方供电';
+      tcPill.className = 'pill warn';
+      txt('devTypecStatus', '正在给对方供电');
+      txt('devTypecDesc', '本机正经 C 口向对端设备反向供电（供电角色 / Source）');
+      toSrcBtn.hidden = true;
+      toSinkBtn.hidden = false;
+      tcIdle.hidden = true;
+    } else {
+      tcPill.textContent = '方向未知';
+      tcPill.className = 'pill accent';
+      txt('devTypecStatus', '已连接 · 供电方向未知');
+      txt('devTypecDesc', '已检测到 Type-C 连接，可手动指定供电方向');
+      toSrcBtn.hidden = false;
+      toSinkBtn.hidden = false;
+      tcIdle.hidden = true;
+    }
+
+    // Device & Power: Powerbank Mode
+    const pbOn = Boolean(b.powerbank_enabled);
+    const pbPill = $('devPbPill');
+    pbPill.textContent = pbOn ? '已开启' : '已关闭';
+    pbPill.className = 'pill ' + (pbOn ? 'warn' : '');
+    if (!st.pbBusy) $('devPbSwitch').checked = pbOn;
+    txt('devPbDesc', pbOn
+      ? '已开启 · 正经 C 口升压向外设供电并消耗电量'
+      : '未开启 · 可临时经 C 口为手机等外设充电');
+    $('devPbNotice').hidden = !pbOn;
+
+    // Device & Power: USB Mode & Debugging
+    const usbAttached = Boolean(b.usb_attached);
+    const usbConnPill = $('devUsbConnPill');
+    usbConnPill.textContent = usbAttached ? 'USB 已连接' : 'USB 未连接';
+    usbConnPill.className = 'pill ' + (usbAttached ? 'ok' : '');
+    const curUsbMode = b.usb_mode || st.cfgUsbMode || null;
+    const usbModePill = $('devUsbModePill');
+    usbModePill.textContent = usbModeLabel(curUsbMode);
+    usbModePill.className = 'pill ' + (curUsbMode ? 'accent' : '');
+    qa('#usbModeGrid .choice-card').forEach(x => x.classList.toggle('selected', x.dataset.um === curUsbMode));
+
+    // Device & Power: Hardware Resources Card
+    const cpuUsage = sy.cpu_usage_percent != null ? clp(Number(sy.cpu_usage_percent), 0, 100) : null;
+    const cpuGov = sy.cpu_governor && String(sy.cpu_governor).trim() ? String(sy.cpu_governor).trim() : null;
+    txt('devCpuGovPill', cpuGov ? '调度器 · ' + cpuGov : '调度器 —');
+    txt('devCpuFreq', fmtCpuFreq(sy.cpu_freq_khz));
+    if (Array.isArray(sy.load_avg_x1000) && sy.load_avg_x1000.length >= 3) {
+      txt('devCpuFreqSub', `负载 ${(sy.load_avg_x1000[0] / 1000).toFixed(2)} / ${(sy.load_avg_x1000[1] / 1000).toFixed(2)}`);
+    } else {
+      txt('devCpuFreqSub', '实时主频');
+    }
+    const cpuUsageStr = cpuUsage != null && cpuGov
+      ? `${cpuUsage}% · ${cpuGov}`
+      : cpuUsage != null
+        ? `${cpuUsage}%`
+        : cpuGov
+          ? `— · ${cpuGov}`
+          : '—';
+    txt('devCpuUsage', cpuUsageStr);
+    $('devCpuBar').style.width = (cpuUsage == null ? 0 : cpuUsage) + '%';
+    $('devCpuBar').className = 'progress-fill ' + (cpuUsage == null ? '' : cpuUsage >= 85 ? 'danger' : cpuUsage >= 65 ? 'warn' : 'ok');
+
+    txt('devBatCycles', cycleStr);
+    txt('devBatCyclesSub', sohStr);
+
+    if (sy.memory_total_bytes && sy.memory_available_bytes != null) {
+      const memUsed = Math.max(0, sy.memory_total_bytes - sy.memory_available_bytes);
+      const memPct = clp((memUsed / sy.memory_total_bytes) * 100, 0, 100);
+      txt('devMemPct', memPct.toFixed(0) + '%');
+      $('devMemBar').style.width = memPct.toFixed(1) + '%';
+      $('devMemBar').className = 'progress-fill ' + (memPct >= 85 ? 'danger' : memPct >= 70 ? 'warn' : 'accent');
+      txt('devMemDetail', `已用 ${fmtMemBinary(memUsed)} / 总计 ${fmtMemBinary(sy.memory_total_bytes)}`);
+    } else {
+      txt('devMemPct', '—');
+      $('devMemBar').style.width = '0%';
+      $('devMemBar').className = 'progress-fill';
+      txt('devMemDetail', '已用 — / 总计 —');
+    }
+
+    if (sy.data_total_bytes && sy.data_used_bytes != null) {
+      const dataUsed = Math.max(0, Number(sy.data_used_bytes));
+      const dataTotal = Number(sy.data_total_bytes);
+      const dataPct = clp((dataUsed / dataTotal) * 100, 0, 100);
+      txt('devDataPct', dataPct.toFixed(0) + '%');
+      $('devDataBar').style.width = dataPct.toFixed(1) + '%';
+      $('devDataBar').className = 'progress-fill ' + (dataPct >= 90 ? 'danger' : dataPct >= 75 ? 'warn' : 'ok');
+      txt('devDataDetail', `已用 ${fmtBytes(dataUsed)} / 总计 ${fmtBytes(dataTotal)}`);
+    } else {
+      txt('devDataPct', '—');
+      $('devDataBar').style.width = '0%';
+      $('devDataBar').className = 'progress-fill ok';
+      txt('devDataDetail', '已用 — / 总计 —');
     }
 
     const thermBox = $('devThermBox');
@@ -4626,6 +4871,17 @@ input[type="range"].glass-range {
     qa('#pxEngineSeg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.engine === st.pxEngine));
     qa('#pxModeSeg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.pm === c.proxy.mode));
     qa('#chGrid .choice-card').forEach(b => b.classList.toggle('selected', Number(b.dataset.cp) === c.power.policy));
+    st.cfgUsbMode = (c.power && c.power.usb_mode) || null;
+    const effUsbMode = (st.snap && st.snap.battery && st.snap.battery.usb_mode) || st.cfgUsbMode;
+    qa('#usbModeGrid .choice-card').forEach(b => b.classList.toggle('selected', b.dataset.um === effUsbMode));
+    const usbModePill = $('devUsbModePill');
+    if (usbModePill) {
+      usbModePill.textContent = usbModeLabel(effUsbMode);
+      usbModePill.className = 'pill ' + (effUsbMode ? 'accent' : '');
+    }
+    if (!st.snap && !st.pbBusy && c.power) {
+      $('devPbSwitch').checked = Boolean(c.power.powerbank_enabled);
+    }
     if (ae !== $('brRange')) {
       $('brRange').value = c.screen.brightness_percent;
       txt('brValPill', c.screen.brightness_percent + '%');
@@ -5678,6 +5934,78 @@ input[type="range"].glass-range {
           await post('power/charge-policy', { policy: val });
           toast('已应用充电策略：' + title, 'ok');
           await loadCfg();
+        }),
+      }, el('div', { c: 'choice-card-title' }, title), el('div', { c: 'choice-card-desc' }, desc)));
+    }
+
+    // Device & Power: Type-C Power Role Swap
+    const swapTypecRole = (btn, toSource) => runAction(btn, async () => {
+      await post('power/typec-role', { to_source: toSource });
+      toast(toSource ? '已切换 C 口为给对方供电' : '已切换 C 口为给本机供电', 'ok');
+      const snap = await api('status').catch(() => null);
+      if (snap) renderSnap(snap);
+    });
+    $('devTypecToSourceBtn').onclick = e => swapTypecRole(e.currentTarget, true);
+    $('devTypecToSinkBtn').onclick = e => swapTypecRole(e.currentTarget, false);
+
+    // Device & Power: Powerbank Mode Switch (Confirm before enabling, instant disable)
+    $('devPbSwitch').addEventListener('change', async e => {
+      const sw = e.currentTarget;
+      const next = sw.checked;
+      st.pbBusy = true;
+      let snap = null;
+      try {
+        if (next) {
+          const ok = await modal({
+            title: '开启充电宝模式',
+            body: '将启用升压经 C 口为外设供电并消耗电量。\n\n低电量或电池过温时将自动保护关闭，确认开启？',
+            okText: '确认开启',
+          });
+          if (!ok) {
+            sw.checked = false;
+            return;
+          }
+        }
+        await runAction(sw, async () => {
+          try {
+            await post('power/powerbank', { enabled: next });
+            toast(next ? '已开启充电宝模式' : '已关闭充电宝模式', 'ok');
+            const [s] = await Promise.all([
+              api('status').catch(() => null),
+              loadCfg().catch(() => {}),
+            ]);
+            snap = s;
+          } catch (err) {
+            sw.checked = !next;
+            throw err;
+          }
+        });
+      } finally {
+        st.pbBusy = false;
+        if (snap) renderSnap(snap);
+      }
+    });
+
+    // Device & Power: 4 USB Mode & Debug Cards
+    const usbModes = [
+      ['auto', '自动共享 (CDC-NCM)', '高速免驱 USB 网卡共享，兼容 macOS / Linux / 新版 Windows。'],
+      ['rndis', 'RNDIS 共享', '传统 RNDIS USB 网络共享，兼容旧版 Windows 系统。'],
+      ['charging', '仅充电', '禁用 USB 数据通信与网卡共享，仅保留 Type-C 充电通路。'],
+      ['debug', 'ADB 调试', '开启 ADB 调试通道，用于开发调试与终端维护。'],
+    ];
+    for (const [val, title, desc] of usbModes) {
+      $('usbModeGrid').appendChild(el('button', {
+        type: 'button',
+        c: 'choice-card',
+        'data-um': val,
+        onclick: e => runAction(e.currentTarget, async () => {
+          await post('power/usb-mode', { mode: val });
+          toast('已切换 USB 模式：' + title, 'ok');
+          const [snap] = await Promise.all([
+            api('status').catch(() => null),
+            loadCfg().catch(() => {}),
+          ]);
+          if (snap) renderSnap(snap);
         }),
       }, el('div', { c: 'choice-card-title' }, title), el('div', { c: 'choice-card-desc' }, desc)));
     }
