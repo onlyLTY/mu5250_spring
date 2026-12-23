@@ -213,6 +213,8 @@ mod linux {
                 .args(args)
                 .envs(env.iter().copied())
                 .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn()
                 .with_context(|| program.to_string())?;
             Ok(Box::new(Service(child)))
