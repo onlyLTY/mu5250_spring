@@ -161,11 +161,11 @@ fn all_main_screens_subpages_and_special_screens_render_cleanly() {
             0,
             [(120, 10, 80, 22), (16, 74, 160, 48), (26, 310, 116, 30)],
         ),
-        // Tab 1: Quick Controls
+        // Tab 1: Quick Entry Hub (header, 2x3 glass tiles, bottom nav card)
         (
             "quick",
             1,
-            [(16, 42, 140, 22), (24, 134, 120, 22), (24, 208, 120, 22)],
+            [(16, 42, 140, 24), (24, 100, 120, 48), (24, 356, 200, 76)],
         ),
         // Tab 2: Tools & System
         (
@@ -801,6 +801,141 @@ fn about_3c_nameplate_and_device_identity_15s_reveal_and_auto_mask() {
     assert!(!ui.get_identity_revealed());
     assert_eq!(ui.get_identity_countdown(), 0);
     assert_eq!(ui.get_id_imei(), "8660****4890");
+}
+
+#[test]
+fn quick_screen_tiles_only_navigate_to_subpages_without_direct_toggles() {
+    // Static guard: Main Screen 1 (if root.tab == 1) must not contain one-tap redial or direct toggles.
+    let slint_src = include_str!("../ui/main.slint");
+    let tab1_start = slint_src
+        .find("if root.tab == 1:")
+        .expect("missing tab 1 block in main.slint");
+    let tab2_start = slint_src[tab1_start..]
+        .find("if root.tab == 2:")
+        .expect("missing tab 2 block in main.slint");
+    let tab1_block = &slint_src[tab1_start..tab1_start + tab2_start];
+    for forbidden in [
+        "一键重拨",
+        "Action.redial",
+        "Action.wifi",
+        "Action.roaming",
+        "Action.bands",
+        "Action.charge",
+        "Action.apn",
+        "Action.proxy",
+    ] {
+        assert!(
+            !tab1_block.contains(forbidden),
+            "forbidden direct action or button {forbidden:?} found in tab 1"
+        );
+    }
+
+    let mut screen = Screen::new().unwrap();
+    model::sample(&screen.ui);
+    screen.ui.set_stock_mode(false);
+    screen.ui.set_has_proxy(false);
+    screen.page(1);
+
+    let requests = Rc::new(RefCell::new(vec![]));
+    let actions = requests.clone();
+    screen
+        .ui
+        .on_action(move |a, n| actions.borrow_mut().push((a, n)));
+
+    // 2x3 grid tiles (Flickable y=74; rows at y=74..154, 164..244, 254..334)
+    // plus bottom GlassCard NavRows (y=344..392, 392..440)
+    let targets = [
+        ("Wi-Fi 热点", (83, 114), 5),
+        ("稳网诊断", (237, 114), 6),
+        ("APN 与漫游", (83, 204), 6),
+        ("蜂窝详情", (237, 204), 7),
+        ("供电与电池", (83, 294), 2),
+        ("流量账本", (237, 294), 4),
+        ("已连设备与黑名单", (160, 368), 3),
+        ("短信收件箱", (160, 416), 8),
+    ];
+
+    for (name, (x, y), expected_subpage) in targets {
+        requests.borrow_mut().clear();
+        assert_eq!(screen.ui.get_tab(), 1);
+        assert_eq!(screen.ui.get_subpage(), 0);
+        tap_at(&mut screen, x, y);
+        assert_eq!(
+            screen.ui.get_subpage(),
+            expected_subpage,
+            "tile {name} at ({x}, {y}) should open subpage {expected_subpage}"
+        );
+        assert!(
+            !screen.ui.get_apn_picker(),
+            "tile {name} must not directly open apn_picker on tab 1"
+        );
+        assert_eq!(
+            *requests.borrow(),
+            vec![(Action::OpenSubpage, expected_subpage)],
+            "tile {name} must only emit Action::OpenSubpage({expected_subpage})"
+        );
+        // Return to Tab 1
+        screen.ui.invoke_go_back();
+        screen.draw(false);
+        assert_eq!(screen.ui.get_subpage(), 0);
+    }
+
+    // Verify subpage 6 (稳网诊断) APN picker and Data Roaming toggle work cleanly
+    requests.borrow_mut().clear();
+    tap_at(&mut screen, 83, 204); // APN 与漫游 -> subpage 6
+    assert_eq!(screen.ui.get_subpage(), 6);
+    // Scroll down to bottom of Flickable (viewport_height=516, height=432, max scroll=84)
+    drag(&mut screen, (160, 390), (160, 260), 8);
+    // After scrolling down 84px, APN & Roaming SubCard (y=360..452 in viewport) sits at screen y=48+360-84=324..416
+    // Row 1 (运营商与拨号 APN): screen y=324..370
+    tap_at(&mut screen, 160, 346);
+    assert!(
+        screen.ui.get_apn_picker(),
+        "APN row in subpage 6 should open APN picker"
+    );
+    screen.ui.set_apn_picker(false);
+    screen.draw(false);
+    // Row 2 (数据漫游开关 ToggleSwitch at x=14+228..276, screen y=370..416)
+    requests.borrow_mut().clear();
+    let roaming_before = screen.ui.get_roaming_enabled();
+    tap_at(&mut screen, 264, 393);
+    assert_eq!(
+        *requests.borrow(),
+        vec![(Action::Roaming, i32::from(!roaming_before))],
+        "roaming toggle in subpage 6 should emit Action::Roaming"
+    );
+    screen.ui.invoke_go_back();
+    screen.draw(false);
+
+    // Monitor mode shifts tiles down by 56px and renders read-only WAN card at top without direct actions
+    screen.ui.set_stock_mode(true);
+    screen.page(1);
+    screen.draw(true);
+    requests.borrow_mut().clear();
+    tap_at(&mut screen, 160, 98); // WAN IP card (y=74..122)
+    assert!(requests.borrow().is_empty());
+    assert_eq!(screen.ui.get_subpage(), 0);
+    tap_at(&mut screen, 83, 170); // Wi-Fi 热点 shifted down 56px (y=130..210)
+    assert_eq!(screen.ui.get_subpage(), 5);
+    assert_eq!(*requests.borrow(), vec![(Action::OpenSubpage, 5)]);
+    screen.ui.invoke_go_back();
+    screen.draw(false);
+
+    // Proxy mode adds read-only 代理分流 row without triggering Action::Proxy on tap
+    screen.ui.set_stock_mode(false);
+    screen.ui.set_has_proxy(true);
+    screen.page(1);
+    screen.draw(true);
+    drag(&mut screen, (160, 400), (160, 300), 6);
+    requests.borrow_mut().clear();
+    tap_at(&mut screen, 160, 418);
+    assert!(
+        requests
+            .borrow()
+            .iter()
+            .all(|(a, _)| !matches!(a, Action::Proxy | Action::Redial)),
+        "proxy row on tab 1 must not trigger direct Action::Proxy"
+    );
 }
 
 #[test]
