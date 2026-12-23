@@ -18,6 +18,75 @@ pub struct AppConfig {
     pub proxy: ProxyConfig,
     pub esim: EsimConfig,
     pub boot: BootConfig,
+    #[serde(default)]
+    pub sms_forward: SmsForwardConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmsForwardConfig {
+    pub enabled: bool,
+    pub sendkey: Option<SecretString>,
+    pub tags: Vec<String>,
+    pub noip: bool,
+}
+
+impl Default for SmsForwardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sendkey: None,
+            tags: vec!["MU5250".into(), "短信".into()],
+            noip: false,
+        }
+    }
+}
+
+pub fn parse_serverchan_max_uid(key: &str) -> Result<&str, ConfigError> {
+    let invalid =
+        || ConfigError::Invalid("Server酱 Max SendKey 格式须为 scx-数字UID-16至64位字母数字密钥");
+    let (uid, secret) = key
+        .strip_prefix("scx-")
+        .and_then(|s| s.split_once('-'))
+        .ok_or_else(invalid)?;
+    if !(1..=20).contains(&uid.len())
+        || !uid.bytes().all(|c| c.is_ascii_digit())
+        || !(16..=64).contains(&secret.len())
+        || !secret.bytes().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(invalid());
+    }
+    Ok(uid)
+}
+
+pub fn mask_serverchan_key(key: &str) -> String {
+    match parse_serverchan_max_uid(key) {
+        Ok(uid) => format!("scx-{uid}-****{}", &key[key.len() - 4..]),
+        Err(_) => "****".into(),
+    }
+}
+
+impl SmsForwardConfig {
+    pub fn key(&self) -> Option<&str> {
+        self.sendkey
+            .as_ref()
+            .map(SecretString::expose)
+            .filter(|key| !key.is_empty())
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(key) = self.key() {
+            parse_serverchan_max_uid(key)?;
+            if self.tags.iter().any(|tag| tag.contains(key)) {
+                return Err(ConfigError::Invalid("转发标签不能包含 SendKey"));
+            }
+        } else if self.enabled {
+            return Err(ConfigError::Invalid(
+                "启用短信转发需要配置 Server酱 Max SendKey",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +294,8 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("TOML 解析失败：{0}")]
     Decode(#[from] toml::de::Error),
+    #[error("TOML 解析失败，请检查第 {0} 行")]
+    DecodePrivate(usize),
     #[error("TOML 编码失败：{0}")]
     Encode(#[from] toml::ser::Error),
     #[error("配置值无效：{0}")]
@@ -286,8 +357,16 @@ impl WifiConfig {
 }
 
 impl AppConfig {
+    pub fn redacted(&self) -> Self {
+        let mut config = self.clone();
+        config.wifi.passphrase = None;
+        config.sms_forward.sendkey = None;
+        config
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.wifi.validate()?;
+        self.sms_forward.validate()?;
         let lan = &self.lan;
         if !(1..=30).contains(&lan.prefix_len) {
             return Err(ConfigError::Invalid("LAN 前缀长度须为 1 至 30"));
@@ -317,7 +396,17 @@ impl AppConfig {
     }
 
     pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(input)?;
+        // TOML 错误及其 Debug 表示可包含源文本，带密钥的配置只报告行号。
+        let config: Self = toml::from_str(input).map_err(|error: toml::de::Error| {
+            if input.contains("sendkey") || input.contains("scx-") {
+                let start = error.span().map_or(0, |s| s.start);
+                ConfigError::DecodePrivate(
+                    input.bytes().take(start).filter(|&b| b == b'\n').count() + 1,
+                )
+            } else {
+                ConfigError::Decode(error)
+            }
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -377,6 +466,45 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn serverchan_keys_are_strict_and_private() {
+        let key = "scx-1234-0123456789ABabcd";
+        assert_eq!(parse_serverchan_max_uid(key).unwrap(), "1234");
+        assert_eq!(mask_serverchan_key(key), "scx-1234-****abcd");
+        let max = format!("scx-{}-{}", "0".repeat(20), "A".repeat(64));
+        assert!(parse_serverchan_max_uid(&max).is_ok());
+        for invalid in [
+            "SCX-1234-0123456789ABabcd",
+            "scx--0123456789ABabcd",
+            "scx-２-0123456789ABabcd",
+            "scx-123456789012345678901-0123456789ABabcd",
+            "scx-1-0123456789ABabc",
+            "scx-1-0123456789ABabc_",
+            "scx-1-0123456789ABabc你",
+            &format!("{max}A"),
+            &format!("{key}\n"),
+        ] {
+            let err = parse_serverchan_max_uid(invalid).unwrap_err();
+            assert!(!format!("{err:?} {err}").contains(invalid));
+            assert_eq!(mask_serverchan_key(invalid), "****");
+            let mut c = AppConfig::default();
+            c.sms_forward.sendkey = Some(invalid.into());
+            assert!(c.validate().is_err());
+        }
+        let mut c = AppConfig::default();
+        c.sms_forward.enabled = true;
+        assert!(c.validate().is_err());
+        c.sms_forward.sendkey = Some("".into());
+        assert!(c.validate().is_err());
+        c.sms_forward.sendkey = Some(key.into());
+        let text = c.to_toml().unwrap();
+        assert_eq!(AppConfig::from_toml(&text).unwrap(), c);
+        assert!(!format!("{c:?}").contains(key));
+        assert!(!serde_json::to_string(&c.redacted()).unwrap().contains(key));
+        let err = AppConfig::from_toml(&format!("{text}\ntypo='{key}'")).unwrap_err();
+        assert!(!format!("{err:?} {err}").contains(key));
+    }
 
     #[test]
     fn example_and_empty_file_use_safe_defaults() {

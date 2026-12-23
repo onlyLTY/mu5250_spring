@@ -19,6 +19,7 @@ pub mod http;
 pub mod ipc;
 mod modem;
 mod power_control;
+mod sms_forward;
 mod traffic;
 use power_control::PortChange;
 
@@ -50,6 +51,7 @@ pub struct Inner {
     hostnames: std::sync::Mutex<wifi::HostnameResolver>,
     traffic: Mutex<traffic::Ledger>,
     sms: modem::Sms,
+    sms_forward: sms_forward::ServerChanForwarder,
     device: Box<dyn Device>,
     // 长时间拨号或下载 Profile 时仍需响应拔电、温度变化和限充阈值。
     tuning: Mutex<power::Tuning>,
@@ -113,6 +115,7 @@ impl App {
                 path.with_file_name("state").join("traffic_history.json"),
             )?),
             sms: modem::Sms::open(path.with_file_name("state").join("sms_read.json"))?,
+            sms_forward: sms_forward::ServerChanForwarder::new()?,
             device,
             path,
             config: watch::channel(config).0,
@@ -379,10 +382,18 @@ impl App {
         power_result
     }
     pub async fn configure(&self, c: AppConfig) -> Result<()> {
+        self.configure_inner(c, false).await
+    }
+    async fn configure_inner(&self, mut c: AppConfig, keep_forward: bool) -> Result<()> {
         let app = self.clone();
         tokio::spawn(async move {
             let mut rt = app.state.lock().await;
             ensure!(!app.stopping(), "守护进程正在退出");
+            if keep_forward {
+                c.sms_forward = app.config.borrow().sms_forward.clone();
+            } else if c.sms_forward.key().is_none() {
+                c.sms_forward.sendkey = app.config.borrow().sms_forward.sendkey.clone();
+            }
             let ports = PortChange::between(&app.config.borrow().power, &c.power);
             rt.update(&app, c, false, ports).await
         })
@@ -411,6 +422,32 @@ impl App {
     async fn execute(&self, id: u64, req: IpcRequest) -> IpcResponse {
         if let Err(e) = req.validate() {
             return error(ErrorCode::InvalidRequest, e);
+        }
+        match req {
+            IpcRequest::GetSmsForward => {
+                return IpcResponse::SmsForward {
+                    status: self.forward_status(),
+                }
+            }
+            IpcRequest::SetSmsForward {
+                enabled,
+                sendkey,
+                clear_sendkey,
+                tags,
+                noip,
+            } => {
+                return self
+                    .update_forward(sms_forward::Update {
+                        enabled,
+                        sendkey,
+                        clear_sendkey: Some(clear_sendkey),
+                        tags: Some(tags),
+                        noip: Some(noip),
+                    })
+                    .await;
+            }
+            IpcRequest::TestSmsForward => return self.send_test().await,
+            _ => {}
         }
         if matches!(req, IpcRequest::GetStatus) {
             return IpcResponse::Status {
@@ -1029,6 +1066,9 @@ impl Runtime {
                 return Ok(IpcResponse::Ok);
             }
             GetStatus
+            | GetSmsForward
+            | SetSmsForward { .. }
+            | TestSmsForward
             | GetTrafficHistory
             | GetDeviceIdentity
             | GetWifiCredentials

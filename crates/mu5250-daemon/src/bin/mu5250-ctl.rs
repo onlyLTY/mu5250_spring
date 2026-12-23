@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use mu5250_proto::{
-    config::{BandSelection, ChargePolicy},
+    config::{BandSelection, ChargePolicy, SmsForwardConfig},
     esim::{ActivationCode, SimSlot},
     ipc::{IpcRequest, IpcResponse, SOCKET_PATH},
     sms::SendSmsRequest,
@@ -18,6 +18,8 @@ const HELP: &str = "mu5250-ctl [--socket <path>] [--json] <command>
   typec-role source|sink | powerbank on|off | usb-mode auto|rndis|charging|debug
   proxy start [mihomo|sing-box] | proxy stop | proxy mode direct|rule|global | proxy status
   sms list <槽位> | sms send <槽位> <号码> <正文> | sms delete <槽位> <ID>
+  sms-forward status | sms-forward test
+  sms-forward set on|off [<SendKey>|-|keep|clear] [逗号分隔的标签] [noip开关 on|off]
   sim slots | sim switch <槽位>
   esim info|profiles|notifications <槽位>
   esim enable|disable|delete <槽位> <ICCID>
@@ -26,7 +28,8 @@ const HELP: &str = "mu5250-ctl [--socket <path>] [--json] <command>
   esim report <槽位> <通知序号>
   brightness <0–100> | screen on|off | switch-stock | reboot | shutdown
 
-频段列表用逗号分隔。激活码或确认码用 - 时从标准输入读取一行。";
+频段列表用逗号分隔。激活码、确认码或 SendKey 用 - 时从标准输入读取一行。
+转发默认保留密钥，标签默认为 MU5250,短信，noip 默认为 off。";
 
 fn slot(v: &str) -> Result<SimSlot> {
     match v {
@@ -115,6 +118,25 @@ fn parse(args: &[&str]) -> Result<IpcRequest> {
         },
         ["proxy", "stop"] => StopProxy,
         ["proxy", "mode", m] => SetProxyMode { mode: value(m)? },
+        ["sms-forward", "status"] => GetSmsForward,
+        ["sms-forward", "test"] => TestSmsForward,
+        ["sms-forward", "set", state, rest @ ..] if rest.len() <= 3 => SetSmsForward {
+            enabled: switch(state)?,
+            sendkey: match rest.first().copied() {
+                None | Some("keep" | "clear") => None,
+                Some(s) => Some(secret(s)?.into()),
+            },
+            clear_sendkey: rest.first() == Some(&"clear"),
+            tags: rest.get(1).map_or_else(
+                || SmsForwardConfig::default().tags,
+                |s| s.split(',').map(str::to_owned).collect(),
+            ),
+            noip: rest
+                .get(2)
+                .map(|s| switch(s))
+                .transpose()?
+                .unwrap_or_default(),
+        },
         ["sms", "list", s] => ListSms { slot: slot(s)? },
         ["sms", "send", s, to, text] => SendSms {
             message: SendSmsRequest {
@@ -224,6 +246,32 @@ fn main() -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sms_forward_commands() {
+        assert_eq!(
+            parse(&["sms-forward", "status"]).unwrap(),
+            IpcRequest::GetSmsForward
+        );
+        assert_eq!(
+            parse(&["sms-forward", "test"]).unwrap(),
+            IpcRequest::TestSmsForward
+        );
+        let key = "scx-1234-0123456789ABabcd";
+        let req = parse(&["sms-forward", "set", "on", key, "A,B", "on"]).unwrap();
+        assert!(!format!("{req:?}").contains(key));
+        assert!(
+            matches!(req, IpcRequest::SetSmsForward { enabled: true, tags, noip: true, .. } if tags == ["A", "B"])
+        );
+        assert!(parse(&["sms-forward", "set", "on", "bad"]).is_err());
+        assert!(matches!(
+            parse(&["sms-forward", "set", "off", "clear"]).unwrap(),
+            IpcRequest::SetSmsForward {
+                clear_sendkey: true,
+                sendkey: None,
+                ..
+            }
+        ));
+    }
     #[test]
     fn power_commands() {
         assert_eq!(

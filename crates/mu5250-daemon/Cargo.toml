@@ -23,10 +23,10 @@ hex = "0.4"
 tower = "0.5"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 
 [dev-dependencies]
 mu5250-qmi = { workspace = true, features = ["mock"] }
 tokio = { workspace = true, features = ["test-util"] }
-reqwest.workspace = true
 tokio-tungstenite = "0.29"
 futures-util = "0.3"

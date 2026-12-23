@@ -103,6 +103,15 @@ fn all_requests_roundtrip() {
         SetProxyMode {
             mode: ProxyMode::Rule,
         },
+        GetSmsForward,
+        SetSmsForward {
+            enabled: true,
+            sendkey: Some("scx-1234-0123456789ABabcd".into()),
+            clear_sendkey: false,
+            tags: vec!["短信".into()],
+            noip: true,
+        },
+        TestSmsForward,
         ListSms { slot },
         MarkSmsRead {
             slot,
@@ -422,6 +431,24 @@ fn all_responses_and_events_roundtrip() {
             messages: vec![message.clone()],
         },
         IpcResponse::SmsSent { id: Some(7) },
+        IpcResponse::SmsForward {
+            status: SmsForwardStatus {
+                enabled: true,
+                sendkey_configured: true,
+                uid: Some("1234".into()),
+                sendkey_masked: Some("scx-1234-****abcd".into()),
+                tags: vec!["短信".into()],
+                last_ok: Some(false),
+                last_error: Some("转发失败".into()),
+                last_at_ms: Some(123456),
+                ..Default::default()
+            },
+        },
+        IpcResponse::SmsForwardTested {
+            pushid: "401".into(),
+            message_id: "401".into(),
+            request_id: Some("req-1".into()),
+        },
         IpcResponse::SimSlots {
             slots: slots.clone(),
         },

@@ -361,7 +361,7 @@ async fn incoming(app: &App) -> Result<()> {
                 }
             }
         };
-        app.emit(IpcEvent::SmsReceived { message })
+        app.received_sms(message);
     }
 }
 pub async fn sms_events(app: App) {

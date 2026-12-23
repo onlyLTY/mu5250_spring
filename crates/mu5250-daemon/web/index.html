@@ -2380,6 +2380,56 @@ input[type="range"].glass-range {
             </form>
           </article>
         </div>
+
+        <article class="surface panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Server酱 Max 短信转发</h2>
+              <p class="panel-sub">收到新短信时通过 Server酱 Max 推送提醒，密钥仅存于本机</p>
+            </div>
+            <span class="pill" id="smFwdBadge">未启用</span>
+          </div>
+          <form id="smFwdForm" class="stack">
+            <div class="list-row">
+              <div class="row-label">
+                <span class="row-title">启用短信转发</span>
+                <span class="row-desc">开启后收到新短信将自动触发异步转发</span>
+              </div>
+              <label class="switch-wrap">
+                <input type="checkbox" class="switch-input" id="smFwdEnabled" aria-label="启用短信转发">
+                <span class="switch-track"><span class="switch-knob"></span></span>
+              </label>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label class="field-label" for="smFwdKey">SendKey</label>
+                <div class="input-group">
+                  <input class="input mono" id="smFwdKey" type="password" maxlength="128" autocomplete="off" placeholder="scx-&lt;uid&gt;-24位密钥">
+                  <button type="button" class="btn btn-danger-soft btn-compact" id="smFwdClearKeyBtn" disabled>清除密钥</button>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="smFwdTags">推送标签</label>
+                <input class="input" id="smFwdTags" maxlength="256" autocomplete="off" placeholder="MU5250, 短信">
+              </div>
+            </div>
+            <div class="list-row">
+              <div class="row-label">
+                <span class="row-title">隐藏来源 IP (noip)</span>
+                <span class="row-desc">推送内容中隐藏设备出口 IP 信息</span>
+              </div>
+              <label class="switch-wrap">
+                <input type="checkbox" class="switch-input" id="smFwdNoip" aria-label="隐藏来源 IP (noip)">
+                <span class="switch-track"><span class="switch-knob"></span></span>
+              </label>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary" id="smFwdSaveBtn">保存配置</button>
+              <button type="button" class="btn" id="smFwdTestBtn" disabled title="请先保存 Server酱 Max SendKey">发送测试推送</button>
+            </div>
+          </form>
+          <div class="notice" id="smFwdSummary">收到新短信时将通过纯 Rust HTTPS 异步转发</div>
+        </article>
       </section>
 
       <!-- ==================== 5. eSIM 管理 ==================== -->
@@ -3622,6 +3672,8 @@ input[type="range"].glass-range {
     smSlot: 1,
     smLoaded: false,
     sms: [],
+    smsForward: null,
+    smFwdBusy: false,
     pxEngine: 'mihomo',
     ws: null,
     retry: 2000,
@@ -3638,6 +3690,7 @@ input[type="range"].glass-range {
   };
 
   const modemDraft = { apn: false, roaming: false };
+  const smsForwardDraft = { enabled: false, sendkey: false, tags: false, noip: false };
 
   // 15-second auto-remasking for MAC / ICCID / Device Identity / Wi-Fi passphrase
   const revealTimers = new Map();
@@ -3826,6 +3879,7 @@ input[type="range"].glass-range {
     if (id === 'sms') {
       if (!st.smLoaded) loadSms(st.smSlot);
       else markSmsRead(st.smSlot);
+      loadSmsForward(true);
     }
     if (id === 'security' && !st.identityLoaded) loadDeviceIdentity(true);
     if (id === 'theme') renderThemePage();
@@ -5215,8 +5269,90 @@ input[type="range"].glass-range {
   }
 
   /* ========================================================================
-     9. SMS Management (Smart Slot 2 Hiding + Live Incoming)
+     9. SMS Management (Smart Slot 2 Hiding + Live Incoming + ServerChan Max)
      ======================================================================== */
+  function parseSmsForwardTags(raw) {
+    return String(raw || '')
+      .split(/[,，|｜]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+
+  function renderSmsForward(status) {
+    const s = status || {
+      enabled: false,
+      sendkey_configured: false,
+      uid: null,
+      sendkey_masked: null,
+      tags: [],
+      noip: false,
+      last_ok: null,
+      last_pushid: null,
+      last_request_id: null,
+      last_error: null,
+      last_at_ms: null,
+    };
+    const badge = $('smFwdBadge');
+    if (s.enabled) {
+      badge.className = 'pill ok';
+      badge.textContent = s.uid ? `已启用 · UID ${s.uid}` : '已启用';
+    } else {
+      badge.className = 'pill';
+      badge.textContent = '未启用';
+    }
+
+    const ae = document.activeElement;
+    if (!smsForwardDraft.enabled && ae !== $('smFwdEnabled')) {
+      $('smFwdEnabled').checked = Boolean(s.enabled);
+    }
+    if (!smsForwardDraft.tags && ae !== $('smFwdTags')) {
+      $('smFwdTags').value = Array.isArray(s.tags) ? s.tags.join(', ') : '';
+    }
+    if (!smsForwardDraft.noip && ae !== $('smFwdNoip')) {
+      $('smFwdNoip').checked = Boolean(s.noip);
+    }
+
+    const keyInp = $('smFwdKey');
+    keyInp.placeholder = s.sendkey_configured
+      ? `已保存：${s.sendkey_masked || '****'}（留空保持不变）`
+      : 'scx-<uid>-24位密钥';
+
+    const busy = st.smFwdBusy;
+    $('smFwdSaveBtn').disabled = busy;
+    $('smFwdClearKeyBtn').disabled = busy || !s.sendkey_configured;
+    const testBtn = $('smFwdTestBtn');
+    testBtn.disabled = busy || !s.sendkey_configured;
+    testBtn.title = s.sendkey_configured
+      ? '发送一条测试推送到 Server酱 Max'
+      : '请先保存 Server酱 Max SendKey';
+
+    const summary = $('smFwdSummary');
+    clr(summary);
+    if (s.last_ok === true) {
+      summary.className = 'notice ok';
+      summary.appendChild(el('span', null, `最近推送成功 · #${s.last_pushid || '—'} · ${fmtTime(s.last_at_ms)}`));
+    } else if (s.last_ok === false) {
+      summary.className = 'notice danger';
+      summary.appendChild(el('span', null, `最近推送失败：${s.last_error || '未知错误'}`));
+      if (s.last_at_ms) summary.appendChild(el('span', { c: 'muted mono' }, fmtTime(s.last_at_ms)));
+    } else {
+      summary.className = 'notice';
+      summary.appendChild(el('span', null, '收到新短信时将通过纯 Rust HTTPS 异步转发'));
+    }
+  }
+
+  async function loadSmsForward(silent = true) {
+    if (!st.authenticated) return;
+    try {
+      const res = await api('sms/forward');
+      st.smsForward = res.forward || null;
+      renderSmsForward(st.smsForward);
+    } catch (e) {
+      renderSmsForward(st.smsForward);
+      if (!silent) toast('读取短信转发配置失败：' + e.message, 'danger');
+    }
+  }
+
   function markSmsRead(slot, ids) {
     const s = Number(slot);
     const idSet = Array.isArray(ids) ? new Set(ids) : null;
@@ -5423,6 +5559,11 @@ input[type="range"].glass-range {
         st.sms.unshift(ev.message);
         drawSms();
       }
+      if (st.tab === 'sms' && st.smsForward && st.smsForward.enabled) {
+        setTimeout(() => {
+          if (st.authenticated && st.tab === 'sms') loadSmsForward(true);
+        }, 2500);
+      }
     } else if (e === 'sim_slots_changed') {
       st.slots = ev.slots || [];
       syncSlotControls();
@@ -5489,6 +5630,7 @@ input[type="range"].glass-range {
       startTrafficRefresh();
       api('status').then(renderSnap).catch(() => {});
       loadTrafficHistory(true);
+      if (st.tab === 'sms') loadSmsForward(true);
     }
   });
 
@@ -5507,6 +5649,14 @@ input[type="range"].glass-range {
     st.selectedHistDate = null;
     st.identity = null;
     st.identityLoaded = false;
+    st.smsForward = null;
+    st.smFwdBusy = false;
+    smsForwardDraft.enabled = false;
+    smsForwardDraft.sendkey = false;
+    smsForwardDraft.tags = false;
+    smsForwardDraft.noip = false;
+    if ($('smFwdForm')) $('smFwdForm').reset();
+    renderSmsForward(null);
     clearAllRevealed();
     renderTrafficHistory();
     $('passwordForm').reset();
@@ -5532,6 +5682,7 @@ input[type="range"].glass-range {
     if (h && h.mode) st.healthMode = h.mode;
     if (s) renderSnap(s);
     else updateConnectionUI();
+    if (st.tab === 'sms') loadSmsForward(true);
   }
 
   async function checkAuthStatus() {
@@ -5605,7 +5756,7 @@ input[type="range"].glass-range {
         if (h && h.mode) st.healthMode = h.mode;
         renderSnap(s);
         if (st.tab === 'esim') await refEsimAll();
-        if (st.tab === 'sms') await loadSms(st.smSlot);
+        if (st.tab === 'sms') await Promise.all([loadSms(st.smSlot), loadSmsForward(true)]);
         if (st.tab === 'security') await loadDeviceIdentity(true);
         toast('状态已刷新', 'ok', 1600);
       } catch (err) {
@@ -5827,6 +5978,100 @@ input[type="range"].glass-range {
         toast('短信发送成功', 'ok');
         if (slot === st.smSlot) await loadSms(slot);
       });
+    };
+
+    // SMS Forward (ServerChan Max) Controls & Draft Protection
+    $('smFwdEnabled').addEventListener('change', () => { smsForwardDraft.enabled = true; });
+    $('smFwdKey').addEventListener('input', () => { smsForwardDraft.sendkey = $('smFwdKey').value.length > 0; });
+    $('smFwdTags').addEventListener('input', () => { smsForwardDraft.tags = true; });
+    $('smFwdNoip').addEventListener('change', () => { smsForwardDraft.noip = true; });
+
+    $('smFwdForm').onsubmit = async e => {
+      e.preventDefault();
+      if (st.smFwdBusy) return;
+      const enabled = $('smFwdEnabled').checked;
+      const rawKey = $('smFwdKey').value.trim();
+      const rawTags = $('smFwdTags').value;
+      const noip = $('smFwdNoip').checked;
+      const payload = {
+        enabled,
+        tags: parseSmsForwardTags(rawTags),
+        noip,
+      };
+      if (rawKey) payload.sendkey = rawKey;
+      st.smFwdBusy = true;
+      renderSmsForward(st.smsForward);
+      try {
+        const res = await api('sms/forward', 'PUT', payload);
+        if ($('smFwdKey').value.trim() === rawKey) {
+          $('smFwdKey').value = '';
+          smsForwardDraft.sendkey = false;
+        }
+        if ($('smFwdEnabled').checked === enabled) smsForwardDraft.enabled = false;
+        if ($('smFwdTags').value === rawTags) smsForwardDraft.tags = false;
+        if ($('smFwdNoip').checked === noip) smsForwardDraft.noip = false;
+        st.smsForward = res.forward || st.smsForward;
+        toast('短信转发配置已保存', 'ok');
+      } catch (err) {
+        toast(err.message || '保存短信转发配置失败', 'danger', 5000);
+      } finally {
+        st.smFwdBusy = false;
+        renderSmsForward(st.smsForward);
+      }
+    };
+
+    $('smFwdClearKeyBtn').onclick = async () => {
+      if (st.smFwdBusy || !st.smsForward || !st.smsForward.sendkey_configured) return;
+      const willDisable = Boolean(st.smsForward.enabled || $('smFwdEnabled').checked);
+      const ok = await modal({
+        title: '清除 SendKey',
+        body: willDisable
+          ? '确认清除已保存的 Server酱 Max SendKey？清除后短信转发将自动停用。'
+          : '确认清除已保存的 Server酱 Max SendKey？',
+        okText: '确认清除',
+        danger: true,
+      });
+      if (!ok) return;
+      st.smFwdBusy = true;
+      renderSmsForward(st.smsForward);
+      try {
+        const res = await api('sms/forward', 'PUT', {
+          enabled: false,
+          clear_sendkey: true,
+        });
+        $('smFwdKey').value = '';
+        smsForwardDraft.sendkey = false;
+        smsForwardDraft.enabled = false;
+        st.smsForward = res.forward || st.smsForward;
+        toast('已清除 Server酱 Max SendKey', 'ok');
+      } catch (err) {
+        toast(err.message || '清除 SendKey 失败', 'danger', 5000);
+      } finally {
+        st.smFwdBusy = false;
+        renderSmsForward(st.smsForward);
+      }
+    };
+
+    $('smFwdTestBtn').onclick = async () => {
+      if (st.smFwdBusy) return;
+      if (!st.smsForward || !st.smsForward.sendkey_configured) {
+        toast('请先保存 Server酱 Max SendKey', 'warn');
+        return;
+      }
+      const btn = $('smFwdTestBtn');
+      st.smFwdBusy = true;
+      btn.textContent = '发送中…';
+      renderSmsForward(st.smsForward);
+      try {
+        const res = await post('sms/forward/test');
+        toast(`测试推送成功 · pushid #${res.pushid || '—'}`, 'ok', 4500);
+      } catch (err) {
+        toast(err.message || '测试推送失败', 'danger', 5000);
+      } finally {
+        st.smFwdBusy = false;
+        btn.textContent = '发送测试推送';
+        await loadSmsForward(true);
+      }
     };
 
     // eSIM Controls

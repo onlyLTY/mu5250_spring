@@ -83,6 +83,15 @@ pub enum IpcRequest {
     SetProxyMode {
         mode: ProxyMode,
     },
+    GetSmsForward,
+    SetSmsForward {
+        enabled: bool,
+        sendkey: Option<SecretString>,
+        clear_sendkey: bool,
+        tags: Vec<String>,
+        noip: bool,
+    },
+    TestSmsForward,
     ListSms {
         slot: SimSlot,
     },
@@ -164,15 +173,23 @@ pub enum ErrorCode {
     Internal,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmsForwardStatus {
+    pub enabled: bool,
+    pub sendkey_configured: bool,
+    pub uid: Option<String>,
+    pub sendkey_masked: Option<String>,
+    pub tags: Vec<String>,
+    pub noip: bool,
+    pub last_ok: Option<bool>,
+    pub last_pushid: Option<String>,
+    pub last_request_id: Option<String>,
+    pub last_error: Option<String>,
+    pub last_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
-#[cfg_attr(
-    target_pointer_width = "64",
-    expect(
-        clippy::large_enum_variant,
-        reason = "IPC 公共接口直接返回 DeviceIdentity 值"
-    )
-)]
 pub enum IpcResponse {
     Ok,
     Error {
@@ -201,6 +218,14 @@ pub enum IpcResponse {
     },
     SmsSent {
         id: Option<u32>,
+    },
+    SmsForward {
+        status: SmsForwardStatus,
+    },
+    SmsForwardTested {
+        pushid: String,
+        message_id: String,
+        request_id: Option<String>,
     },
     SimSlots {
         slots: Vec<SimSlotInfo>,
@@ -297,6 +322,13 @@ impl IpcRequest {
                 "锁频需要至少一个有效频段"
             }
             SetWifiConfig { config } if config.validate().is_err() => "Wi-Fi 配置无效",
+            SetSmsForward {
+                sendkey: Some(key), ..
+            } if !key.expose().is_empty()
+                && crate::config::parse_serverchan_max_uid(key.expose()).is_err() =>
+            {
+                "Server酱 Max SendKey 格式无效"
+            }
             BlockWifiClient { mac } | UnblockWifiClient { mac } if !valid_mac(mac) => {
                 "无效的 Wi-Fi 客户端 MAC 地址"
             }

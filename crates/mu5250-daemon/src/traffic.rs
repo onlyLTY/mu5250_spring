@@ -29,11 +29,15 @@ fn posix_offset(zone: &str) -> Option<i64> {
     (minutes < 60 && (-720..=840).contains(&offset)).then_some(offset * 60)
 }
 
-fn local_date(seconds: i64, zone: &str) -> NaiveDate {
+pub(super) fn local_time(seconds: i64, zone: &str) -> chrono::NaiveDateTime {
     // 与 time::ensure_timezone 初始化的 CST-8 保持一致。
     DateTime::from_timestamp(seconds + posix_offset(zone).unwrap_or(8 * 3600), 0)
         .unwrap_or_default()
-        .date_naive()
+        .naive_utc()
+}
+
+fn local_date(seconds: i64, zone: &str) -> NaiveDate {
+    local_time(seconds, zone).date()
 }
 
 pub fn today() -> NaiveDate {

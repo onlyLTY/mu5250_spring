@@ -157,6 +157,8 @@ pub fn router(app: App) -> Router {
             get(async |State(a): State<App>| Json(a.status().proxy)),
         )
         .route("/api/proxy/subscription", post(subscription))
+        .route("/api/sms/forward", get(get_forward).put(set_forward))
+        .route("/api/sms/forward/test", post(test_forward))
         .route("/api/sms/{slot}/{id}", delete(remove_sms))
         .route(
             "/api/sim/slots",
@@ -339,9 +341,34 @@ async fn health(State(app): State<App>) -> impl IntoResponse {
     )
 }
 async fn config(State(app): State<App>) -> Json<AppConfig> {
-    let mut c = app.config();
-    c.wifi.passphrase = None;
-    Json(c)
+    Json(app.config.borrow().redacted())
+}
+async fn get_forward(State(app): State<App>) -> Json<Value> {
+    Json(json!({"forward":app.forward_status()}))
+}
+async fn set_forward(State(app): State<App>, body: Bytes) -> Response {
+    let Ok(update) = serde_json::from_slice::<sms_forward::Update>(&body) else {
+        return reply(error(ErrorCode::InvalidRequest, "短信转发参数无效"));
+    };
+    match app.update_forward(update).await {
+        IpcResponse::SmsForward { status } => {
+            Json(json!({"ok":true,"forward":status})).into_response()
+        }
+        other => reply(other),
+    }
+}
+async fn test_forward(State(app): State<App>) -> Response {
+    match app.dispatch(0, IpcRequest::TestSmsForward).await {
+        IpcResponse::SmsForwardTested {
+            pushid,
+            message_id,
+            request_id,
+        } => {
+            Json(json!({"ok":true,"pushid":pushid,"message_id":message_id,"request_id":request_id}))
+                .into_response()
+        }
+        other => reply(other),
+    }
 }
 fn reply(data: IpcResponse) -> Response {
     let status = match data {
@@ -364,8 +391,12 @@ fn done(result: Result<()>) -> Response {
         Err(e) => error(ErrorCode::InvalidRequest, e),
     })
 }
-async fn save(State(app): State<App>, Json(c): Json<AppConfig>) -> Response {
-    done(app.configure(c).await)
+async fn save(State(app): State<App>, Json(value): Json<Value>) -> Response {
+    let keep_forward = value.get("sms_forward").is_none();
+    let Ok(c) = serde_json::from_value(value) else {
+        return reply(error(ErrorCode::InvalidRequest, "配置参数无效"));
+    };
+    done(app.configure_inner(c, keep_forward).await)
 }
 #[derive(Deserialize)]
 struct Subscription {
