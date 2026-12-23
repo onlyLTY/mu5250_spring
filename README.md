@@ -257,3 +257,11 @@ mu5250d [--config <path>] [--socket <path>] [--http-addr <addr>] [--mode monitor
 {"type":"response","id":1,"data":{"result":"ok"}}
 ```
 
+---
+
+## 参考与开源致谢
+
+- **视觉与交互设计致谢**：本项目 Web 控制台（[index.html](crates/mu5250-daemon/web/index.html)）与 320×480 机身小屏（[mu5250-ui](crates/mu5250-ui)）的 **Liquid Glass 光学材质、多瓣雕塑壁纸、Bento 卡片网格及小屏交互布局**复刻并参考自开源项目 [**mu5250-pinn-web**](https://github.com/qybgh/mu5250-pinn-web)（[pinn.luoran.cc](https://pinn.luoran.cc) / [pinn.luoran.cc/screen/](https://pinn.luoran.cc/screen/)，作者 LuoranYau，Apache License 2.0）。本项目为独立的纯 Rust + Slint 原生实现，与 OpenWrt-PINN 商标无任何隶属关系。
+- **底层硬件与软接管思路致谢**：零刷写 `/etc/rc.common` 白名单接管、SDX75 IPAv5.5 兼容、WCN7851 RAM 调优与 0mA 硬件旁路控制思路参考自 [**openwrt-Mu5250**](https://github.com/Jack-bin183/openwrt-Mu5250)。
+- **开源字体许可**：内置合并字体 [JetBrainsMonoSC.ttf](crates/mu5250-ui/ui/fonts/JetBrainsMonoSC.ttf) 基于 **JetBrains Mono** 与 **Noto Sans SC** 构建，均遵循 **SIL Open Font License 1.1**（详见 [LICENSE-FONTS.txt](crates/mu5250-ui/ui/fonts/LICENSE-FONTS.txt)）。
+

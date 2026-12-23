@@ -1,6 +1,8 @@
 use crate::{
     ipc_client::{initial_requests, Update},
-    model, Action, MainWindow,
+    model,
+    wallpaper::{self, WaveformHistory, WALLPAPER_COUNT},
+    Action, MainWindow,
 };
 use mu5250_proto::{
     config::{BandSelection, ChargePolicy, NetworkMode, ProxyMode},
@@ -24,6 +26,8 @@ pub struct Controller {
     sms_refresh_pending: bool,
     sms_event_seen: bool,
     sleeping: bool,
+    wallpaper_id: usize,
+    waveform: WaveformHistory,
     pub toast_expiry: Option<Instant>,
 }
 
@@ -61,6 +65,14 @@ impl Controller {
         if action == Action::Timeout {
             ui.set_timeout(value);
             self.toast(ui, "息屏时间已更新", false);
+            return None;
+        }
+        if action == Action::Wallpaper {
+            let id = value.rem_euclid(WALLPAPER_COUNT as i32) as usize;
+            self.wallpaper_id = id;
+            let theme = wallpaper::apply(ui, id);
+            ui.set_waveform(self.waveform.render(theme.accent));
+            self.toast(ui, &format!("壁纸已切换 · {}", theme.label), false);
             return None;
         }
         if action == Action::Brightness {
@@ -132,7 +144,7 @@ impl Controller {
             Action::Stock => SwitchToStock,
             Action::Reboot => Reboot,
             Action::Poweroff => Shutdown,
-            Action::Timeout => unreachable!(),
+            Action::Timeout | Action::Wallpaper => unreachable!(),
         };
         self.toast(ui, "正在发送请求...", false);
         Some(req)
@@ -259,6 +271,11 @@ impl Controller {
         }
     }
 
+    #[cfg(test)]
+    pub fn waveform_len(&self) -> usize {
+        self.waveform.len()
+    }
+
     pub fn update(&mut self, ui: &MainWindow, update: Update) -> Vec<IpcRequest> {
         use IpcRequest::*;
         use Update::*;
@@ -268,17 +285,22 @@ impl Controller {
                 if !online {
                     ui.set_confirm(-1);
                     ui.set_apn_picker(false);
+                    model::sync_status_title(ui);
                     self.toast(ui, "设备服务已断开", true);
                 } else {
                     self.slot = SimSlot::default();
                     self.slots.clear();
                     self.carrier = None;
                     self.active_esim_profile = None;
+                    self.waveform.clear();
+                    let accent = wallpaper::theme(self.wallpaper_id).accent;
+                    ui.set_waveform(self.waveform.render(accent));
                     self.clear_slot(ui);
                     ui.set_slot(0);
                     ui.set_bands(-1);
                     ui.set_network(-1);
                     ui.set_has_proxy(false);
+                    model::sync_status_title(ui);
                     if self.sleeping {
                         return vec![Unsubscribe];
                     }
@@ -294,6 +316,10 @@ impl Controller {
             | Reply(_, IpcResponse::Status { snapshot }) => {
                 self.carrier = snapshot.modem.carrier.clone();
                 self.active_esim_profile = snapshot.modem.active_esim_profile.clone();
+                self.waveform
+                    .push((snapshot.traffic.downlink_bps as f64 / 1e6) as f32);
+                let accent = wallpaper::theme(self.wallpaper_id).accent;
+                ui.set_waveform(self.waveform.render(accent));
                 model::telemetry(ui, &snapshot);
                 if let Some(slot) = snapshot.modem.sim_slot {
                     let requests = self.select(ui, slot);

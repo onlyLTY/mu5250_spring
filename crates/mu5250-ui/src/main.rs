@@ -14,12 +14,15 @@ mod runtime;
 mod special;
 #[cfg(test)]
 mod tests;
+mod wallpaper;
 
 use anyhow::{bail, ensure, Result};
 use drm::{Clip, HEIGHT, WIDTH};
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, RenderingRotation, RepaintBufferType, Rgb565Pixel,
 };
+#[cfg(any(test, target_os = "linux"))]
+use slint::platform::WindowEvent;
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 use slint::ComponentHandle;
 use std::{
@@ -83,10 +86,24 @@ impl Platform for Display {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+const SWIPE_THRESHOLD_PX: f32 = 48.0;
+#[cfg(any(test, target_os = "linux"))]
+const DOCK_TOP_Y: f32 = 410.0;
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct SwipeState {
+    start: Option<slint::LogicalPosition>,
+    swiped: bool,
+}
+
 struct Screen {
     window: Rc<MinimalSoftwareWindow>,
     ui: MainWindow,
     frame: Vec<Rgb565Pixel>,
+    #[cfg(any(test, target_os = "linux"))]
+    swipe: SwipeState,
 }
 
 impl Screen {
@@ -94,13 +111,90 @@ impl Screen {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
         slint::platform::set_platform(Box::new(Display(window.clone())))?;
         let ui = MainWindow::new()?;
+        let theme = wallpaper::apply(&ui, 0);
+        ui.set_waveform(wallpaper::WaveformHistory::default().render(theme.accent));
+        ui.set_clock(model::current_clock());
         window.set_size(slint::PhysicalSize::new(WIDTH as _, HEIGHT as _));
         ui.show()?;
         Ok(Self {
             window,
             ui,
             frame: vec![Rgb565Pixel(0); WIDTH * HEIGHT],
+            #[cfg(any(test, target_os = "linux"))]
+            swipe: SwipeState::default(),
         })
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn swipe_allowed(&self) -> bool {
+        self.ui.get_screen() == 0
+            && self.ui.get_confirm() < 0
+            && !self.ui.get_apn_picker()
+            && self.ui.get_sms_open() < 0
+    }
+
+    /// Dispatches a pointer event while detecting horizontal tab-switch swipes
+    /// (>48px horizontal displacement greater than vertical displacement) without
+    /// interfering with vertical `Flickable` scrolls or modal overlays.
+    #[cfg(any(test, target_os = "linux"))]
+    fn dispatch_pointer(&mut self, ev: WindowEvent) -> bool {
+        match ev {
+            WindowEvent::PointerPressed { position, .. } => {
+                self.swipe.swiped = false;
+                self.swipe.start = (self.swipe_allowed() && position.y < DOCK_TOP_Y)
+                    .then_some(position);
+                self.window.dispatch_event(ev);
+                false
+            }
+            WindowEvent::PointerMoved { position } => {
+                if self.swipe.swiped {
+                    return false;
+                }
+                if let Some(start) = self.swipe.start {
+                    if self.swipe_allowed() {
+                        let dx = position.x - start.x;
+                        let dy = position.y - start.y;
+                        if dx.abs() > SWIPE_THRESHOLD_PX && dx.abs() > dy.abs() {
+                            self.swipe.swiped = true;
+                            self.swipe.start = None;
+                            // Cancel any pressed control or Flickable drag before switching tabs.
+                            self.window.dispatch_event(WindowEvent::PointerExited);
+                            let tab = self.ui.get_tab();
+                            let next = if dx < 0.0 {
+                                (tab + 1).min(3)
+                            } else {
+                                (tab - 1).max(0)
+                            };
+                            self.ui.set_tab(next);
+                            return true;
+                        }
+                    } else {
+                        self.swipe.start = None;
+                    }
+                }
+                self.window.dispatch_event(ev);
+                false
+            }
+            WindowEvent::PointerReleased { .. } => {
+                self.swipe.start = None;
+                if self.swipe.swiped {
+                    self.swipe.swiped = false;
+                    return false;
+                }
+                self.window.dispatch_event(ev);
+                false
+            }
+            WindowEvent::PointerExited => {
+                self.swipe.start = None;
+                self.swipe.swiped = false;
+                self.window.dispatch_event(ev);
+                false
+            }
+            other => {
+                self.window.dispatch_event(other);
+                false
+            }
+        }
     }
 
     fn draw(&mut self, full: bool) -> Vec<Clip> {

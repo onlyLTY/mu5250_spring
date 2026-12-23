@@ -184,6 +184,7 @@ pub fn run(opts: Options) -> Result<()> {
     hardware.enter(State::Awake, &mut display)?;
     let start = Instant::now();
     let mut battery_refresh = start;
+    let mut clock_refresh = start;
     let mut next_frame = start;
     let mut restore = true;
     let mut inputs = vec![];
@@ -222,7 +223,7 @@ pub fn run(opts: Options) -> Result<()> {
                 Some(Input::DoubleTap) => Event::DoubleTap,
                 // Ignore contacts accompanying DT2W until the restored frame is visible.
                 Some(Input::Pointer(ev)) if awake && !restore && !charger => {
-                    screen.window.dispatch_event(ev);
+                    screen.dispatch_pointer(ev);
                     Event::Activity
                 }
                 Some(Input::Pointer(_)) => continue,
@@ -244,8 +245,9 @@ pub fn run(opts: Options) -> Result<()> {
                 }
                 if restore {
                     battery_refresh = Instant::now();
+                    clock_refresh = Instant::now();
                 } else {
-                    screen.window.dispatch_event(WindowEvent::PointerExited);
+                    screen.dispatch_pointer(WindowEvent::PointerExited);
                     screen.ui.set_confirm(-1);
                     screen.ui.set_apn_picker(false);
                     screen.ui.set_sms_open(-1);
@@ -275,6 +277,10 @@ pub fn run(opts: Options) -> Result<()> {
                 }
             }
             if restore || tick >= next_frame {
+                if !charger && tick >= clock_refresh {
+                    model::update_clock(&screen.ui);
+                    clock_refresh = tick + Duration::from_secs(1);
+                }
                 if charger {
                     if tick >= battery_refresh {
                         let (level, watts) = special::battery(Path::new(BATTERY));
