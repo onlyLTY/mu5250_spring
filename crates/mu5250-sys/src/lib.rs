@@ -425,6 +425,9 @@ pub(crate) mod mock {
             self.put(path, std::str::from_utf8(data)?);
             Ok(())
         }
+        fn remove(&self, path: &str) {
+            self.files.lock().unwrap().remove(path);
+        }
         fn spawn(
             &self,
             program: &str,

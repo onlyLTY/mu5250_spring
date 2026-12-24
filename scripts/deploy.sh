@@ -6,13 +6,14 @@ cd "$(dirname "$0")/.."
 
 usage() {
     echo '用法: scripts/deploy.sh [--host root@192.168.0.1 | --adb [serial]]
-         [--skip-build] [--dry-run] [--monitor | --enable-takeover]'
+         [--skip-build] [--with-mihomo] [--dry-run] [--monitor | --enable-takeover]'
 }
 
 host=root@192.168.0.1
 transport=
 serial=
 build=1
+with_mihomo=0
 dry=0
 action=upload
 while [ "$#" -gt 0 ]; do
@@ -28,6 +29,7 @@ while [ "$#" -gt 0 ]; do
             transport=adb
             case "${2:-}" in ''|-*) ;; *) serial=$2; shift;; esac ;;
         --skip-build) build=0 ;;
+        --with-mihomo) with_mihomo=1 ;;
         --dry-run) dry=1 ;;
         --monitor|--enable-takeover)
             [ "$action" = upload ] || { usage >&2; exit 2; }
@@ -61,6 +63,10 @@ fi
 if [ "$build" = 1 ]; then
     ./scripts/build-release.sh
 fi
+if [ "$with_mihomo" = 1 ]; then
+    [ -s dist/mihomo ] || ./scripts/fetch-mihomo.sh
+    files="$files bin/mihomo"
+fi
 for file in $files; do
     artifact=dist/${file##*/}
     case "$(file -b "$artifact")" in
@@ -90,7 +96,7 @@ remote <<'PREPARE'
 set -eu
 umask 077
 base=/data/mu5250_spring
-mkdir -p "$base/bin" "$base/lib" "$base/state"
+mkdir -p "$base/bin" "$base/lib" "$base/state" "$base/proxy"
 PREPARE
 
 # 先完成全部上传，再逐个同目录替换，最后更新启动入口。
@@ -102,6 +108,16 @@ for file in $files; do
         ssh "$host" "cat > '$base/$file.tmp'" < "$artifact"
     fi
 done
+if [ "$with_mihomo" = 1 ]; then
+    for db in geoip.metadb geosite.dat country.mmdb; do
+        [ -s "dist/proxy/$db" ] || continue
+        if [ "$transport" = adb ]; then
+            device_adb push "dist/proxy/$db" "$base/proxy/$db.tmp"
+        else
+            ssh "$host" "cat > '$base/proxy/$db.tmp'" < "dist/proxy/$db"
+        fi
+    done
+fi
 remote <<INSTALL
 set -eu
 cd "$base"
@@ -110,6 +126,11 @@ for file in $files; do
     chmod 755 "\$file.tmp"
 done
 for file in $files; do mv -f "\$file.tmp" "\$file"; done
+if [ "$with_mihomo" = 1 ]; then
+    for db in geoip.metadb geosite.dat country.mmdb; do
+        [ -s "proxy/\$db.tmp" ] && mv -f "proxy/\$db.tmp" "proxy/\$db"
+    done
+fi
 sync
 if [ ! -e config.toml ]; then
     bin/mu5250-bootctl init-config

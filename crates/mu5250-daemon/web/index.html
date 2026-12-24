@@ -1783,6 +1783,153 @@ input[type="range"].glass-range {
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+/* Proxy Config Editor & Selector Nodes */
+.px-cfg-textarea {
+  min-height: 176px;
+  max-height: 420px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  tab-size: 2;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+.px-group-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 6px;
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+}
+.px-group-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--surface-border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out),
+              border-color var(--dur-fast) var(--ease-out),
+              transform var(--dur-fast) var(--ease-spring),
+              box-shadow var(--dur-fast) var(--ease-out);
+}
+.px-group-pill:hover {
+  background: var(--surface-bg-hover);
+  border-color: var(--surface-border-strong);
+  color: var(--text-primary);
+}
+.px-group-pill:active { transform: scale(0.97); }
+.px-group-pill.active {
+  background: var(--optic-thumb-bg);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+  box-shadow: 0 4px 14px -6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+.px-group-cnt {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-divider);
+  color: var(--text-muted);
+}
+.px-group-pill.active .px-group-cnt {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.px-node-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+.px-node-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 14px;
+  min-height: 82px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--surface-border);
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: transform var(--dur-fast) var(--ease-spring),
+              border-color var(--dur-fast) var(--ease-out),
+              background var(--dur-fast) var(--ease-out),
+              box-shadow var(--dur-fast) var(--ease-out);
+}
+.px-node-card:hover:not(:disabled) {
+  border-color: var(--surface-border-strong);
+  background: var(--surface-bg-hover);
+  transform: translateY(-1px);
+}
+.px-node-card:active:not(:disabled) { transform: scale(0.985); }
+.px-node-card:disabled { opacity: 0.6; cursor: wait; }
+.px-node-card.selected {
+  border-color: var(--ok-border);
+  background: linear-gradient(135deg, var(--ok-bg), var(--surface-subtle) 68%);
+  box-shadow: 0 0 0 1px var(--ok-border);
+}
+.px-node-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.px-node-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.px-node-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.px-proto-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-divider);
+  color: var(--text-secondary);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.px-delay-pill {
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
 @media (max-width: 680px) {
   .clients-desktop { display: none; }
   .clients-mobile-list { display: grid; }
@@ -1799,6 +1946,8 @@ input[type="range"].glass-range {
   .ov-tel-val { font-size: 17px; }
   .ov-traffic-val { font-size: 16px; }
   .stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .px-node-grid { grid-template-columns: minmax(0, 1fr); }
+  .px-group-pill { min-height: var(--tap-min); }
   .panel { padding: 16px; }
   .modal-backdrop { align-items: flex-end; padding: 0; }
   .modal-card { width: 100%; border-radius: var(--radius-xl) var(--radius-xl) 0 0; max-height: 88vh; }
@@ -2531,7 +2680,11 @@ input[type="range"].glass-range {
               <h2 class="panel-title">透明代理控制</h2>
               <p class="panel-sub mono">TPROXY 7895 · 本机控制器 :9090</p>
             </div>
-            <span class="pill" id="pxRunPill">已停止</span>
+            <div class="btn-row">
+              <span class="pill accent mono" id="pxVerPill">检测内核中…</span>
+              <span class="pill" id="pxCfgPill">配置状态未知</span>
+              <span class="pill" id="pxRunPill">已停止</span>
+            </div>
           </div>
           <div class="grid-4-kpi">
             <div class="item-row-box">
@@ -2600,17 +2753,70 @@ input[type="range"].glass-range {
 
           <article class="surface panel">
             <div class="panel-head">
-              <h2 class="panel-title">订阅配置更新</h2>
+              <div>
+                <h2 class="panel-title">配置导入与更新</h2>
+                <p class="panel-sub">支持订阅链接拉取，或直接导入 YAML / JSON 配置</p>
+              </div>
+              <div class="seg-control" id="pxImportSeg">
+                <span class="seg-thumb"></span>
+                <button type="button" class="seg-btn active" data-im="sub">订阅链接</button>
+                <button type="button" class="seg-btn" data-im="raw">YAML / JSON</button>
+              </div>
             </div>
             <form id="pxSubForm" class="stack">
               <div class="field">
                 <label class="field-label" for="pxSubUrl">订阅链接（Mihomo YAML / sing-box JSON）</label>
                 <input class="input mono" id="pxSubUrl" type="url" required placeholder="https://example.com/sub">
               </div>
-              <button type="submit" class="btn btn-primary">拉取并校验替换配置</button>
+              <div class="muted">下载后自动规范化并经内核校验替换配置，代理运行中会自动热重载。</div>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="pxSubBtn">拉取并校验替换配置</button>
+              </div>
+            </form>
+            <form id="pxCfgForm" class="stack" hidden>
+              <div class="field">
+                <div class="row-between">
+                  <label class="field-label" for="pxCfgText">配置正文（Mihomo YAML / sing-box JSON）</label>
+                  <span class="muted mono" id="pxCfgMeta">0 字符</span>
+                </div>
+                <textarea class="textarea mono px-cfg-textarea" id="pxCfgText" rows="8" spellcheck="false" autocomplete="off" placeholder="粘贴完整的 YAML 或 JSON 配置，或点击「选择本地文件」载入…"></textarea>
+              </div>
+              <input type="file" id="pxCfgFile" accept=".yaml,.yml,.json" hidden>
+              <div class="row-between">
+                <div class="btn-row">
+                  <button type="button" class="btn btn-compact" id="pxCfgFileBtn">选择本地文件</button>
+                  <button type="button" class="btn btn-ghost btn-compact" id="pxCfgClearBtn">清空</button>
+                </div>
+                <button type="submit" class="btn btn-primary" id="pxCfgImportBtn">校验并导入配置</button>
+              </div>
+              <div class="muted">自动规范化并经内核校验后落盘（上限 4 MB），代理运行中会自动热重载。</div>
             </form>
           </article>
         </div>
+
+        <article class="surface panel" id="pxNodesPanel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">策略组与节点选择</h2>
+              <p class="panel-sub" id="pxNodesSub">启动代理后可实时切换节点与测速</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-compact" id="pxNodesRefreshBtn" disabled>刷新节点</button>
+              <button type="button" class="btn btn-primary btn-compact" id="pxTestDelayBtn" disabled>测试当前组延迟</button>
+            </div>
+          </div>
+          <div class="px-group-bar" id="pxGroupBar" hidden></div>
+          <div class="row-between" id="pxGroupSummary" hidden>
+            <div class="btn-row">
+              <span class="pill accent" id="pxActiveGroupPill">—</span>
+              <span class="secondary" id="pxActiveNowTxt">当前选中：—</span>
+            </div>
+            <span class="muted mono" id="pxGroupStats">—</span>
+          </div>
+          <div id="pxNodeBox">
+            <div class="empty-state">代理尚未运行，启动代理后将自动加载策略组与节点列表</div>
+          </div>
+        </article>
       </section>
 
       <!-- ==================== 7. 设备与电源 ==================== -->
@@ -3675,6 +3881,21 @@ input[type="range"].glass-range {
     smsForward: null,
     smFwdBusy: false,
     pxEngine: 'mihomo',
+    pxImportTab: 'sub',
+    pxInfo: null,
+    pxLastRunning: null,
+    pxProxiesMap: null,
+    pxGroups: [],
+    pxActiveGroup: null,
+    pxNodesLoading: false,
+    pxNodesError: null,
+    pxSelectingNode: false,
+    pxDelays: new Map(),
+    pxDelayRunId: 0,
+    pxDelayRunning: false,
+    pxDelayDone: 0,
+    pxDelayTotal: 0,
+    pxDelayPills: new Map(),
     ws: null,
     retry: 2000,
     pollTimer: null,
@@ -3691,6 +3912,7 @@ input[type="range"].glass-range {
 
   const modemDraft = { apn: false, roaming: false };
   const smsForwardDraft = { enabled: false, sendkey: false, tags: false, noip: false };
+  const proxyDraft = { configText: false };
 
   // 15-second auto-remasking for MAC / ICCID / Device Identity / Wi-Fi passphrase
   const revealTimers = new Map();
@@ -3880,6 +4102,11 @@ input[type="range"].glass-range {
       if (!st.smLoaded) loadSms(st.smSlot);
       else markSmsRead(st.smSlot);
       loadSmsForward(true);
+    }
+    if (id === 'proxy') {
+      loadProxyInfo(true);
+      if (isProxyRunning()) loadProxyNodes(true);
+      else renderProxyNodes();
     }
     if (id === 'security' && !st.identityLoaded) loadDeviceIdentity(true);
     if (id === 'theme') renderThemePage();
@@ -4707,6 +4934,29 @@ input[type="range"].glass-range {
       qa('#pxModeSeg .seg-btn').forEach(x => x.classList.toggle('active', x.dataset.pm === px.mode));
       MuOptics.syncSegmentedThumbs($('pxModeSeg'), false);
     }
+    const pxRunningNow = Boolean(px.running);
+    const pxRunningChanged = st.pxLastRunning !== null && st.pxLastRunning !== pxRunningNow;
+    st.pxLastRunning = pxRunningNow;
+    if (pxRunningChanged) {
+      if (!pxRunningNow) {
+        cancelDelayTest();
+        st.pxProxiesMap = null;
+        st.pxGroups = [];
+        st.pxNodesError = null;
+        renderProxyNodes();
+      }
+      if (st.tab === 'proxy') {
+        loadProxyInfo(true);
+        if (pxRunningNow) loadProxyNodes(true, { clearDelays: true });
+      }
+    } else if (!pxRunningNow && st.pxProxiesMap) {
+      cancelDelayTest();
+      st.pxProxiesMap = null;
+      st.pxGroups = [];
+      renderProxyNodes();
+    } else {
+      renderProxyInfo();
+    }
 
     // Device & Power Page
     txt('devPolicyPill', policyLabel(b.policy));
@@ -5456,6 +5706,485 @@ input[type="range"].glass-range {
   }
 
   /* ========================================================================
+     9.5 Proxy Engine Info, Config Import & Selector Nodes / Delay Testing
+     ======================================================================== */
+  const PROXY_PRIMARY_EXACT = /^(proxy|select|manual|main|default|节点选择|手动选择|代理选择|出国代理|全局代理|默认代理|海外代理)$/i;
+  const PROXY_PRIMARY_PART = /(节点选择|手动选择|代理选择|proxy|select)/i;
+  const PROXY_SKIP_DELAY_TYPES = new Set(['Reject', 'RejectDrop', 'Pass', 'Compatible']);
+  const PROXY_SKIP_DELAY_NAMES = new Set(['REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
+
+  function isProxyRunning() {
+    if (st.snap && st.snap.proxy && typeof st.snap.proxy.running === 'boolean') {
+      return st.snap.proxy.running;
+    }
+    return Boolean(st.pxInfo && st.pxInfo.status && st.pxInfo.status.running);
+  }
+
+  function formatEngineLabel(eng) {
+    if (!eng) return 'Mihomo';
+    return eng === 'mihomo' ? 'Mihomo' : String(eng);
+  }
+
+  function renderProxyInfo() {
+    const verPill = $('pxVerPill');
+    const cfgPill = $('pxCfgPill');
+    if (!verPill || !cfgPill) return;
+    const info = st.pxInfo;
+    const status = (info && info.status) || (st.snap && st.snap.proxy) || {};
+    const engLabel = formatEngineLabel(status.engine || st.pxEngine);
+
+    if (!info) {
+      verPill.textContent = st.authenticated ? '检测内核中…' : engLabel;
+      verPill.className = 'pill mono';
+      cfgPill.textContent = '配置状态未知';
+      cfgPill.className = 'pill';
+      return;
+    }
+
+    if (info.installed) {
+      verPill.textContent = info.version
+        ? `${engLabel} ${info.version} · 已内置`
+        : `${engLabel} · 已内置`;
+      verPill.className = 'pill accent mono';
+    } else {
+      verPill.textContent = `${engLabel} · 未安装`;
+      verPill.className = 'pill danger mono';
+    }
+
+    if (info.has_config) {
+      cfgPill.textContent = '配置就绪';
+      cfgPill.className = 'pill ok';
+    } else {
+      cfgPill.textContent = '未导入配置 · 请先导入订阅或 YAML';
+      cfgPill.className = 'pill warn';
+    }
+  }
+
+  async function loadProxyInfo(silent = true) {
+    if (!st.authenticated) return;
+    try {
+      const info = await api('proxy/info');
+      st.pxInfo = info || null;
+      renderProxyInfo();
+      if (info && info.status) {
+        const px = info.status;
+        const pxPill = $('pxRunPill');
+        pxPill.textContent = px.running ? '运行中' : '已停止';
+        pxPill.className = 'pill ' + (px.running ? 'ok' : '');
+        txt('pxStateVal', px.running ? '运行中' : '已停止');
+        txt('pxEngineVal', px.engine || '—');
+        const modeMap = { direct: '直连 (Direct)', rule: '规则 (Rule)', global: '全局 (Global)' };
+        txt('pxModeVal', modeMap[px.mode] || '—');
+        txt('pxModePill', modeMap[px.mode] || '未运行');
+        txt('pxNodeVal', px.current_node || '—');
+        if (!px.running && st.pxProxiesMap) {
+          cancelDelayTest();
+          st.pxProxiesMap = null;
+          st.pxGroups = [];
+          renderProxyNodes();
+        } else if (px.running && st.tab === 'proxy' && !st.pxProxiesMap && !st.pxNodesLoading) {
+          loadProxyNodes(true);
+        }
+      }
+    } catch (err) {
+      renderProxyInfo();
+      if (!silent) toast('读取代理引擎信息失败：' + err.message, 'danger');
+    }
+  }
+
+  function setProxyImportTab(tab) {
+    st.pxImportTab = tab === 'raw' ? 'raw' : 'sub';
+    $('pxSubForm').hidden = st.pxImportTab !== 'sub';
+    $('pxCfgForm').hidden = st.pxImportTab !== 'raw';
+    qa('#pxImportSeg .seg-btn').forEach(x => x.classList.toggle('active', x.dataset.im === st.pxImportTab));
+    MuOptics.syncSegmentedThumbs($('pxImportSeg'), true);
+  }
+
+  function updateProxyCfgMeta(fileName) {
+    const val = $('pxCfgText') ? $('pxCfgText').value : '';
+    const chars = val.length;
+    const bytes = chars ? new TextEncoder().encode(val).length : 0;
+    const parts = [];
+    if (fileName) parts.push(fileName);
+    parts.push(chars ? `${chars.toLocaleString()} 字符 · ${fmtBytes(bytes)}` : '0 字符');
+    txt('pxCfgMeta', parts.join(' · '));
+  }
+
+  function parseSelectorGroups(proxiesMap) {
+    const map = proxiesMap && typeof proxiesMap === 'object' ? proxiesMap : {};
+    const globalOrder = new Map();
+    if (map.GLOBAL && Array.isArray(map.GLOBAL.all)) {
+      map.GLOBAL.all.forEach((name, idx) => {
+        if (!globalOrder.has(name)) globalOrder.set(name, idx);
+      });
+    }
+    const groups = [];
+    for (const [name, item] of Object.entries(map)) {
+      if (!item || item.type !== 'Selector') continue;
+      const all = Array.isArray(item.all) ? item.all.slice() : (item.now ? [item.now] : []);
+      groups.push({
+        name,
+        now: item.now || '',
+        all,
+      });
+    }
+    const rankOf = name => {
+      if (name === 'GLOBAL') return 3;
+      const trimmed = name.trim();
+      if (PROXY_PRIMARY_EXACT.test(trimmed)) return 0;
+      if (PROXY_PRIMARY_PART.test(trimmed)) return 1;
+      return 2;
+    };
+    groups.sort((a, b) => {
+      const ra = rankOf(a.name);
+      const rb = rankOf(b.name);
+      if (ra !== rb) return ra - rb;
+      const ha = globalOrder.has(a.name);
+      const hb = globalOrder.has(b.name);
+      if (ha && hb) return globalOrder.get(a.name) - globalOrder.get(b.name);
+      if (ha !== hb) return ha ? -1 : 1;
+      return a.name.localeCompare(b.name, 'zh-CN');
+    });
+    return groups;
+  }
+
+  function resolveNodeDelay(nodeName) {
+    const live = st.pxDelays.get(nodeName);
+    if (live) {
+      if (live.status === 'testing') return { text: '测速中…', cls: 'accent' };
+      if (live.status === 'timeout') return { text: '超时', cls: 'danger' };
+      if (live.status === 'ok') {
+        const ms = Number(live.delay);
+        if (!Number.isFinite(ms) || ms <= 0) return { text: '超时', cls: 'danger' };
+        return {
+          text: `${Math.round(ms)} ms`,
+          cls: ms < 150 ? 'ok' : ms <= 400 ? 'warn' : 'danger',
+        };
+      }
+    }
+    const obj = st.pxProxiesMap && st.pxProxiesMap[nodeName];
+    if (obj && Array.isArray(obj.history) && obj.history.length > 0) {
+      const last = obj.history[obj.history.length - 1];
+      if (last && typeof last.delay === 'number') {
+        if (last.delay <= 0) return { text: '超时', cls: 'danger' };
+        const ms = Math.round(last.delay);
+        return {
+          text: `${ms} ms`,
+          cls: ms < 150 ? 'ok' : ms <= 400 ? 'warn' : 'danger',
+        };
+      }
+    }
+    return { text: '—', cls: '' };
+  }
+
+  function applyDelayPill(pillEl, nodeName) {
+    const info = resolveNodeDelay(nodeName);
+    pillEl.textContent = info.text;
+    pillEl.className = 'pill mono px-delay-pill' + (info.cls ? ' ' + info.cls : '');
+  }
+
+  function updateNodeDelayPills(nodeName) {
+    const list = st.pxDelayPills.get(nodeName);
+    if (!list) return;
+    for (const pillEl of list) applyDelayPill(pillEl, nodeName);
+  }
+
+  function getActiveProxyGroup() {
+    if (!st.pxGroups.length) return null;
+    return st.pxGroups.find(g => g.name === st.pxActiveGroup) || st.pxGroups[0];
+  }
+
+  function getTestableNodes(group) {
+    if (!group || !Array.isArray(group.all)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const name of group.all) {
+      if (!name || seen.has(name)) continue;
+      const obj = st.pxProxiesMap && st.pxProxiesMap[name];
+      const typ = obj && obj.type ? String(obj.type) : '';
+      if (PROXY_SKIP_DELAY_TYPES.has(typ) || PROXY_SKIP_DELAY_NAMES.has(name.toUpperCase())) continue;
+      seen.add(name);
+      out.push(name);
+    }
+    return out;
+  }
+
+  function updateDelayTestBtn() {
+    const btn = $('pxTestDelayBtn');
+    const refBtn = $('pxNodesRefreshBtn');
+    if (!btn || !refBtn) return;
+    const running = isProxyRunning();
+    const grp = getActiveProxyGroup();
+    refBtn.disabled = !running || st.pxNodesLoading;
+    if (st.pxDelayRunning) {
+      btn.disabled = false;
+      btn.className = 'btn btn-warn btn-compact';
+      btn.textContent = `停止测速 (${st.pxDelayDone}/${st.pxDelayTotal})`;
+    } else {
+      const canTest = running && !st.pxNodesLoading && Boolean(grp && getTestableNodes(grp).length > 0);
+      btn.disabled = !canTest;
+      btn.className = 'btn btn-primary btn-compact';
+      btn.textContent = '测试当前组延迟';
+    }
+  }
+
+  function cancelDelayTest(silent = true) {
+    const wasRunning = st.pxDelayRunning;
+    st.pxDelayRunId++;
+    st.pxDelayRunning = false;
+    st.pxDelayDone = 0;
+    st.pxDelayTotal = 0;
+    for (const [name, entry] of Array.from(st.pxDelays.entries())) {
+      if (entry && entry.status === 'testing') {
+        st.pxDelays.delete(name);
+        updateNodeDelayPills(name);
+      }
+    }
+    updateDelayTestBtn();
+    if (wasRunning && !silent) toast('已停止当前组延迟测试', 'accent', 2000);
+  }
+
+  function renderProxyNodes() {
+    const bar = $('pxGroupBar');
+    const summary = $('pxGroupSummary');
+    const box = $('pxNodeBox');
+    if (!bar || !summary || !box) return;
+    const running = isProxyRunning();
+    st.pxDelayPills.clear();
+
+    if (!running) {
+      bar.hidden = true;
+      summary.hidden = true;
+      clr(bar);
+      clr(box);
+      txt('pxNodesSub', '启动代理后可实时切换节点与测速');
+      box.appendChild(el('div', { c: 'empty-state' }, '代理尚未运行，启动代理后将自动加载策略组与节点列表'));
+      updateDelayTestBtn();
+      return;
+    }
+
+    if (st.pxNodesLoading && !st.pxGroups.length) {
+      bar.hidden = true;
+      summary.hidden = true;
+      clr(box);
+      txt('pxNodesSub', '正在从本机控制器读取策略组与节点…');
+      box.appendChild(el('div', { c: 'empty-state' }, '正在加载策略组与节点列表…'));
+      updateDelayTestBtn();
+      return;
+    }
+
+    if (st.pxNodesError && !st.pxGroups.length) {
+      bar.hidden = true;
+      summary.hidden = true;
+      clr(box);
+      txt('pxNodesSub', '读取节点失败，可点击右侧「刷新节点」重试');
+      box.appendChild(el('div', { c: 'empty-state' }, '读取节点失败：' + st.pxNodesError));
+      updateDelayTestBtn();
+      return;
+    }
+
+    if (!st.pxGroups.length) {
+      bar.hidden = true;
+      summary.hidden = true;
+      clr(box);
+      txt('pxNodesSub', '当前配置中未找到 Selector 策略组');
+      box.appendChild(el('div', { c: 'empty-state' }, '当前配置未包含可选策略组（Selector）'));
+      updateDelayTestBtn();
+      return;
+    }
+
+    const active = getActiveProxyGroup();
+    st.pxActiveGroup = active.name;
+    txt('pxNodesSub', `共 ${st.pxGroups.length} 个策略组 · 点击节点卡片立即切换出口`);
+
+    // Render horizontal Selector group pills
+    clr(bar);
+    bar.hidden = false;
+    for (const grp of st.pxGroups) {
+      const isAct = grp.name === active.name;
+      bar.appendChild(el('button', {
+        type: 'button',
+        c: 'px-group-pill' + (isAct ? ' active' : ''),
+        title: grp.now ? `${grp.name}（当前：${grp.now}）` : grp.name,
+        onclick: () => {
+          if (st.pxActiveGroup === grp.name) return;
+          cancelDelayTest(true);
+          st.pxActiveGroup = grp.name;
+          renderProxyNodes();
+        },
+      },
+        el('span', null, grp.name),
+        el('span', { c: 'px-group-cnt mono' }, String(grp.all.length)),
+      ));
+    }
+
+    summary.hidden = false;
+    txt('pxActiveGroupPill', active.name);
+    txt('pxActiveNowTxt', '当前选中：' + (active.now || '—'));
+    txt('pxGroupStats', `${active.all.length} 个候选节点`);
+
+    clr(box);
+    if (!active.all.length) {
+      box.appendChild(el('div', { c: 'empty-state' }, '该策略组暂无候选节点'));
+      updateDelayTestBtn();
+      return;
+    }
+
+    const grid = el('div', { c: 'px-node-grid' });
+    for (const nodeName of active.all) {
+      const nodeObj = (st.pxProxiesMap && st.pxProxiesMap[nodeName]) || null;
+      const proto = nodeObj && nodeObj.type ? String(nodeObj.type) : 'Node';
+      const isSel = active.now === nodeName;
+      const delayPill = el('span', { c: 'pill mono px-delay-pill' }, '—');
+      applyDelayPill(delayPill, nodeName);
+      const list = st.pxDelayPills.get(nodeName);
+      if (list) list.push(delayPill);
+      else st.pxDelayPills.set(nodeName, [delayPill]);
+
+      grid.appendChild(el('button', {
+        type: 'button',
+        c: 'px-node-card' + (isSel ? ' selected' : ''),
+        title: nodeName,
+        disabled: st.pxSelectingNode,
+        onclick: () => selectProxyNode(active.name, nodeName),
+      },
+        el('div', { c: 'px-node-head' },
+          el('span', { c: 'px-node-name' }, nodeName),
+          isSel ? el('span', { c: 'pill ok', s: { padding: '2px 7px', fontSize: '11px' } }, '当前') : null,
+        ),
+        el('div', { c: 'px-node-foot' },
+          el('span', { c: 'px-proto-tag mono', title: proto }, proto),
+          delayPill,
+        ),
+      ));
+    }
+    box.appendChild(grid);
+    updateDelayTestBtn();
+  }
+
+  async function loadProxyNodes(silent = true, opts = {}) {
+    if (!st.authenticated) return;
+    if (!isProxyRunning()) {
+      cancelDelayTest(true);
+      st.pxProxiesMap = null;
+      st.pxGroups = [];
+      st.pxNodesError = null;
+      renderProxyNodes();
+      return;
+    }
+    if (opts.clearDelays) {
+      cancelDelayTest(true);
+      st.pxDelays.clear();
+    }
+    st.pxNodesLoading = true;
+    st.pxNodesError = null;
+    if (!st.pxGroups.length) renderProxyNodes();
+    else updateDelayTestBtn();
+    try {
+      const res = await api('proxy/proxies');
+      const map = res && res.proxies && typeof res.proxies === 'object' ? res.proxies : {};
+      st.pxProxiesMap = map;
+      st.pxGroups = parseSelectorGroups(map);
+      if (!st.pxGroups.some(g => g.name === st.pxActiveGroup)) {
+        st.pxActiveGroup = st.pxGroups.length ? st.pxGroups[0].name : null;
+      }
+      st.pxNodesError = null;
+    } catch (err) {
+      st.pxNodesError = err.message || '读取节点失败';
+      if (!silent) toast('读取代理节点失败：' + st.pxNodesError, 'danger');
+    } finally {
+      st.pxNodesLoading = false;
+      renderProxyNodes();
+    }
+  }
+
+  async function selectProxyNode(groupName, nodeName) {
+    if (st.pxSelectingNode || !isProxyRunning()) return;
+    st.pxSelectingNode = true;
+    renderProxyNodes();
+    try {
+      await api('proxy/proxies/' + encodeURIComponent(groupName), 'PUT', { name: nodeName });
+      const grp = st.pxGroups.find(g => g.name === groupName);
+      if (grp) grp.now = nodeName;
+      if (st.pxProxiesMap && st.pxProxiesMap[groupName]) {
+        st.pxProxiesMap[groupName].now = nodeName;
+      }
+      toast(`已切换「${groupName}」→ ${nodeName}`, 'ok', 2200);
+      const [snap] = await Promise.all([
+        api('status').catch(() => null),
+        loadProxyInfo(true),
+      ]);
+      if (snap) renderSnap(snap);
+    } catch (err) {
+      toast(err.message || '切换节点失败', 'danger');
+    } finally {
+      st.pxSelectingNode = false;
+      renderProxyNodes();
+    }
+  }
+
+  async function testActiveGroupDelays() {
+    if (st.pxDelayRunning) {
+      cancelDelayTest(false);
+      return;
+    }
+    if (!isProxyRunning()) {
+      toast('请先启动代理后再测速', 'warn');
+      return;
+    }
+    const grp = getActiveProxyGroup();
+    if (!grp) return;
+    const queue = getTestableNodes(grp);
+    if (!queue.length) {
+      toast('当前策略组暂无可测速节点', 'warn');
+      return;
+    }
+    const runId = ++st.pxDelayRunId;
+    st.pxDelayRunning = true;
+    st.pxDelayDone = 0;
+    st.pxDelayTotal = queue.length;
+    updateDelayTestBtn();
+
+    const CONCURRENCY = 4;
+    let cursor = 0;
+    const worker = async () => {
+      while (runId === st.pxDelayRunId) {
+        const idx = cursor++;
+        if (idx >= queue.length) break;
+        const name = queue[idx];
+        st.pxDelays.set(name, { status: 'testing', delay: null });
+        updateNodeDelayPills(name);
+        try {
+          const res = await api('proxy/delay/' + encodeURIComponent(name));
+          if (runId !== st.pxDelayRunId) break;
+          const ms = Number(res && res.delay);
+          if (Number.isFinite(ms) && ms > 0) {
+            st.pxDelays.set(name, { status: 'ok', delay: Math.round(ms) });
+          } else {
+            st.pxDelays.set(name, { status: 'timeout', delay: null });
+          }
+        } catch (_err) {
+          if (runId !== st.pxDelayRunId) break;
+          st.pxDelays.set(name, { status: 'timeout', delay: null });
+        }
+        st.pxDelayDone++;
+        updateNodeDelayPills(name);
+        updateDelayTestBtn();
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
+    } finally {
+      if (runId === st.pxDelayRunId) {
+        st.pxDelayRunning = false;
+        updateDelayTestBtn();
+        toast(`「${grp.name}」延迟测试完成（${st.pxDelayDone} 个节点）`, 'ok', 2200);
+      }
+    }
+  }
+
+  /* ========================================================================
      10. Theme Showcase Page Rendering
      ======================================================================== */
   const MATERIAL_META = [
@@ -5646,6 +6375,7 @@ input[type="range"].glass-range {
       api('status').then(renderSnap).catch(() => {});
       loadTrafficHistory(true);
       if (st.tab === 'sms') loadSmsForward(true);
+      if (st.tab === 'proxy') loadProxyInfo(true);
     }
   });
 
@@ -5672,6 +6402,23 @@ input[type="range"].glass-range {
     smsForwardDraft.noip = false;
     if ($('smFwdForm')) $('smFwdForm').reset();
     renderSmsForward(null);
+    cancelDelayTest(true);
+    st.pxInfo = null;
+    st.pxLastRunning = null;
+    st.pxProxiesMap = null;
+    st.pxGroups = [];
+    st.pxActiveGroup = null;
+    st.pxNodesLoading = false;
+    st.pxNodesError = null;
+    st.pxSelectingNode = false;
+    st.pxDelays.clear();
+    proxyDraft.configText = false;
+    if ($('pxSubForm')) $('pxSubForm').reset();
+    if ($('pxCfgText')) $('pxCfgText').value = '';
+    if ($('pxCfgFile')) $('pxCfgFile').value = '';
+    updateProxyCfgMeta();
+    renderProxyInfo();
+    renderProxyNodes();
     clearAllRevealed();
     renderTrafficHistory();
     $('passwordForm').reset();
@@ -5698,6 +6445,10 @@ input[type="range"].glass-range {
     if (s) renderSnap(s);
     else updateConnectionUI();
     if (st.tab === 'sms') loadSmsForward(true);
+    if (st.tab === 'proxy') {
+      loadProxyInfo(true);
+      if (isProxyRunning()) loadProxyNodes(true);
+    }
   }
 
   async function checkAuthStatus() {
@@ -5772,6 +6523,10 @@ input[type="range"].glass-range {
         renderSnap(s);
         if (st.tab === 'esim') await refEsimAll();
         if (st.tab === 'sms') await Promise.all([loadSms(st.smSlot), loadSmsForward(true)]);
+        if (st.tab === 'proxy') {
+          await loadProxyInfo(true);
+          if (isProxyRunning()) await loadProxyNodes(true, { clearDelays: true });
+        }
         if (st.tab === 'security') await loadDeviceIdentity(true);
         toast('状态已刷新', 'ok', 1600);
       } catch (err) {
@@ -6153,12 +6908,29 @@ input[type="range"].glass-range {
     $('pxStartBtn').onclick = e => runAction(e.currentTarget, async () => {
       await post('proxy/start', { engine: st.pxEngine });
       toast('已启动代理引擎：' + st.pxEngine, 'ok');
-      await loadCfg();
+      const [snap] = await Promise.all([
+        api('status').catch(() => null),
+        loadCfg().catch(() => {}),
+        loadProxyInfo(true),
+      ]);
+      if (snap) renderSnap(snap);
+      if (isProxyRunning()) await loadProxyNodes(true, { clearDelays: true });
     });
     $('pxStopBtn').onclick = e => runAction(e.currentTarget, async () => {
       await post('proxy/stop');
       toast('已停止透明代理', 'ok');
-      await loadCfg();
+      cancelDelayTest(true);
+      st.pxProxiesMap = null;
+      st.pxGroups = [];
+      st.pxNodesError = null;
+      st.pxDelays.clear();
+      const [snap] = await Promise.all([
+        api('status').catch(() => null),
+        loadCfg().catch(() => {}),
+        loadProxyInfo(true),
+      ]);
+      if (snap) renderSnap(snap);
+      renderProxyNodes();
     });
     qa('#pxModeSeg .seg-btn').forEach(b => {
       b.onclick = () => runAction(b, async () => {
@@ -6167,17 +6939,90 @@ input[type="range"].glass-range {
         qa('#pxModeSeg .seg-btn').forEach(x => x.classList.toggle('active', x === b));
         MuOptics.syncSegmentedThumbs($('pxModeSeg'), true);
         toast('代理分流模式已切换为 ' + b.textContent, 'ok');
-        await loadCfg();
+        await Promise.all([loadCfg().catch(() => {}), loadProxyInfo(true)]);
       });
+    });
+    qa('#pxImportSeg .seg-btn').forEach(b => {
+      b.onclick = () => setProxyImportTab(b.dataset.im);
     });
     $('pxSubForm').onsubmit = e => {
       e.preventDefault();
       runAction(e.submitter, async () => {
         await post('proxy/subscription', { url: $('pxSubUrl').value.trim() });
         $('pxSubUrl').value = '';
-        toast('订阅已拉取校验并应用', 'ok');
+        await loadProxyInfo(true);
+        const running = isProxyRunning();
+        toast(running ? '订阅已拉取校验并完成热重载' : '订阅已拉取校验并应用', 'ok');
+        if (running) await loadProxyNodes(true, { clearDelays: true });
       });
     };
+    $('pxCfgText').addEventListener('input', () => {
+      proxyDraft.configText = $('pxCfgText').value.length > 0;
+      updateProxyCfgMeta();
+    });
+    $('pxCfgFileBtn').onclick = () => $('pxCfgFile').click();
+    $('pxCfgFile').addEventListener('change', async e => {
+      const input = e.currentTarget;
+      const file = input.files && input.files[0];
+      input.value = '';
+      if (!file) return;
+      if (file.size > 4 * 1024 * 1024) {
+        toast('配置文件超过 4 MB 上限，请精简后再导入', 'danger', 4500);
+        return;
+      }
+      try {
+        const text = await file.text();
+        $('pxCfgText').value = text;
+        proxyDraft.configText = text.length > 0;
+        updateProxyCfgMeta(file.name);
+        toast(`已载入本地文件：${file.name}`, 'ok', 2200);
+      } catch (_err) {
+        toast('读取本地文件失败', 'danger');
+      }
+    });
+    $('pxCfgClearBtn').onclick = () => {
+      $('pxCfgText').value = '';
+      proxyDraft.configText = false;
+      updateProxyCfgMeta();
+    };
+    $('pxCfgForm').onsubmit = e => {
+      e.preventDefault();
+      const content = $('pxCfgText').value;
+      if (!content.trim()) {
+        toast('请先粘贴 YAML / JSON 配置或选择本地文件', 'warn');
+        return;
+      }
+      const byteLen = new TextEncoder().encode(content).length;
+      if (byteLen > 4 * 1024 * 1024) {
+        toast('配置文件超过 4 MB 上限，请精简后再导入', 'danger', 4500);
+        return;
+      }
+      runAction($('pxCfgImportBtn'), async () => {
+        const wrapped = JSON.stringify({ content });
+        if (new TextEncoder().encode(wrapped).length <= 4 * 1024 * 1024) {
+          await api('proxy/config', 'PUT', { content });
+        } else {
+          const res = await fetch('/api/proxy/config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            body: content,
+          });
+          const raw = await res.text();
+          if (res.status === 401) lockSession('登录状态已失效，请重新登录');
+          let data;
+          try { data = raw ? JSON.parse(raw) : {}; } catch (_err) { throw new Error(raw || res.statusText); }
+          if (!res.ok) throw new Error(data.message || `请求失败 (${res.status})`);
+          if (data && data.result === 'error') throw new Error(data.message || '设备返回错误');
+        }
+        if ($('pxCfgText').value === content) proxyDraft.configText = false;
+        await loadProxyInfo(true);
+        const running = isProxyRunning();
+        toast(running ? '配置已校验落盘并热重载' : '配置已校验并导入', 'ok', 3500);
+        if (running) await loadProxyNodes(true, { clearDelays: true });
+      });
+    };
+    $('pxNodesRefreshBtn').onclick = () => loadProxyNodes(false, { clearDelays: true });
+    $('pxTestDelayBtn').onclick = () => testActiveGroupDelays();
 
     // Device & Power: 3 Charge Policy Cards
     const chargePolicies = [

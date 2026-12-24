@@ -13,13 +13,20 @@ const XML: &str = "/tmp/mu5250/IPACM_cfg.xml";
 const SHIM: &str = "/data/mu5250_spring/lib/libmu5250_ipacm_shim.so";
 
 pub fn dnsmasq(c: &LanConfig) -> Result<String> {
+    dnsmasq_with_proxy(c, false)
+}
+pub fn dnsmasq_with_proxy(c: &LanConfig, proxy_dns: bool) -> Result<String> {
     let mut conf = String::from(
         "interface=br-lan\ninterface=lo\nbind-dynamic\nno-resolv\ndomain-needed\nbogus-priv\n\
-         cache-size=4000\nall-servers\nmin-cache-ttl=120\nuse-stale-cache=3600\n\
-         server=223.5.5.5\nserver=223.6.6.6\nserver=119.29.29.29\n\
-         server=2400:3200::1\nserver=2400:3200:baba::1\nserver=2402:4e00::\n\
          dhcp-leasefile=/tmp/mu5250/dnsmasq.leases\npid-file=/tmp/mu5250/dnsmasq.pid\n",
     );
+    conf.push_str(if proxy_dns {
+        "cache-size=0\nserver=127.0.0.1#1053\n"
+    } else {
+        "cache-size=4000\nall-servers\nmin-cache-ttl=120\nuse-stale-cache=3600\n\
+         server=223.5.5.5\nserver=223.6.6.6\nserver=119.29.29.29\n\
+         server=2400:3200::1\nserver=2400:3200:baba::1\nserver=2402:4e00::\n"
+    });
     if c.dhcp_enabled {
         ensure!((1..=30).contains(&c.prefix_len), "DHCP 需要可用主机地址");
         let addr = u32::from(c.address);
@@ -51,11 +58,12 @@ pub fn dnsmasq(c: &LanConfig) -> Result<String> {
         )?;
     }
     // SLAAC 独立于 IPv4 地址池，拨号后从 br-lan 动态获取委派前缀。
-    conf.push_str(
-        "enable-ra\n\
-         dhcp-range=::,constructor:br-lan,ra-only,64,12h\n\
-         dhcp-option=option6:dns-server,[2400:3200::1],[2402:4e00::]\n",
-    );
+    conf.push_str("enable-ra\ndhcp-range=::,constructor:br-lan,ra-only,64,12h\n");
+    conf.push_str(if proxy_dns {
+        "dhcp-option=option6:dns-server,[::]\n"
+    } else {
+        "dhcp-option=option6:dns-server,[2400:3200::1],[2402:4e00::]\n"
+    });
     Ok(conf)
 }
 pub fn ipacm_xml() -> String {
@@ -181,13 +189,24 @@ fn prepare_stock_dns(d: &dyn Device, s: &mut Services) -> Result<()> {
 }
 
 pub fn dns(d: &dyn Device, s: &mut Services, lan: &LanConfig) -> Result<()> {
-    d.save(DNS, dnsmasq(lan)?.as_bytes())?;
+    dns_with_proxy(d, s, lan, false)
+}
+pub fn dns_with_proxy(
+    d: &dyn Device,
+    s: &mut Services,
+    lan: &LanConfig,
+    proxy_dns: bool,
+) -> Result<()> {
+    d.save(DNS, dnsmasq_with_proxy(lan, proxy_dns)?.as_bytes())?;
     // 接管模式跳过 netifd，补齐 /etc/resolv.conf 链接的目标文件。
     d.mkdir(RESOLV_DIR)?;
-    d.save(
-        RESOLV_AUTO,
-        b"nameserver 127.0.0.1\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n",
-    )?;
+    // 本机流量不经过 br-lan 的 TPROXY，不能将 Fake-IP 返回给拨号和订阅下载进程。
+    let resolv = if proxy_dns {
+        "nameserver 223.5.5.5\nnameserver 119.29.29.29\n"
+    } else {
+        "nameserver 127.0.0.1\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n"
+    };
+    d.save(RESOLV_AUTO, resolv.as_bytes())?;
     // Device 默认以 0700/0600 创建目录和文件，普通进程也需要读取系统 DNS。
     d.run("chmod", &["a+rX", RESOLV_DIR, RESOLV_AUTO])?;
     let program = if d.exists(DNSMASQ) {
@@ -345,6 +364,35 @@ mod tests {
         assert_eq!(d.take(), ["umount /etc/config/zwrt_redirect"]);
     }
 
+    #[test]
+    fn proxy_dns_uses_only_mihomo_and_never_caches_fake_addresses() {
+        let c = LanConfig::default();
+        assert_eq!(dnsmasq_with_proxy(&c, false).unwrap(), dnsmasq(&c).unwrap());
+        let conf = dnsmasq_with_proxy(&c, true).unwrap();
+        assert_eq!(
+            conf.lines()
+                .filter(|line| line.starts_with("server="))
+                .collect::<Vec<_>>(),
+            ["server=127.0.0.1#1053"]
+        );
+        for line in [
+            "no-resolv",
+            "cache-size=0",
+            "dhcp-option=6,192.168.0.1",
+            "dhcp-option=option6:dns-server,[::]",
+        ] {
+            assert!(conf.lines().any(|item| item == line));
+        }
+        for removed in [
+            "min-cache-ttl",
+            "use-stale-cache",
+            "all-servers",
+            "2400:3200",
+            "2402:4e00",
+        ] {
+            assert!(!conf.contains(removed));
+        }
+    }
     #[test]
     fn lan_templates() {
         let mut c = LanConfig::default();

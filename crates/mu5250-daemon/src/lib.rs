@@ -19,6 +19,8 @@ pub mod http;
 pub mod ipc;
 mod modem;
 mod power_control;
+#[cfg(test)]
+mod proxy_tests;
 mod sms_forward;
 mod traffic;
 use power_control::PortChange;
@@ -53,6 +55,7 @@ pub struct Inner {
     sms: modem::Sms,
     sms_forward: sms_forward::ServerChanForwarder,
     device: Box<dyn Device>,
+    controller: proxy::Controller,
     // 长时间拨号或下载 Profile 时仍需响应拔电、温度变化和限充阈值。
     tuning: Mutex<power::Tuning>,
     charging: Mutex<power::Charging>,
@@ -67,6 +70,7 @@ impl std::ops::Deref for App {
 struct Runtime {
     services: Services,
     firewall: Firewall,
+    dns_config: Option<(LanConfig, bool)>,
     wifi: wifi::AccessPoint,
     link: Option<modem::Link>,
     stall: net::StallDetector,
@@ -117,6 +121,7 @@ impl App {
             sms: modem::Sms::open(path.with_file_name("state").join("sms_read.json"))?,
             sms_forward: sms_forward::ServerChanForwarder::new()?,
             device,
+            controller: proxy::Controller::new()?,
             path,
             config: watch::channel(config).0,
             snapshot: watch::channel(snapshot).0,
@@ -338,7 +343,7 @@ impl App {
                 );
                 // 可选代理可能等待外部订阅或控制器。先公布核心服务的健康状态。
                 if outcome.is_ok() && !self.stopping() {
-                    if let Err(e) = rt.supervise_proxy(&self, &self.config().proxy).await {
+                    if let Err(e) = rt.supervise_proxy(&self, &self.config()).await {
                         tracing::warn!("代理暂不可用，{e:#}");
                     }
                 }
@@ -403,9 +408,41 @@ impl App {
         let app = self.clone();
         let url = url.to_owned();
         tokio::spawn(async move {
-            let _guard = app.state.lock().await;
+            let mut rt = app.state.lock().await;
             ensure!(app.takeover() && !app.stopping(), "订阅更新需要接管模式");
-            proxy::subscription(&Linux, &app.config().proxy, &url).await
+            let mut cfg = app.config().proxy;
+            cfg.enabled = rt.services.running("proxy");
+            proxy::subscription(&*app.device, &cfg, &url).await
+        })
+        .await?
+    }
+    async fn import_proxy(&self, raw: axum::body::Bytes) -> Result<()> {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut rt = app.state.lock().await;
+            ensure!(
+                app.takeover() && !app.stopping(),
+                "导入代理配置需要接管模式"
+            );
+            let cfg = app.config().proxy;
+            let running = rt.services.running("proxy");
+            let worker = app.clone();
+            let config = cfg.clone();
+            let old = tokio::task::spawn_blocking(move || -> Result<_> {
+                let d = &*worker.device;
+                let old = if running {
+                    d.read(&proxy::config_path(&config)?)
+                } else {
+                    None
+                };
+                proxy::import_config(d, &config, &raw)?;
+                Ok(old)
+            })
+            .await??;
+            if running {
+                proxy::reload_or_restore(&*app.device, &cfg, &app.controller, old).await?;
+            }
+            Ok(())
         })
         .await?
     }
@@ -677,28 +714,57 @@ impl Runtime {
         self.link = Some(link);
         Ok(())
     }
-    async fn proxy(&mut self, app: &App, c: &ProxyConfig, restart: bool) -> Result<()> {
+    fn sync_dns(&mut self, app: &App, lan: &LanConfig, proxy_dns: bool) -> Result<()> {
+        if self
+            .dns_config
+            .as_ref()
+            .is_some_and(|(prev, proxy)| prev == lan && *proxy == proxy_dns)
+            && self.services.running("dnsmasq")
+        {
+            return Ok(());
+        }
+        lan::dns_with_proxy(&*app.device, &mut self.services, lan, proxy_dns)?;
+        self.dns_config = Some((lan.clone(), proxy_dns));
+        Ok(())
+    }
+
+    fn stop_proxy(&mut self, app: &App, lan: &LanConfig) -> Result<()> {
+        // 即使 nft 更新失败，也要尝试恢复 DNS，并让下次巡检重试失败的步骤。
+        let firewall = self.firewall.apply(&*app.device, &ProxyConfig::default());
+        let dns = self.sync_dns(app, lan, false);
+        self.services.stop("proxy");
+        app.snapshot
+            .send_modify(|s| s.proxy = ProxyTelemetry::default());
+        dns.and(firewall)
+    }
+
+    async fn proxy(&mut self, app: &App, cfg: &AppConfig, restart: bool) -> Result<()> {
+        let c = &cfg.proxy;
         if restart || !c.enabled {
-            self.firewall.apply(&Linux, &ProxyConfig::default())?;
-            self.services.stop("proxy");
-            app.snapshot
-                .send_modify(|s| s.proxy = ProxyTelemetry::default());
+            self.stop_proxy(app, &cfg.lan)?;
         }
         if !c.enabled {
             return Ok(());
         }
-        proxy::ensure_routes(&Linux, c).await?;
-        let ctl = proxy::Controller::new()?;
-        if !self.services.running("proxy") {
-            proxy::start(&Linux, &mut self.services, c)?;
-            if let Err(e) = ctl.ready(c.mode).await {
-                self.services.stop("proxy");
-                return Err(e);
+        let d = &*app.device;
+        proxy::ensure_routes(d, c).await?;
+        let setup = async {
+            if !self.services.running("proxy") {
+                proxy::start(d, &mut self.services, c)?;
+                app.controller.ready(c.mode).await?;
+            } else {
+                app.controller.set_mode(c.mode).await?;
             }
-        } else {
-            ctl.set_mode(c.mode).await?
+            app.controller.check_dns(c).await?;
+            ensure!(self.services.running("proxy"), "代理进程已退出");
+            self.firewall.apply(d, c)?;
+            self.sync_dns(app, &cfg.lan, proxy::uses_proxy_dns(c))
         }
-        self.firewall.apply(&Linux, c)?;
+        .await;
+        if let Err(e) = setup {
+            self.stop_proxy(app, &cfg.lan)?;
+            return Err(e);
+        }
         app.snapshot.send_modify(|s| {
             s.proxy = ProxyTelemetry {
                 running: true,
@@ -732,9 +798,12 @@ impl Runtime {
             }
             self.started = true;
         }
-        if !self.services.running("dnsmasq") {
-            lan::dns(&Linux, &mut self.services, &c.lan)?
+        // 在可能阻塞的拨号前处理进程退出，避免重拨期间客户端仍拿到 Fake-IP。
+        if app.snapshot.borrow().proxy.running && !self.services.running("proxy") {
+            self.stop_proxy(app, &c.lan)?;
         }
+        let proxy_dns = app.snapshot.borrow().proxy.running && proxy::uses_proxy_dns(&c.proxy);
+        self.sync_dns(app, &c.lan, proxy_dns)?;
         if c.wifi.enabled && !self.services.running("hostapd") {
             self.wifi = wifi::AccessPoint::default();
             if let Err(e) = wifi::start(&*app.device, &mut self.services, &c.wifi) {
@@ -789,24 +858,29 @@ impl Runtime {
         }
         Ok(())
     }
-    async fn supervise_proxy(&mut self, app: &App, c: &ProxyConfig) -> Result<()> {
-        if c.enabled {
-            if !self.services.running("proxy") {
-                self.proxy(app, c, true).await?
+    async fn supervise_proxy(&mut self, app: &App, cfg: &AppConfig) -> Result<()> {
+        let c = &cfg.proxy;
+        if !c.enabled {
+            return Ok(());
+        }
+        if !self.services.running("proxy") {
+            self.proxy(app, cfg, true).await?;
+        }
+        let health = async {
+            let mut status = app.controller.status(c.engine).await?;
+            if status.mode != Some(c.mode) {
+                app.controller.set_mode(c.mode).await?;
+                status.mode = Some(c.mode);
             }
-            let status = proxy::Controller::new()?.status(c.engine).await;
-            match status {
-                Ok(status) => {
-                    if status.mode != Some(c.mode) {
-                        proxy::Controller::new()?.set_mode(c.mode).await?;
-                    }
-                    app.snapshot.send_modify(|s| s.proxy = status);
-                }
-                Err(e) => {
-                    // 控制器不可达时先恢复直连，再让下一轮托管重启引擎。
-                    self.proxy(app, &ProxyConfig::default(), false).await?;
-                    return Err(e);
-                }
+            app.controller.check_dns(c).await?;
+            Ok(status)
+        }
+        .await;
+        match health {
+            Ok(status) => app.snapshot.send_modify(|s| s.proxy = status),
+            Err(e) => {
+                self.stop_proxy(app, &cfg.lan)?;
+                return Err(e);
             }
         }
         Ok(())
@@ -920,7 +994,11 @@ impl Runtime {
                     ],
                 );
             }
-            lan::dns(&Linux, &mut self.services, &next.lan)?;
+            if old.proxy == next.proxy {
+                let proxy_dns =
+                    app.snapshot.borrow().proxy.running && proxy::uses_proxy_dns(&next.proxy);
+                self.sync_dns(app, &next.lan, proxy_dns)?;
+            }
         }
         if radio_changed(&old.wifi, &next.wifi) {
             wifi::start(&*app.device, &mut self.services, &next.wifi)?;
@@ -943,7 +1021,7 @@ impl Runtime {
         if old.proxy != next.proxy {
             self.proxy(
                 app,
-                &next.proxy,
+                next,
                 old.proxy.engine != next.proxy.engine
                     || old.proxy.config_path != next.proxy.config_path,
             )
@@ -1021,7 +1099,7 @@ impl Runtime {
             }
             StartProxy { engine } => {
                 if c.proxy.enabled && c.proxy.engine == engine && !self.services.running("proxy") {
-                    self.proxy(app, &c.proxy, true).await?;
+                    self.proxy(app, &c, true).await?;
                 }
                 c.proxy.enabled = true;
                 c.proxy.engine = engine

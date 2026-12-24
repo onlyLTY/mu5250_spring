@@ -4,7 +4,7 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        OriginalUri, Path, Query, State,
+        DefaultBodyLimit, OriginalUri, Path, Query, State,
     },
     http::{HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Response},
@@ -63,6 +63,7 @@ const QUERIES: &[(&str, &str)] = &[
     ("/api/esim/notifications", "list_esim_notifications"),
 ];
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXY_CONFIG_LIMIT: usize = 4 * 1024 * 1024;
 const CONNECTIONS: usize = 64;
 type Lease = Arc<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)>;
 
@@ -157,6 +158,14 @@ pub fn router(app: App) -> Router {
             get(async |State(a): State<App>| Json(a.status().proxy)),
         )
         .route("/api/proxy/subscription", post(subscription))
+        .route("/api/proxy/info", get(proxy_info))
+        .route(
+            "/api/proxy/config",
+            put(import_proxy).layer(DefaultBodyLimit::max(PROXY_CONFIG_LIMIT)),
+        )
+        .route("/api/proxy/proxies", get(proxies))
+        .route("/api/proxy/proxies/{group}", put(select_proxy))
+        .route("/api/proxy/delay/{name}", get(delay))
         .route("/api/sms/forward", get(get_forward).put(set_forward))
         .route("/api/sms/forward/test", post(test_forward))
         .route("/api/sms/{slot}/{id}", delete(remove_sms))
@@ -232,6 +241,8 @@ async fn checked(
     let path = request.uri().path();
     let limit = if path.starts_with("/api/auth/") {
         8192
+    } else if path == "/api/proxy/config" {
+        PROXY_CONFIG_LIMIT
     } else {
         2 * 1024 * 1024
     };
@@ -404,6 +415,98 @@ struct Subscription {
 }
 async fn subscription(State(app): State<App>, Json(s): Json<Subscription>) -> Response {
     done(app.subscribe_proxy(&s.url).await)
+}
+
+async fn proxy_info(State(app): State<App>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let c = app.config().proxy;
+        let (installed, version) = proxy::binary_info(&*app.device, c.engine);
+        let has_config = proxy::config_path(&c).is_ok_and(|p| app.device.exists(&p));
+        Json(json!({
+            "installed": installed,
+            "version": version,
+            "has_config": has_config,
+            "status": app.snapshot.borrow().proxy,
+        }))
+    })
+    .await
+    {
+        Ok(info) => info.into_response(),
+        Err(_) => reply(error(ErrorCode::Device, "读取代理信息失败")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyUpload {
+    content: String,
+}
+async fn import_proxy(State(app): State<App>, body: Bytes) -> Response {
+    let raw = match serde_json::from_slice::<ProxyUpload>(&body) {
+        Ok(upload) => Bytes::from(upload.content),
+        Err(_) => body,
+    };
+    match app.import_proxy(raw).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => reply(error(ErrorCode::InvalidRequest, e)),
+    }
+}
+
+fn proxy_stopped() -> Response {
+    reply(error(ErrorCode::Busy, "代理尚未运行，请先启动代理"))
+}
+async fn proxies(State(app): State<App>) -> Response {
+    if !app.snapshot.borrow().proxy.running {
+        return proxy_stopped();
+    }
+    match app.controller.proxies().await {
+        Ok(nodes) => Json(nodes).into_response(),
+        Err(_) => reply(error(
+            ErrorCode::Device,
+            "读取代理节点失败，请检查代理控制器",
+        )),
+    }
+}
+#[derive(Deserialize)]
+struct Selection {
+    name: String,
+}
+async fn select_proxy(
+    State(app): State<App>,
+    Path(group): Path<String>,
+    Json(input): Json<Selection>,
+) -> Response {
+    let _guard = app.state.lock().await;
+    if !app.snapshot.borrow().proxy.running {
+        return proxy_stopped();
+    }
+    if app
+        .controller
+        .select_proxy(&group, &input.name)
+        .await
+        .is_err()
+    {
+        return reply(error(
+            ErrorCode::Device,
+            "切换节点失败，请检查策略组和节点名称",
+        ));
+    }
+    match app.controller.status(app.config().proxy.engine).await {
+        Ok(status) => {
+            app.snapshot.send_modify(|s| s.proxy = status);
+            Json(json!({"ok":true})).into_response()
+        }
+        Err(_) => reply(error(ErrorCode::Device, "已切换节点，但刷新代理状态失败")),
+    }
+}
+async fn delay(State(app): State<App>, Path(name): Path<String>) -> Response {
+    if !app.snapshot.borrow().proxy.running {
+        return proxy_stopped();
+    }
+    match app.controller.delay(&name).await {
+        Ok(ms) => Json(json!({"ok":true,"delay":ms})).into_response(),
+        Err(_) => reply(error(ErrorCode::Device, "节点测速失败，请检查节点是否可用")),
+    }
 }
 async fn dispatch(app: &App, req: IpcRequest) -> Response {
     if matches!(req, IpcRequest::GetWifiCredentials) {
