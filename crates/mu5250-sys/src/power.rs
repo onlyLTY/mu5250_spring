@@ -13,6 +13,7 @@ pub use usb::{
 const LIMIT: &str = "/sys/class/power_supply/battery/charge_control_limit";
 const CHG: &str = "/sys/class/qcom-battery/restrict_chg";
 const CUR: &str = "/sys/class/qcom-battery/restrict_cur";
+const BATTERY_CURRENT: &str = "/sys/class/power_supply/battery/current_now";
 const UI: &str = "/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode";
 const CUSTOMER: &str = "/sys/class/power/zte_power/battery_zte/customer_mode";
 const UDC: &str = "/sys/kernel/config/usb_gadget/g1/UDC";
@@ -226,7 +227,8 @@ pub fn system(d: &dyn Device, boot_mode: RunningMode) -> SystemTelemetry {
 #[derive(Default)]
 pub struct Charging {
     last: Option<(ChargePolicy, bool, u64)>,
-    external: bool,
+    plugged_at: Option<u64>,
+    leak_strikes: u8,
 }
 impl Charging {
     pub fn sync(
@@ -243,8 +245,10 @@ impl Charging {
         } else {
             policy
         };
-        let plugged = external && !self.external;
-        self.external = external;
+        if !external {
+            self.plugged_at = None;
+        }
+        let plugged = external && self.plugged_at.is_none();
         let chg = d.number(CHG);
         let cur = d.number(CUR);
         let ui = d.number(UI).unwrap_or_default();
@@ -262,6 +266,17 @@ impl Charging {
                             && matches!(self.last, Some((Limited, true, _))))
             }
         };
+        // ADSP 可能在协商后恢复充电，sysfs 仍显示停充。
+        let current_ma = if cutoff && external {
+            d.number(BATTERY_CURRENT).map(|v| v / 1000)
+        } else {
+            None
+        };
+        self.leak_strikes = if current_ma.is_some_and(|ma| ma > 80) {
+            self.leak_strikes.saturating_add(1)
+        } else {
+            0
+        };
         let off = chg == Some(1) && cur == Some(0);
         let drift = limit != 0
             || ui != 0
@@ -276,14 +291,28 @@ impl Charging {
         if let Some((old, was_cutoff, time)) = self.last {
             let elapsed = now.saturating_sub(time);
             let renew = external && elapsed >= 21600;
+            // 用上次成功写入的时间判断是否跨过协商阶段，漏采时合并已到期的重刷。
+            let reassert = cutoff
+                && self.plugged_at.is_some_and(|start| {
+                    [2, 5].into_iter().any(|delay| {
+                        let due = start.saturating_add(delay);
+                        time < due && due <= now
+                    })
+                });
+            let leak = self.leak_strikes >= 3 && elapsed >= 5;
             if policy == old
                 && cutoff == was_cutoff
                 && now >= time
                 && !plugged
                 && !renew
+                && !reassert
+                && !leak
                 && (!drift || elapsed < 5)
             {
                 return Ok(());
+            }
+            if leak {
+                tracing::warn!(current_ma, "旁路期间检测到持续充电，重新施加 0 mA 限制");
             }
         }
         if limit != 0 {
@@ -306,8 +335,11 @@ impl Charging {
                 d.set(CUSTOMER, step)?
             }
         }
-        // 先保持 USB buck 供电，再写 0 mA 限制。重刷时也要重写这两个节点。
+        // 保持 USB buck 供电后，用 0 → 1 边沿让驱动重新向 PMIC 投票。
         if cutoff {
+            if chg == Some(1) {
+                d.set(CHG, "0")?;
+            }
             d.set(CUR, "0")?;
             d.set(CHG, "1")?;
         }
@@ -320,6 +352,10 @@ impl Charging {
             "充电限制回读失败"
         );
         self.last = Some((policy, cutoff, now));
+        if plugged {
+            self.plugged_at = Some(now);
+        }
+        self.leak_strikes = 0;
         Ok(())
     }
     pub fn active(&self) -> bool {
@@ -448,6 +484,15 @@ mod tests {
     use super::*;
     use crate::mock::Fake;
     use ChargePolicy::*;
+    const REASSERT: [&str; 6] = [
+        "customer_mode=2 960",
+        "customer_mode=1 1",
+        "customer_mode=2 35000",
+        "restrict_chg=0",
+        "restrict_cur=0",
+        "restrict_chg=1",
+    ];
+
     fn initial() -> Fake {
         let d = Fake::default();
         for (k, v) in [
@@ -479,12 +524,17 @@ mod tests {
                 "restrict_chg=1"
             ]
         );
+        for t in [12, 15] {
+            d.put(CUSTOMER, "1");
+            c.sync(&d, Bypass, None, true, t).unwrap();
+            assert_eq!(d.take(), REASSERT);
+        }
         d.put(CUSTOMER, "1");
-        c.sync(&d, Bypass, None, true, 21609).unwrap();
+        c.sync(&d, Bypass, None, true, 21614).unwrap();
         assert!(d.take().is_empty());
-        c.sync(&d, Bypass, None, true, 21610).unwrap();
-        assert_eq!(d.take().len(), 5);
-        c.sync(&d, Normal, None, true, 21611).unwrap();
+        c.sync(&d, Bypass, None, true, 21615).unwrap();
+        assert_eq!(d.take(), REASSERT);
+        c.sync(&d, Normal, None, true, 21616).unwrap();
         assert_eq!(
             d.take(),
             [
@@ -543,14 +593,99 @@ mod tests {
         c.sync(&d, Limited, Some(80), true, 2).unwrap();
         assert_eq!(d.take(), bypass);
         d.put(CUSTOMER, "1");
-        c.sync(&d, Limited, Some(79), true, 21601).unwrap();
+        c.sync(&d, Limited, Some(79), true, 5).unwrap();
+        assert_eq!(d.take(), REASSERT);
+        d.put(CUSTOMER, "1");
+        c.sync(&d, Limited, Some(79), true, 21604).unwrap();
         assert!(d.take().is_empty());
-        c.sync(&d, Limited, Some(79), true, 21602).unwrap();
-        assert_eq!(d.take(), bypass);
-        c.sync(&d, Limited, Some(78), true, 21603).unwrap();
+        c.sync(&d, Limited, Some(79), true, 21605).unwrap();
+        assert_eq!(d.take(), REASSERT);
+        c.sync(&d, Limited, Some(78), true, 21606).unwrap();
         assert_eq!(d.number(CHG), Some(0));
         assert_eq!(d.number(CUR), Some(1000000));
         assert_eq!(d.take().last().unwrap(), "customer_mode=2 35000");
+    }
+    #[test]
+    fn limited_replug_reasserts_at_two_and_five_seconds_until_unplugged() {
+        let d = initial();
+        let mut c = Charging::default();
+        c.sync(&d, Limited, Some(81), true, 0).unwrap();
+        d.take();
+        c.sync(&d, Limited, Some(81), true, 2).unwrap();
+        assert_eq!(d.take(), REASSERT);
+        c.sync(&d, Limited, Some(81), false, 3).unwrap();
+        assert_eq!(d.number(CHG), Some(0));
+        d.take();
+        c.sync(&d, Limited, Some(81), false, 5).unwrap();
+        assert!(d.take().is_empty());
+
+        c.sync(&d, Limited, Some(80), true, 10).unwrap();
+        assert_eq!(d.number(CHG), Some(1));
+        assert_eq!(d.number(CUR), Some(0));
+        d.take();
+        for t in 11..=16 {
+            d.put(CUSTOMER, "1");
+            c.sync(&d, Limited, Some(80), true, t).unwrap();
+            if matches!(t, 12 | 15) {
+                assert_eq!(d.take(), REASSERT);
+            } else {
+                assert!(d.take().is_empty(), "t={t}");
+            }
+        }
+    }
+
+    fn settled_bypass() -> (Fake, Charging) {
+        let d = initial();
+        let mut c = Charging::default();
+        for t in [0, 2, 5] {
+            c.sync(&d, Limited, Some(80), true, t).unwrap();
+        }
+        d.take();
+        d.put(CUSTOMER, "1");
+        (d, c)
+    }
+
+    #[test]
+    fn sustained_charging_despite_cached_cutoff_reasserts_with_cooldown() {
+        let (d, mut c) = settled_bypass();
+        d.put(BATTERY_CURRENT, "1200000");
+        for t in 10..=17 {
+            assert_eq!(d.number(CHG), Some(1));
+            assert_eq!(d.number(CUR), Some(0));
+            c.sync(&d, Limited, Some(80), true, t).unwrap();
+            if matches!(t, 12 | 17) {
+                assert_eq!(d.take(), REASSERT);
+                d.put(CUSTOMER, "1");
+            } else {
+                assert!(d.take().is_empty(), "t={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_noise_and_interrupted_leaks_do_not_reassert() {
+        let (d, mut c) = settled_bypass();
+        let currents = [
+            "-6000", "30000", "30000", "30000", "1200000", "1200000", "80000", "1200000",
+        ];
+        for (t, current) in (10..).zip(currents) {
+            d.put(BATTERY_CURRENT, current);
+            c.sync(&d, Limited, Some(80), true, t).unwrap();
+            assert!(d.take().is_empty(), "t={t}");
+        }
+    }
+
+    #[test]
+    fn normal_charging_skips_plug_reassertions_and_leak_checks() {
+        let d = initial();
+        let mut c = Charging::default();
+        d.put(BATTERY_CURRENT, "1200000");
+        c.sync(&d, Normal, Some(80), true, 0).unwrap();
+        d.take();
+        for t in 1..=6 {
+            c.sync(&d, Normal, Some(80), true, t).unwrap();
+            assert!(d.take().is_empty(), "t={t}");
+        }
     }
     #[test]
     fn limited_above_threshold_matches_bypass_until_unplugged() {
