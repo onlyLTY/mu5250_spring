@@ -281,7 +281,7 @@ pub fn run(opts: Options) -> Result<()> {
                 if charger {
                     if tick >= battery_refresh {
                         let (level, watts) = special::battery(Path::new(BATTERY));
-                        model::set_battery(&screen.ui, level, watts);
+                        model::set_battery(&screen.ui, level, None, watts);
                         screen.ui.set_progress(level.unwrap_or(0).into());
                         battery_refresh = tick + Duration::from_secs(1);
                     }

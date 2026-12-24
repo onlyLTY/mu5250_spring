@@ -228,6 +228,7 @@ pub fn system(d: &dyn Device, boot_mode: RunningMode) -> SystemTelemetry {
 pub struct Charging {
     last: Option<(ChargePolicy, bool, u64)>,
     plugged_at: Option<u64>,
+    last_checked: u64,
     leak_strikes: u8,
 }
 impl Charging {
@@ -272,7 +273,8 @@ impl Charging {
         } else {
             None
         };
-        self.leak_strikes = if current_ma.is_some_and(|ma| ma > 80) {
+        let leaking = current_ma.is_some_and(|ma| ma > 80);
+        self.leak_strikes = if leaking {
             self.leak_strikes.saturating_add(1)
         } else {
             0
@@ -291,12 +293,13 @@ impl Charging {
         if let Some((old, was_cutoff, time)) = self.last {
             let elapsed = now.saturating_sub(time);
             let renew = external && elapsed >= 21600;
-            // 用上次成功写入的时间判断是否跨过协商阶段，漏采时合并已到期的重刷。
+            // 稳态也推进观察窗口，续期和看门狗冷却仍从上次成功写入算起。
             let reassert = cutoff
+                && (drift || leaking)
                 && self.plugged_at.is_some_and(|start| {
                     [2, 5].into_iter().any(|delay| {
                         let due = start.saturating_add(delay);
-                        time < due && due <= now
+                        self.last_checked < due && due <= now
                     })
                 });
             let leak = self.leak_strikes >= 3 && elapsed >= 5;
@@ -309,6 +312,7 @@ impl Charging {
                 && !leak
                 && (!drift || elapsed < 5)
             {
+                self.last_checked = now;
                 return Ok(());
             }
             if leak {
@@ -352,6 +356,7 @@ impl Charging {
             "充电限制回读失败"
         );
         self.last = Some((policy, cutoff, now));
+        self.last_checked = now;
         if plugged {
             self.plugged_at = Some(now);
         }
@@ -510,6 +515,7 @@ mod tests {
     fn bypass_renewal_and_normal_shutdown() {
         let d = initial();
         let mut c = Charging::default();
+        d.put(BATTERY_CURRENT, "-3000");
         c.sync(&d, Bypass, Some(61), true, 10).unwrap();
         assert_eq!(
             d.take(),
@@ -524,17 +530,14 @@ mod tests {
                 "restrict_chg=1"
             ]
         );
-        for t in [12, 15] {
-            d.put(CUSTOMER, "1");
-            c.sync(&d, Bypass, None, true, t).unwrap();
-            assert_eq!(d.take(), REASSERT);
-        }
         d.put(CUSTOMER, "1");
-        c.sync(&d, Bypass, None, true, 21614).unwrap();
-        assert!(d.take().is_empty());
-        c.sync(&d, Bypass, None, true, 21615).unwrap();
+        for t in [12, 15, 21609] {
+            c.sync(&d, Bypass, None, true, t).unwrap();
+            assert!(d.take().is_empty(), "t={t}");
+        }
+        c.sync(&d, Bypass, None, true, 21610).unwrap();
         assert_eq!(d.take(), REASSERT);
-        c.sync(&d, Normal, None, true, 21616).unwrap();
+        c.sync(&d, Normal, None, true, 21611).unwrap();
         assert_eq!(
             d.take(),
             [
@@ -593,6 +596,7 @@ mod tests {
         c.sync(&d, Limited, Some(80), true, 2).unwrap();
         assert_eq!(d.take(), bypass);
         d.put(CUSTOMER, "1");
+        d.put(CUR, "1000000");
         c.sync(&d, Limited, Some(79), true, 5).unwrap();
         assert_eq!(d.take(), REASSERT);
         d.put(CUSTOMER, "1");
@@ -606,11 +610,12 @@ mod tests {
         assert_eq!(d.take().last().unwrap(), "customer_mode=2 35000");
     }
     #[test]
-    fn limited_replug_reasserts_at_two_and_five_seconds_until_unplugged() {
+    fn limited_replug_reasserts_on_leaks_at_two_and_five_seconds() {
         let d = initial();
         let mut c = Charging::default();
         c.sync(&d, Limited, Some(81), true, 0).unwrap();
         d.take();
+        d.put(BATTERY_CURRENT, "1200000");
         c.sync(&d, Limited, Some(81), true, 2).unwrap();
         assert_eq!(d.take(), REASSERT);
         c.sync(&d, Limited, Some(81), false, 3).unwrap();
@@ -625,12 +630,43 @@ mod tests {
         d.take();
         for t in 11..=16 {
             d.put(CUSTOMER, "1");
+            let leak = matches!(t, 12 | 15);
+            d.put(BATTERY_CURRENT, if leak { "1200000" } else { "-3000" });
             c.sync(&d, Limited, Some(80), true, t).unwrap();
-            if matches!(t, 12 | 15) {
+            if leak {
                 assert_eq!(d.take(), REASSERT);
             } else {
                 assert!(d.take().is_empty(), "t={t}");
             }
+        }
+    }
+
+    #[test]
+    fn bypass_reasserts_immediately_on_drift_in_both_plug_windows() {
+        let d = initial();
+        let mut c = Charging::default();
+        d.put(BATTERY_CURRENT, "-3000");
+        c.sync(&d, Bypass, Some(61), true, 0).unwrap();
+        d.take();
+        for t in [2, 5] {
+            d.put(CUR, "1000000");
+            c.sync(&d, Bypass, Some(61), true, t).unwrap();
+            assert_eq!(d.take(), REASSERT);
+            assert_eq!(d.number(CUR), Some(0));
+            assert_eq!(d.number(CHG), Some(1));
+        }
+    }
+
+    #[test]
+    fn skipped_plug_windows_do_not_reassert_on_later_spikes() {
+        let d = initial();
+        let mut c = Charging::default();
+        c.sync(&d, Bypass, Some(61), true, 0).unwrap();
+        d.take();
+        for (t, current) in [(2, "80000"), (3, "1200000"), (5, "-3000"), (6, "1200000")] {
+            d.put(BATTERY_CURRENT, current);
+            c.sync(&d, Bypass, Some(61), true, t).unwrap();
+            assert!(d.take().is_empty(), "t={t}");
         }
     }
 

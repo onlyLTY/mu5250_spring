@@ -365,8 +365,32 @@ pub fn sync_status_title(ui: &MainWindow) {
     }
 }
 
-pub fn set_battery(ui: &MainWindow, level: Option<u8>, mw: Option<i32>) {
-    let charging = mw.is_some_and(|n| n > 0);
+/// 稳态电流死区（±50 mA），过滤 0 mA 旁路稳态下的 PMIC ADC 抖动。
+const BATTERY_CURRENT_DEADBAND_MA: i32 = 50;
+/// 仅在 `current_ma` 缺失时回退使用的功率死区（±200 mW）。
+const BATTERY_POWER_DEADBAND_MW: i32 = 200;
+
+fn battery_is_charging(current_ma: Option<i32>, power_mw: Option<i32>) -> bool {
+    match current_ma {
+        Some(c) => c > BATTERY_CURRENT_DEADBAND_MA,
+        None => power_mw.is_some_and(|p| p > BATTERY_POWER_DEADBAND_MW),
+    }
+}
+
+fn battery_is_discharging(current_ma: Option<i32>, power_mw: Option<i32>) -> bool {
+    match current_ma {
+        Some(c) => c < -BATTERY_CURRENT_DEADBAND_MA,
+        None => power_mw.is_some_and(|p| p < -BATTERY_POWER_DEADBAND_MW),
+    }
+}
+
+pub fn set_battery(
+    ui: &MainWindow,
+    level: Option<u8>,
+    current_ma: Option<i32>,
+    mw: Option<i32>,
+) {
+    let charging = battery_is_charging(current_ma, mw);
     ui.set_battery_level(level.map_or(-1, i32::from));
     ui.set_battery_charging(charging);
     ui.set_battery_pill(level.map_or_else(
@@ -797,41 +821,69 @@ pub fn telemetry_with_history_flag(
 
     // Battery & thermal
     let bat = &s.battery;
-    set_battery(ui, bat.level_percent, bat.power_mw);
+    let is_charging = battery_is_charging(bat.current_ma, bat.power_mw);
+    let is_discharging = battery_is_discharging(bat.current_ma, bat.power_mw);
+    set_battery(ui, bat.level_percent, bat.current_ma, bat.power_mw);
     ui.set_charge(bat.policy.map_or(-1, |p| p as i32));
     let charging_short = match bat.policy {
-        Some(ChargePolicy::Bypass) => "0mA直供",
-        Some(ChargePolicy::Limited) if bat.power_mw.is_some_and(|p| p > 0) => "充电中",
-        Some(ChargePolicy::Limited) => "80%旁路",
-        _ if bat.power_mw.is_some_and(|p| p > 0) => "充电中",
-        _ if bat.power_mw.is_some_and(|p| p < 0) => "电池供电",
-        _ if bat.level_percent == Some(100) => "已充满",
-        _ => "待机",
+        Some(ChargePolicy::Bypass) => {
+            if is_discharging {
+                "电池供电"
+            } else {
+                "0mA直供"
+            }
+        }
+        Some(ChargePolicy::Limited) => {
+            if is_charging {
+                "充电中"
+            } else if is_discharging {
+                "电池供电"
+            } else {
+                "80%旁路"
+            }
+        }
+        _ => {
+            if is_charging {
+                "充电中"
+            } else if is_discharging {
+                "电池供电"
+            } else if bat.level_percent == Some(100) {
+                "已充满"
+            } else {
+                "待机"
+            }
+        }
     };
     ui.set_charging(charging_short.into());
 
     let power_detail = match bat.policy {
         Some(ChargePolicy::Bypass) => {
-            if bat.current_ma.is_some_and(|c| c.abs() <= 50) {
-                "0mA直供 · 停充中"
+            if is_discharging {
+                "0mA直供 · 电池供电"
+            } else if is_charging {
+                "0mA直供 · 保护充电"
             } else {
-                "0mA直供 · 运行中"
+                "0mA直供 · 停充中"
             }
         }
         Some(ChargePolicy::Limited) => {
-            if bat.power_mw.is_some_and(|p| p > 0) {
+            if is_charging {
                 "80%旁路 · 充电中"
+            } else if is_discharging {
+                "80%旁路 · 电池供电"
             } else {
                 "80%旁路 · 停充中"
             }
         }
         Some(ChargePolicy::Normal) => {
-            if bat.power_mw.is_some_and(|p| p > 0) {
+            if is_charging {
                 "正常满充 · 充电中"
+            } else if is_discharging {
+                "正常满充 · 电池供电"
             } else if bat.level_percent == Some(100) {
                 "正常满充 · 已充满"
             } else {
-                "电池供电"
+                "正常满充 · 待机"
             }
         }
         None => charging_short,

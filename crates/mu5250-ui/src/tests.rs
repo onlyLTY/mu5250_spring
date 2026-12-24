@@ -2149,3 +2149,150 @@ fn hardware_resources_telemetry_formatting_and_honest_fallbacks() {
     assert_eq!(ui.get_data_usage_text(), "--");
     assert_eq!(ui.get_cycle_text(), "--");
 }
+
+#[test]
+fn battery_charging_deadband_prevents_flicker_in_bypass_steady_state() {
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+
+    // Limited policy: PMIC ADC jitter in ±50 mA must stay rock-steady without toggling '+' or labels
+    for (current_ma, power_mw) in [
+        (-50, -195),
+        (-18, -70),
+        (-2, -8),
+        (0, 0),
+        (8, 32),
+        (15, 60),
+        (45, 180),
+        (50, 210),
+    ] {
+        let mut snap = TelemetrySnapshot::default();
+        snap.battery.level_percent = Some(96);
+        snap.battery.policy = Some(ChargePolicy::Limited);
+        snap.battery.current_ma = Some(current_ma);
+        snap.battery.power_mw = Some(power_mw);
+        model::telemetry(ui, &snap);
+
+        assert!(
+            !ui.get_battery_charging(),
+            "deadband current {current_ma} mA should not mark charging"
+        );
+        assert_eq!(ui.get_battery_pill(), "96");
+        assert_eq!(ui.get_charging(), "80%旁路");
+        assert_eq!(ui.get_power_status_detail(), "80%旁路 · 停充中");
+    }
+
+    // Limited policy: real charging (+800 mA)
+    let mut snap = TelemetrySnapshot::default();
+    snap.battery.level_percent = Some(82);
+    snap.battery.policy = Some(ChargePolicy::Limited);
+    snap.battery.current_ma = Some(800);
+    snap.battery.power_mw = Some(3200);
+    model::telemetry(ui, &snap);
+    assert!(ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "+82");
+    assert_eq!(ui.get_charging(), "充电中");
+    assert_eq!(ui.get_power_status_detail(), "80%旁路 · 充电中");
+
+    // Limited policy: unplugged discharging (-500 mA)
+    snap.battery.current_ma = Some(-500);
+    snap.battery.power_mw = Some(-1950);
+    model::telemetry(ui, &snap);
+    assert!(!ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "82");
+    assert_eq!(ui.get_charging(), "电池供电");
+    assert_eq!(ui.get_power_status_detail(), "80%旁路 · 电池供电");
+
+    // Bypass policy: steady state, unplugged discharging, and protective charging
+    snap.battery.policy = Some(ChargePolicy::Bypass);
+    for (current_ma, power_mw) in [(-10, -40), (0, 0), (15, 60)] {
+        snap.battery.current_ma = Some(current_ma);
+        snap.battery.power_mw = Some(power_mw);
+        model::telemetry(ui, &snap);
+        assert!(!ui.get_battery_charging());
+        assert_eq!(ui.get_battery_pill(), "82");
+        assert_eq!(ui.get_charging(), "0mA直供");
+        assert_eq!(ui.get_power_status_detail(), "0mA直供 · 停充中");
+    }
+
+    snap.battery.current_ma = Some(-500);
+    snap.battery.power_mw = Some(-1950);
+    model::telemetry(ui, &snap);
+    assert!(!ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "82");
+    assert_eq!(ui.get_charging(), "电池供电");
+    assert_eq!(ui.get_power_status_detail(), "0mA直供 · 电池供电");
+
+    snap.battery.level_percent = Some(15);
+    snap.battery.current_ma = Some(300);
+    snap.battery.power_mw = Some(1200);
+    model::telemetry(ui, &snap);
+    assert!(ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "+15");
+    assert_eq!(ui.get_charging(), "0mA直供");
+    assert_eq!(ui.get_power_status_detail(), "0mA直供 · 保护充电");
+
+    // Normal policy: charging, discharging, full in deadband, standby in deadband
+    snap.battery.policy = Some(ChargePolicy::Normal);
+    snap.battery.level_percent = Some(60);
+    snap.battery.current_ma = Some(800);
+    snap.battery.power_mw = Some(3200);
+    model::telemetry(ui, &snap);
+    assert!(ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "+60");
+    assert_eq!(ui.get_charging(), "充电中");
+    assert_eq!(ui.get_power_status_detail(), "正常满充 · 充电中");
+
+    snap.battery.current_ma = Some(-500);
+    snap.battery.power_mw = Some(-1950);
+    model::telemetry(ui, &snap);
+    assert!(!ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "60");
+    assert_eq!(ui.get_charging(), "电池供电");
+    assert_eq!(ui.get_power_status_detail(), "正常满充 · 电池供电");
+
+    snap.battery.level_percent = Some(100);
+    snap.battery.current_ma = Some(10);
+    snap.battery.power_mw = Some(40);
+    model::telemetry(ui, &snap);
+    assert!(!ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "100");
+    assert_eq!(ui.get_charging(), "已充满");
+    assert_eq!(ui.get_power_status_detail(), "正常满充 · 已充满");
+
+    snap.battery.level_percent = Some(90);
+    snap.battery.current_ma = Some(10);
+    snap.battery.power_mw = Some(40);
+    model::telemetry(ui, &snap);
+    assert!(!ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "90");
+    assert_eq!(ui.get_charging(), "待机");
+    assert_eq!(ui.get_power_status_detail(), "正常满充 · 待机");
+
+    // Fallback to ±200 mW power deadband when current_ma is missing
+    snap.battery.policy = Some(ChargePolicy::Limited);
+    snap.battery.level_percent = Some(96);
+    snap.battery.current_ma = None;
+    for power_mw in [-200, -1, 0, 1, 200] {
+        snap.battery.power_mw = Some(power_mw);
+        model::telemetry(ui, &snap);
+        assert!(!ui.get_battery_charging());
+        assert_eq!(ui.get_battery_pill(), "96");
+        assert_eq!(ui.get_charging(), "80%旁路");
+        assert_eq!(ui.get_power_status_detail(), "80%旁路 · 停充中");
+    }
+
+    snap.battery.power_mw = Some(201);
+    model::telemetry(ui, &snap);
+    assert!(ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "+96");
+    assert_eq!(ui.get_charging(), "充电中");
+    assert_eq!(ui.get_power_status_detail(), "80%旁路 · 充电中");
+
+    snap.battery.power_mw = Some(-201);
+    model::telemetry(ui, &snap);
+    assert!(!ui.get_battery_charging());
+    assert_eq!(ui.get_battery_pill(), "96");
+    assert_eq!(ui.get_charging(), "电池供电");
+    assert_eq!(ui.get_power_status_detail(), "80%旁路 · 电池供电");
+}
