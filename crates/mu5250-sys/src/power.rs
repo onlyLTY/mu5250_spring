@@ -297,7 +297,7 @@ impl Charging {
             let reassert = cutoff
                 && (drift || leaking)
                 && self.plugged_at.is_some_and(|start| {
-                    [2, 5].into_iter().any(|delay| {
+                    [1, 2, 5].into_iter().any(|delay| {
                         let due = start.saturating_add(delay);
                         self.last_checked < due && due <= now
                     })
@@ -531,7 +531,7 @@ mod tests {
             ]
         );
         d.put(CUSTOMER, "1");
-        for t in [12, 15, 21609] {
+        for t in [11, 12, 15, 21609] {
             c.sync(&d, Bypass, None, true, t).unwrap();
             assert!(d.take().is_empty(), "t={t}");
         }
@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(d.take().last().unwrap(), "customer_mode=2 35000");
     }
     #[test]
-    fn limited_replug_reasserts_on_leaks_at_two_and_five_seconds() {
+    fn limited_replug_reasserts_on_leaks_at_each_plug_window() {
         let d = initial();
         let mut c = Charging::default();
         c.sync(&d, Limited, Some(81), true, 0).unwrap();
@@ -630,7 +630,7 @@ mod tests {
         d.take();
         for t in 11..=16 {
             d.put(CUSTOMER, "1");
-            let leak = matches!(t, 12 | 15);
+            let leak = matches!(t, 11 | 12 | 15);
             d.put(BATTERY_CURRENT, if leak { "1200000" } else { "-3000" });
             c.sync(&d, Limited, Some(80), true, t).unwrap();
             if leak {
@@ -642,13 +642,13 @@ mod tests {
     }
 
     #[test]
-    fn bypass_reasserts_immediately_on_drift_in_both_plug_windows() {
+    fn bypass_reasserts_immediately_on_drift_in_each_plug_window() {
         let d = initial();
         let mut c = Charging::default();
         d.put(BATTERY_CURRENT, "-3000");
         c.sync(&d, Bypass, Some(61), true, 0).unwrap();
         d.take();
-        for t in [2, 5] {
+        for t in [1, 2, 5] {
             d.put(CUR, "1000000");
             c.sync(&d, Bypass, Some(61), true, t).unwrap();
             assert_eq!(d.take(), REASSERT);
@@ -663,7 +663,14 @@ mod tests {
         let mut c = Charging::default();
         c.sync(&d, Bypass, Some(61), true, 0).unwrap();
         d.take();
-        for (t, current) in [(2, "80000"), (3, "1200000"), (5, "-3000"), (6, "1200000")] {
+        for (t, current) in [
+            (1, "80000"),
+            (1, "1200000"),
+            (2, "80000"),
+            (3, "1200000"),
+            (5, "-3000"),
+            (6, "1200000"),
+        ] {
             d.put(BATTERY_CURRENT, current);
             c.sync(&d, Bypass, Some(61), true, t).unwrap();
             assert!(d.take().is_empty(), "t={t}");
@@ -673,7 +680,7 @@ mod tests {
     fn settled_bypass() -> (Fake, Charging) {
         let d = initial();
         let mut c = Charging::default();
-        for t in [0, 2, 5] {
+        for t in [0, 1, 2, 5] {
             c.sync(&d, Limited, Some(80), true, t).unwrap();
         }
         d.take();
