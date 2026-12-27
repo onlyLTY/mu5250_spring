@@ -562,6 +562,33 @@ pub fn device_identity(ui: &MainWindow, identity: &DeviceIdentity, revealed: boo
     );
 }
 
+pub fn format_ambr_single(kbps: u64) -> String {
+    if kbps < 1_000 {
+        format!("{kbps}K")
+    } else if kbps < 10_000_000 {
+        if kbps.is_multiple_of(1_000) {
+            format!("{}M", kbps / 1_000)
+        } else {
+            format!("{:.1}M", kbps as f64 / 1_000.0)
+        }
+    } else if kbps.is_multiple_of(1_000_000) {
+        format!("{}G", kbps / 1_000_000)
+    } else {
+        format!("{:.1}G", kbps as f64 / 1_000_000.0)
+    }
+}
+
+pub fn format_ambr(dl: Option<u64>, ul: Option<u64>) -> SharedString {
+    match (dl, ul) {
+        (Some(dl), Some(ul)) => {
+            format!("下 {} / 上 {}", format_ambr_single(dl), format_ambr_single(ul)).into()
+        }
+        (Some(dl), None) => format!("下 {}", format_ambr_single(dl)).into(),
+        (None, Some(ul)) => format!("上 {}", format_ambr_single(ul)).into(),
+        (None, None) => "--".into(),
+    }
+}
+
 fn format_signal_x10(value: Option<i16>, unit: &str) -> SharedString {
     value
         .map_or_else(
@@ -735,7 +762,36 @@ pub fn telemetry_with_history_flag(
         (false, true) => " · v6",
         (false, false) => "",
     };
-    ui.set_diag_meta_line(format!("PCI {pci_str} · {carrier}{stack_str}").into());
+    let has_ambr = s.modem.ambr_dl_kbps.is_some() || s.modem.ambr_ul_kbps.is_some();
+    let cell_ambr = format_ambr(s.modem.ambr_dl_kbps, s.modem.ambr_ul_kbps);
+    let qos_key = match rat {
+        Some(Rat::NrSa | Rat::NrNsa) => "5QI",
+        Some(Rat::Lte) => "QCI",
+        None => "5QI / QCI",
+    };
+    let qos_tag = match rat {
+        Some(Rat::Lte) => "QCI",
+        _ => "5QI",
+    };
+    let diag_meta_line = match (has_ambr, s.modem.qos_5qi) {
+        (true, Some(v)) => format!("PCI {pci_str} · {carrier} · {qos_tag} {v}"),
+        (true, None) => format!("PCI {pci_str} · {carrier}"),
+        (false, Some(v)) => format!("PCI {pci_str} · {carrier} · {qos_tag} {v}{stack_str}"),
+        (false, None) => format!("PCI {pci_str} · {carrier}{stack_str}"),
+    };
+    ui.set_diag_meta_line(diag_meta_line.into());
+    ui.set_diag_qos_line(if has_ambr {
+        format!("签约 {cell_ambr}{stack_str}").into()
+    } else {
+        "点击查看蜂窝与载波详情".into()
+    });
+    ui.set_cell_ambr(cell_ambr);
+    ui.set_cell_qos_key(qos_key.into());
+    ui.set_cell_qos_val(
+        s.modem
+            .qos_5qi
+            .map_or_else(|| "--".into(), |v| v.to_string().into()),
+    );
 
     let plmn = s
         .modem
@@ -1134,6 +1190,9 @@ pub fn sample(ui: &MainWindow) {
     s.modem.cell_id = Some(148_291_073);
     s.modem.tac = Some(24_810);
     s.modem.apn = Some("3gnet".into());
+    s.modem.qos_5qi = Some(8);
+    s.modem.ambr_dl_kbps = Some(500_000);
+    s.modem.ambr_ul_kbps = Some(100_000);
     s.modem.roaming_enabled = true;
     s.modem.roaming = Some(false);
     s.modem.ipv4 = Some("100.64.12.88".parse().unwrap());

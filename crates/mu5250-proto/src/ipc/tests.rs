@@ -170,6 +170,9 @@ fn snapshot() -> Box<TelemetrySnapshot> {
         modem: ModemTelemetry {
             connected: true,
             apn: Some("cmnet".into()),
+            qos_5qi: Some(8),
+            ambr_dl_kbps: Some(500_000),
+            ambr_ul_kbps: Some(100_000),
             roaming_enabled: true,
             roaming: Some(false),
             primary: Some(CellTelemetry {

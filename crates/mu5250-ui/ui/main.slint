@@ -132,11 +132,15 @@ export component MainWindow inherits Window {
     in property <string> diag-cell-title: "搜网中";
     in property <string> diag-signal-line: "RSRP -- · RSRQ -- · SINR --";
     in property <string> diag-meta-line: "PCI -- · MU5250";
+    in-out property <string> diag-qos-line: "点击查看蜂窝与载波详情";
     in property <string> cell-header: "搜网中";
     in property <string> cell-ca-badge: "";
     in property <string> cell-operator-line: "MU5250 · PLMN --";
     in property <string> cell-sim-line: "SIM1 · 搜网中";
     in property <string> cell-band-detail: "--";
+    in-out property <string> cell-ambr: "--";
+    in-out property <string> cell-qos-key: "5QI / QCI";
+    in-out property <string> cell-qos-val: "--";
     in property <string> cell-pci: "--";
     in property <string> cell-arfcn: "--";
     in property <string> cell-id: "--";
@@ -2410,7 +2414,7 @@ export component MainWindow inherits Window {
                             y: 82px;
                             width: 260px;
                             color: Palette.accent;
-                            text: "点击查看蜂窝与载波详情";
+                            text: root.diag-qos-line;
                         }
                         cell-summary-area := TouchArea {
                             clicked => { root.open-page(7, 6); }
@@ -2587,7 +2591,7 @@ export component MainWindow inherits Window {
                     width: 320px;
                     height: 432px;
                     viewport-width: self.width;
-                    viewport-height: 586px;
+                    viewport-height: 662px;
 
                     // Card 1: RAT / Band / CA Badge / Operator / PLMN
                     SubCard {
@@ -2678,16 +2682,24 @@ export component MainWindow inherits Window {
                         x: 14px;
                         y: 266px;
                         width: 292px;
-                        height: 308px;
+                        height: 384px;
 
                         KvRow { y: 2px; width: 292px; key: "蜂窝频段"; value: root.cell-band-detail; }
-                        KvRow { y: 40px; width: 292px; key: "NR PCI"; value: root.cell-pci; }
-                        KvRow { y: 78px; width: 292px; key: "NR-ARFCN"; value: root.cell-arfcn; }
-                        KvRow { y: 116px; width: 292px; key: "小区 ID"; value: root.cell-id; }
-                        KvRow { y: 154px; width: 292px; key: "TAC"; value: root.cell-tac; }
-                        KvRow { y: 192px; width: 292px; key: "CA 状态"; value: root.cell-ca-detail; }
-                        KvRow { y: 230px; width: 292px; key: "WAN IPv4"; value: root.wan-v4; }
-                        KvRow { y: 268px; width: 292px; key: "WAN IPv6"; show-divider: false; value: root.wan-v6; }
+                        KvRow {
+                            y: 40px;
+                            width: 292px;
+                            key: "签约速率";
+                            value-color: (root.cell-ambr != "" && root.cell-ambr != "--") ? Palette.accent : Palette.white;
+                            value: root.cell-ambr;
+                        }
+                        KvRow { y: 78px; width: 292px; key: root.cell-qos-key; value: root.cell-qos-val; }
+                        KvRow { y: 116px; width: 292px; key: "NR PCI"; value: root.cell-pci; }
+                        KvRow { y: 154px; width: 292px; key: "NR-ARFCN"; value: root.cell-arfcn; }
+                        KvRow { y: 192px; width: 292px; key: "小区 ID"; value: root.cell-id; }
+                        KvRow { y: 230px; width: 292px; key: "TAC"; value: root.cell-tac; }
+                        KvRow { y: 268px; width: 292px; key: "CA 状态"; value: root.cell-ca-detail; }
+                        KvRow { y: 306px; width: 292px; key: "WAN IPv4"; value: root.wan-v4; }
+                        KvRow { y: 344px; width: 292px; key: "WAN IPv6"; show-divider: false; value: root.wan-v6; }
                     }
                 }
             }

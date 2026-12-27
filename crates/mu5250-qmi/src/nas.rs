@@ -11,6 +11,10 @@ use mu5250_proto::{
 };
 use serde::Serialize;
 use std::time::Duration;
+
+mod qos;
+pub use qos::{enable_qos_log, parse_lte_eps_bearer_accept, parse_nr5g_pdu_accept, QosInfo};
+
 pub type Nas = Client<3>;
 pub type Zte = Client<256>;
 pub const DEFAULT_LTE: &[u16] = &[
@@ -713,6 +717,296 @@ pub fn china_operator(mcc: u16, mnc: u16) -> Option<&'static str> {
 }
 #[cfg(test)]
 mod tests {
+    use crate::mock::Mock;
+
+    async fn zlog_reply(io: &mut Mock, cmd: u32, prefix: &[u8], response: TlvBuilder) {
+        let req = io.next().await;
+        assert_eq!(req.msg_id, 0x000d);
+        let mut payload = [0; 1024];
+        payload[..prefix.len()].copy_from_slice(prefix);
+        let expected = TlvBuilder::new()
+            .put(1, cmd.to_le_bytes())
+            .put(2, 1024u32.to_le_bytes())
+            .put(3, payload)
+            .build()
+            .unwrap();
+        assert_eq!(expected.len(), 1041);
+        assert_eq!(req.tlvs, TlvReader::new(&expected).unwrap());
+        io.emit(
+            2,
+            req.txn_id,
+            req.msg_id,
+            response.put(1, cmd.to_le_bytes()),
+        );
+    }
+
+    async fn zlog_data(io: &mut Mock, prefix: &[u8], data: &[u8]) {
+        let mut payload = [0; 1024];
+        payload[..data.len()].copy_from_slice(data);
+        zlog_reply(
+            io,
+            0x13,
+            prefix,
+            TlvBuilder::new()
+                .put(2, (data.len() as u32).to_le_bytes())
+                .put(3, payload)
+                .put(4, [0; 4]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn zlog_enable_uses_vendor_result_and_exact_codes() {
+        let (zte, mut io) = Mock::pair::<256>();
+        let prefix = &[2, 0, 0xb8, 0xe2, 0xb0];
+        let (result, ()) = tokio::join!(
+            zte.enable_qos_log(),
+            zlog_reply(
+                &mut io,
+                0x12,
+                prefix,
+                TlvBuilder::new().put(2, 1024u32.to_le_bytes())
+            )
+        );
+        result.unwrap();
+        let (result, ()) = tokio::join!(
+            zte.enable_qos_log(),
+            zlog_reply(
+                &mut io,
+                0x12,
+                prefix,
+                TlvBuilder::new().put(4, [1, 0, 94, 0])
+            )
+        );
+        assert_eq!(
+            result.unwrap_err().downcast_ref(),
+            Some(&QmiError::NotSupported)
+        );
+        let (result, _) = tokio::join!(zte.enable_qos_log(), io.next());
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+    }
+
+    #[tokio::test]
+    async fn zlog_read_respects_length_status_timeout_and_missing_data() {
+        let (zte, mut io) = Mock::pair::<256>();
+        let prefix = &[0, 0xb8, 2];
+        let (result, ()) = tokio::join!(
+            zte.read_zlog(0xb800, 2),
+            zlog_data(&mut io, prefix, &[1, 2, 3])
+        );
+        assert_eq!(result.unwrap(), Some(vec![1, 2, 3]));
+        let short = TlvBuilder::new()
+            .put(2, u32::MAX.to_le_bytes())
+            .put(3, [6, 7]);
+        let (result, ()) = tokio::join!(
+            zte.read_zlog(0xb800, 2),
+            zlog_reply(&mut io, 0x13, prefix, short.clone())
+        );
+        assert_eq!(result.unwrap(), Some(vec![6, 7]));
+        for reply in [
+            short.put(4, [1, 0, 3, 0]),
+            TlvBuilder::new().put(2, 4u32.to_le_bytes()),
+            TlvBuilder::new().put(2, [0; 4]).put(3, [1]),
+        ] {
+            let (result, ()) = tokio::join!(
+                zte.read_zlog(0xb800, 2),
+                zlog_reply(&mut io, 0x13, prefix, reply)
+            );
+            assert_eq!(result.unwrap(), None);
+        }
+        let (result, _) = tokio::join!(zte.read_zlog(0xb800, 2), io.next());
+        assert_eq!(result.unwrap(), None);
+    }
+
+    fn nr_accept(rates: [u8; 6]) -> Vec<u8> {
+        let mut packet = vec![0; 0x13];
+        packet.extend([0x2e, 1, 1, 0xc2, 0x11]);
+        packet.extend([0, 9, 1, 0, 6, 0x31, 0x31, 1, 1, 255, 1]); // QoS rule
+        packet.push(6);
+        packet.extend(rates);
+        packet
+    }
+
+    fn nr_session(qi: u8, dnn: &[u8]) -> Vec<u8> {
+        let mut packet = nr_accept([6, 1, 244, 6, 0, 100]);
+        packet.extend([0x29, 5, 1, 10, 0, 0, 1, 0x22, 1, 1, 0x81]);
+        packet.extend([0x59, 1, 0x56, 2, 0x16, 0, 1, 0x7b, 0, 1, 0x80]);
+        packet.extend([0x79, 0, 6, 1, 0x20, 0x41, 1, 1, qi]);
+        packet.extend([0x25, dnn.len() as u8]);
+        packet.extend(dnn);
+        packet
+    }
+
+    #[test]
+    fn nr_ambr_units_and_optional_elements() {
+        let packet = nr_session(8, b"\x05CMNET");
+        assert_eq!(
+            parse_nr5g_pdu_accept(&packet),
+            Some(QosInfo {
+                qos_5qi: Some(8),
+                ambr_dl_kbps: Some(500_000),
+                ambr_ul_kbps: Some(100_000),
+                dnn: Some("cmnet".into()),
+            })
+        );
+        for (rates, dl, ul) in [
+            ([7, 0, 250, 11, 0, 2], 1_000_000, 2_000_000),
+            ([1, 1, 1, 5, 0, 1], 257, 256),
+            (
+                [16, 0, 1, 20, 255, 255],
+                1_000_000_000,
+                65_535 * 256_000_000_000,
+            ),
+        ] {
+            let info = parse_nr5g_pdu_accept(&nr_accept(rates)).unwrap();
+            assert_eq!((info.ambr_dl_kbps, info.ambr_ul_kbps), (Some(dl), Some(ul)));
+        }
+        assert_eq!(parse_nr5g_pdu_accept(&nr_accept([0, 0, 1, 21, 0, 5])), None);
+        assert_eq!(parse_nr5g_pdu_accept(&nr_accept([1, 0, 0, 6, 0, 0])), None);
+    }
+
+    #[test]
+    fn nr_flow_skips_other_parameters_and_prefers_non_ims_5qi() {
+        let mut packet = nr_accept([0; 6]);
+        packet.extend([
+            0x79, 0, 18, 1, 0x20, 0x41, 1, 1, 5, 2, 0x40, 0, 3, 0x20, 0x42, 2, 1, 7, 1, 1, 9,
+        ]);
+        packet.extend([0x25, 9, 5, b'C', b'M', b'N', b'E', b'T', 2, b'C', b'N']);
+        let info = parse_nr5g_pdu_accept(&packet).unwrap();
+        assert_eq!(info.qos_5qi, Some(9));
+        assert_eq!(info.dnn.as_deref(), Some("cmnet.cn"));
+    }
+
+    #[test]
+    fn nr_truncation_preserves_mandatory_ambr_and_rejects_invalid_headers() {
+        let mut packet = nr_session(8, b"\x06short");
+        assert_eq!(parse_nr5g_pdu_accept(&packet).unwrap().dnn, None);
+        let mandatory = nr_accept([0; 6]).len();
+        for i in 0..=packet.len() {
+            let info = parse_nr5g_pdu_accept(&packet[..i]);
+            if i < mandatory {
+                assert_eq!(info, None);
+            } else {
+                assert_eq!(info.unwrap().ambr_dl_kbps, Some(500_000));
+            }
+        }
+        packet.truncate(mandatory);
+        packet.extend([0x79, 0, 5, 1, 0x20, 0x41, 1, 255]);
+        assert_eq!(parse_nr5g_pdu_accept(&packet).unwrap().qos_5qi, None);
+        packet[0x16] = 0xc1;
+        assert_eq!(parse_nr5g_pdu_accept(&packet), None);
+        packet[0x16] = 0xc2;
+        packet[0x18..0x1a].fill(255);
+        assert_eq!(parse_nr5g_pdu_accept(&packet), None);
+    }
+
+    fn lte_session(qci: u8, apn: &[u8], rates: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0; 0x10];
+        packet.extend([0x52, 1, 0xc1, 1, qci, apn.len() as u8]);
+        packet.extend(apn);
+        packet.extend([5, 1, 10, 0, 0, 1]); // PDN address
+        packet.extend([
+            0x81, 0xc1, 0xf0, 0x32, 1, 0x58, 2, 0x7b, 0, 1, 0x80, 0x27, 1, 0x80,
+        ]);
+        packet.extend([0x5e, rates.len() as u8]);
+        packet.extend(rates);
+        packet
+    }
+
+    #[test]
+    fn lte_qci_apn_and_combined_ambr() {
+        for (rates, dl, ul) in [
+            (&[63, 65][..], Some(63), Some(72)),
+            (&[128, 254], Some(576), Some(8640)),
+            (&[254, 254, 74, 158], Some(16_000), Some(100_000)),
+            (&[254, 254, 244, 158, 1, 0], Some(500_000), Some(100_000)),
+            (&[1, 0, 255, 254, 2, 255], Some(512_000), Some(256_000)),
+            (&[1, 255, 255, 0], None, None),
+        ] {
+            let packet = lte_session(9, b"\x05CMNET", rates);
+            assert_eq!(
+                parse_lte_eps_bearer_accept(&packet),
+                Some(QosInfo {
+                    qos_5qi: Some(9),
+                    ambr_dl_kbps: dl,
+                    ambr_ul_kbps: ul,
+                    dnn: Some("cmnet".into()),
+                })
+            );
+        }
+        assert_eq!(
+            parse_lte_eps_bearer_accept(&lte_session(0, b"\x03ims", &[0, 0])),
+            None
+        );
+    }
+
+    #[test]
+    fn lte_truncation_and_wrong_message_type() {
+        let mut packet = lte_session(9, b"\x05cmnet", &[1, 2]);
+        for i in 0..packet.len() {
+            if let Some(info) = parse_lte_eps_bearer_accept(&packet[..i]) {
+                assert_eq!(info.qos_5qi, Some(9));
+                assert_eq!(info.ambr_dl_kbps, None);
+            }
+        }
+        packet[0x12] = 0xc2;
+        assert_eq!(parse_lte_eps_bearer_accept(&packet), None);
+        packet[0x12] = 0xc1;
+        packet[0x13] = 255;
+        assert_eq!(parse_lte_eps_bearer_accept(&packet), None);
+    }
+
+    #[tokio::test]
+    async fn qos_filters_voice_and_uses_second_nr_session() {
+        let (zte, mut io) = Mock::pair::<256>();
+        let (result, ()) = tokio::join!(zte.qos_info(Some(Rat::NrSa)), async {
+            zlog_data(&mut io, &[0, 0xb8, 1], &nr_session(5, b"\x03IMS\x02cn")).await;
+            zlog_data(&mut io, &[0, 0xb8, 2], &nr_session(8, b"\x05cmnet")).await;
+        });
+        let info = result.unwrap().unwrap();
+        assert_eq!(info.qos_5qi, Some(8));
+        assert_eq!(info.dnn.as_deref(), Some("cmnet"));
+        let (result, ()) = tokio::join!(zte.qos_info(Some(Rat::NrSa)), async {
+            zlog_data(&mut io, &[0, 0xb8, 1], &nr_session(5, &[])).await;
+            zlog_data(&mut io, &[0, 0xb8, 2], &nr_session(9, b"\x03sos")).await;
+        });
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn qos_prefers_larger_nr_downlink_and_falls_back_to_lte_on_nsa() {
+        let (zte, mut io) = Mock::pair::<256>();
+        let (result, ()) = tokio::join!(zte.qos_info(None), async {
+            zlog_data(&mut io, &[0, 0xb8, 1], &nr_session(8, b"\x05cmnet")).await;
+            zlog_data(&mut io, &[0, 0xb8, 2], &nr_accept([11, 0, 1, 6, 0, 100])).await;
+        });
+        assert_eq!(result.unwrap().unwrap().ambr_dl_kbps, Some(1_000_000));
+        for rat in [Some(Rat::NrNsa), None] {
+            let (result, ()) = tokio::join!(zte.qos_info(rat), async {
+                zlog_data(&mut io, &[0, 0xb8, 1], &[]).await;
+                zlog_data(&mut io, &[0, 0xb8, 2], &[]).await;
+                zlog_data(
+                    &mut io,
+                    &[0xe2, 0xb0, 5],
+                    &lte_session(9, b"\x05cmnet", &[254, 254, 244, 158, 1, 0]),
+                )
+                .await;
+            });
+            let info = result.unwrap().unwrap();
+            assert_eq!(info.qos_5qi, Some(9));
+            assert_eq!(info.ambr_dl_kbps, Some(500_000));
+        }
+        let (result, ()) = tokio::join!(zte.qos_info(Some(Rat::Lte)), async {
+            zlog_data(
+                &mut io,
+                &[0xe2, 0xb0, 5],
+                &lte_session(5, b"\x03ims", &[1, 2]),
+            )
+            .await;
+        });
+        assert_eq!(result.unwrap(), None);
+    }
+
     #[tokio::test]
     async fn optional_nr_service_handles_vendor_length_missing_payload_and_timeout() {
         let (zte, mut io) = crate::mock::Mock::pair::<256>();

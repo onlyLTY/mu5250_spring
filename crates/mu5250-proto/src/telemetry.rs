@@ -46,6 +46,15 @@ pub struct ModemTelemetry {
     /// 已配置的 APN，None 表示由基带自动选择。
     #[serde(default)]
     pub apn: Option<String>,
+    /// 运营商下发的 5G 5QI 或 LTE QCI（如 8 / 9），未获取到时为 None。
+    #[serde(default)]
+    pub qos_5qi: Option<u8>,
+    /// 运营商下发的签约下行峰值速率（5G Session-AMBR / LTE APN-AMBR，单位 kbps）。
+    #[serde(default)]
+    pub ambr_dl_kbps: Option<u64>,
+    /// 运营商下发的签约上行峰值速率（5G Session-AMBR / LTE APN-AMBR，单位 kbps）。
+    #[serde(default)]
+    pub ambr_ul_kbps: Option<u64>,
     /// 允许在漫游网络上使用蜂窝数据。
     #[serde(default)]
     pub roaming_enabled: bool,

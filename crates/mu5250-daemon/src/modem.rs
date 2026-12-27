@@ -9,7 +9,7 @@ use mu5250_qmi::{
     codec::Frame,
     dms::Dms,
     euicc::{Es9Client, EuiccManager, TrustProfile},
-    nas::{self, CellLocation, NrCa, Registration},
+    nas::{self, CellLocation, NrCa, QosInfo, Registration},
     uim::Uim,
     wds::{DialOptions, PacketStatus, Settings, WdsDialer},
     wms::{assemble, pdu, Incoming, Part, SmsRecord, Wms},
@@ -33,6 +33,9 @@ impl Link {
         let (ep, rx, tx) = ipa::init_rmnet()?;
         let mut dialer = WdsDialer::connect(ep, rx, tx).await?;
         let subscription = active().await.ok();
+        if let Err(e) = nas::enable_qos_log().await {
+            tracing::debug!("开启基带 QoS 日志缓存失败，{e:#}");
+        }
         let settings = dialer
             .dial(&DialOptions {
                 apn: c.apn.clone(),
@@ -555,21 +558,20 @@ pub async fn observe_cards(app: App) {
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
-fn merge_radio(
-    modem: &mut ModemTelemetry,
-    reg: Option<Registration>,
+fn merge_cells(
+    reg: Option<&Registration>,
     mut cells: Vec<CellTelemetry>,
     signals: Vec<CellTelemetry>,
-    location: CellLocation,
+    location: &CellLocation,
     ca: Option<NrCa>,
-) {
+) -> Vec<CellTelemetry> {
     let is_nr = |rat| matches!(rat, Some(Rat::NrSa | Rat::NrNsa));
     let nr = if cells
         .iter()
         .chain(&signals)
         .any(|c| matches!(c.rat, Some(Rat::Lte | Rat::NrNsa)))
         || matches!(location.rat, Some(Rat::Lte | Rat::NrNsa))
-        || reg.as_ref().is_some_and(|r| r.rat == Some(Rat::NrNsa))
+        || reg.is_some_and(|r| r.rat == Some(Rat::NrNsa))
     {
         Some(Rat::NrNsa)
     } else {
@@ -637,6 +639,16 @@ fn merge_radio(
             );
         }
     }
+    cells
+}
+
+fn merge_radio(
+    modem: &mut ModemTelemetry,
+    reg: Option<Registration>,
+    cells: Vec<CellTelemetry>,
+    location: CellLocation,
+    qos: Result<Option<QosInfo>>,
+) {
     if let Some(r) = &reg {
         modem.roaming = r.roaming;
     }
@@ -654,9 +666,40 @@ fn merge_radio(
     let mut cells = cells.into_iter();
     modem.primary = cells.next();
     modem.ca = cells.collect();
+    // 有效的空回复会清掉旧制式的值。传输失败时只在仍联网时保留上一帧。
+    let info = match qos {
+        _ if modem.primary.is_none() && !modem.connected => None,
+        Ok(info) => info,
+        Err(_) if modem.connected => return,
+        Err(_) => None,
+    }
+    .unwrap_or_default();
+    modem.qos_5qi = info.qos_5qi;
+    modem.ambr_dl_kbps = info.ambr_dl_kbps;
+    modem.ambr_ul_kbps = info.ambr_ul_kbps;
+}
+
+async fn sample_nr_ca(
+    zte: &mut Option<nas::Zte>,
+    takeover: bool,
+    connect: impl std::future::Future<Output = Result<nas::Zte>>,
+) -> Result<Option<NrCa>> {
+    let client = if let Some(client) = zte {
+        client
+    } else {
+        let client = tokio::time::timeout(Duration::from_millis(300), connect).await??;
+        if takeover {
+            if let Err(e) = client.enable_qos_log().await {
+                tracing::debug!("开启基带 QoS 日志缓存失败，{e:#}");
+            }
+        }
+        zte.insert(client)
+    };
+    client.nr_ca().await
 }
 
 pub async fn observe_signal(app: App) {
+    let mut zte = None;
     loop {
         if let Ok(nas) = Nas::connect().await {
             let mut indications = nas.subscribe();
@@ -666,8 +709,11 @@ pub async fn observe_signal(app: App) {
                     nas.signal_info(),
                     nas.carriers(),
                     nas.cell_location(),
-                    nas::nr_ca()
+                    sample_nr_ca(&mut zte, app.takeover(), nas::Zte::connect())
                 );
+                if ca.is_err() {
+                    zte = None;
+                }
                 if reg.is_err() && signals.is_err() && carriers.is_err() {
                     break;
                 }
@@ -678,15 +724,28 @@ pub async fn observe_signal(app: App) {
                         }
                     }
                 }
+                let reg = reg.ok();
+                let location = location.unwrap_or_default();
+                let cells = merge_cells(
+                    reg.as_ref(),
+                    carriers.unwrap_or_default(),
+                    signals.unwrap_or_default(),
+                    &location,
+                    ca.ok().flatten(),
+                );
+                let rat = cells
+                    .first()
+                    .and_then(|cell| cell.rat)
+                    .or_else(|| reg.as_ref()?.rat);
+                let qos = match &zte {
+                    Some(client) => client.qos_info(rat).await,
+                    None => Err(anyhow::anyhow!("ZTE 服务不可用")),
+                };
+                if qos.is_err() {
+                    zte = None;
+                }
                 app.snapshot.send_modify(|s| {
-                    merge_radio(
-                        &mut s.modem,
-                        reg.ok(),
-                        carriers.unwrap_or_default(),
-                        signals.unwrap_or_default(),
-                        location.unwrap_or_default(),
-                        ca.ok().flatten(),
-                    );
+                    merge_radio(&mut s.modem, reg, cells, location, qos);
                 });
                 if let Ok(Err(_)) =
                     tokio::time::timeout(Duration::from_secs(3), indications.recv()).await
@@ -869,6 +928,106 @@ mod tests {
         assert_eq!(id.wifi_mac.as_deref(), Some("02:aa:bb:cc:dd:ee"));
     }
 
+    #[tokio::test]
+    async fn zte_sampling_reuses_connection_and_enables_logs_once_only_in_takeover() {
+        use mu5250_qmi::{codec::TlvBuilder, mock::Mock};
+
+        for takeover in [false, true] {
+            let (client, mut io) = Mock::pair::<256>();
+            let mut zte = None;
+            tokio::join!(
+                async {
+                    sample_nr_ca(&mut zte, takeover, async { Ok(client) })
+                        .await
+                        .unwrap();
+                    sample_nr_ca(&mut zte, takeover, async { panic!("重复连接 ZTE") })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        zte.as_ref()
+                            .unwrap()
+                            .qos_info(Some(Rat::Lte))
+                            .await
+                            .unwrap(),
+                        None
+                    );
+                },
+                async {
+                    if takeover {
+                        let req = io.reply(0x000d, TlvBuilder::new()).await;
+                        assert_eq!(req.tlvs.u32(1).unwrap(), 0x12);
+                    }
+                    for _ in 0..2 {
+                        io.reply(0x000b, TlvBuilder::new()).await;
+                    }
+                    let req = io.reply(0x000d, TlvBuilder::new()).await;
+                    assert_eq!(req.tlvs.u32(1).unwrap(), 0x13);
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn qos_updates_atomically_and_clears_stale_sessions() {
+        let sample = |modem: &mut ModemTelemetry, rat: Option<Rat>, qos| {
+            let cells = rat
+                .into_iter()
+                .map(|rat| CellTelemetry {
+                    rat: Some(rat),
+                    ..Default::default()
+                })
+                .collect();
+            merge_radio(modem, None, cells, CellLocation::default(), qos);
+        };
+        let data = || {
+            Ok(Some(QosInfo {
+                qos_5qi: Some(8),
+                ambr_dl_kbps: Some(500_000),
+                ambr_ul_kbps: Some(100_000),
+                dnn: Some("cmnet".into()),
+            }))
+        };
+        let values = |m: &ModemTelemetry| (m.qos_5qi, m.ambr_dl_kbps, m.ambr_ul_kbps);
+        let mut modem = ModemTelemetry {
+            connected: true,
+            ..Default::default()
+        };
+        sample(&mut modem, Some(Rat::NrSa), data());
+        assert_eq!(values(&modem), (Some(8), Some(500_000), Some(100_000)));
+        sample(
+            &mut modem,
+            Some(Rat::NrSa),
+            Err(anyhow::anyhow!("QRTR 已断开")),
+        );
+        assert_eq!(values(&modem), (Some(8), Some(500_000), Some(100_000)));
+        sample(&mut modem, Some(Rat::Lte), Ok(None));
+        assert_eq!(values(&modem), (None, None, None));
+
+        sample(&mut modem, Some(Rat::NrNsa), data());
+        modem.connected = false;
+        sample(&mut modem, None, data());
+        assert_eq!(values(&modem), (None, None, None));
+        sample(&mut modem, Some(Rat::Lte), data());
+        sample(
+            &mut modem,
+            Some(Rat::Lte),
+            Err(anyhow::anyhow!("QRTR 已断开")),
+        );
+        assert_eq!(values(&modem), (None, None, None));
+    }
+
+    #[test]
+    fn modem_deserializes_snapshots_before_qos() {
+        let modem: ModemTelemetry =
+            serde_json::from_str(r#"{"connected":true,"ca":[],"apn":"cmnet"}"#).unwrap();
+        assert!(modem.connected);
+        assert_eq!(modem.apn.as_deref(), Some("cmnet"));
+        assert_eq!(
+            (modem.qos_5qi, modem.ambr_dl_kbps, modem.ambr_ul_kbps),
+            (None, None, None)
+        );
+    }
+
     #[test]
     fn nsa_keeps_lte_ca_and_merges_matching_nr_scell() {
         let mut m = ModemTelemetry::default();
@@ -916,14 +1075,14 @@ mod tests {
             rsrp_dbm_x10: Some(-821),
             ..Default::default()
         };
-        merge_radio(
-            &mut m,
-            Some(registration()),
+        let cells = merge_cells(
+            Some(&registration()),
             carriers,
             vec![signal],
-            location,
+            &location,
             Some(ca),
         );
+        merge_radio(&mut m, Some(registration()), cells, location, Ok(None));
         let primary = m.primary.as_ref().unwrap();
         assert_eq!(primary.pci, Some(989));
         assert_eq!(primary.rssi_dbm_x10, Some(-752));
@@ -939,9 +1098,8 @@ mod tests {
             &mut m,
             Some(registration()),
             vec![cell(Rat::Lte, 123)],
-            vec![],
             CellLocation::default(),
-            None,
+            Ok(None),
         );
         assert_eq!(m.cell_id, Some(10));
         assert_eq!(m.tac, Some(20));

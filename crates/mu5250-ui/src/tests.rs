@@ -257,6 +257,19 @@ fn all_main_screens_subpages_and_special_screens_render_cleanly() {
         );
     }
 
+    // Subpage 7 scrolled to bottom: verify extended QoS/AMBR table & WAN IPv4/IPv6 render cleanly
+    screen.ui.set_subpage(7);
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    for _ in 0..2 {
+        drag(&mut screen, (160, 420), (160, 120), 10);
+    }
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    export_frame_if_requested(&screen.frame, "sub7_cellular_bottom");
+    assert!(
+        ink(&screen.frame, (24, 390, 260, 76)) > 40,
+        "missing WAN IPv4/IPv6 rows at bottom of subpage 7"
+    );
+
     // Dynamic Chinese SMS text in full reader modal
     screen.ui.set_subpage(8);
     screen.ui.set_has_esim(false);
@@ -2295,4 +2308,133 @@ fn battery_charging_deadband_prevents_flicker_in_bypass_steady_state() {
     assert_eq!(ui.get_battery_pill(), "96");
     assert_eq!(ui.get_charging(), "电池供电");
     assert_eq!(ui.get_power_status_detail(), "80%旁路 · 电池供电");
+}
+
+#[test]
+fn cellular_qos_and_ambr_formatting_across_5g_lte_partial_and_missing() {
+    assert_eq!(model::format_ambr_single(512), "512K");
+    assert_eq!(model::format_ambr_single(999), "999K");
+    assert_eq!(model::format_ambr_single(1_000), "1M");
+    assert_eq!(model::format_ambr_single(12_500), "12.5M");
+    assert_eq!(model::format_ambr_single(100_000), "100M");
+    assert_eq!(model::format_ambr_single(500_000), "500M");
+    assert_eq!(model::format_ambr_single(1_000_000), "1000M");
+    assert_eq!(model::format_ambr_single(10_000_000), "10G");
+    assert_eq!(model::format_ambr_single(12_500_000), "12.5G");
+
+    assert_eq!(
+        model::format_ambr(Some(500_000), Some(100_000)),
+        "下 500M / 上 100M"
+    );
+    assert_eq!(
+        model::format_ambr(Some(1_000_000), Some(12_500)),
+        "下 1000M / 上 12.5M"
+    );
+    assert_eq!(
+        model::format_ambr(Some(10_000_000), Some(512)),
+        "下 10G / 上 512K"
+    );
+    assert_eq!(model::format_ambr(Some(500_000), None), "下 500M");
+    assert_eq!(model::format_ambr(None, Some(100_000)), "上 100M");
+    assert_eq!(model::format_ambr(None, None), "--");
+
+    let screen = Screen::new().unwrap();
+    let ui = &screen.ui;
+    ui.set_online(true);
+
+    // Sample preview carries realistic 5QI & AMBR values
+    model::sample(ui);
+    assert_eq!(ui.get_cell_ambr(), "下 500M / 上 100M");
+    assert_eq!(ui.get_cell_qos_key(), "5QI");
+    assert_eq!(ui.get_cell_qos_val(), "8");
+    assert_eq!(ui.get_diag_meta_line(), "PCI 282 · 中国联通 · 5QI 8");
+    assert_eq!(ui.get_diag_qos_line(), "签约 下 500M / 上 100M · v4/v6");
+
+    // 5G NR SA with 5QI 8 & dual-stack AMBR
+    let mut snap = TelemetrySnapshot::default();
+    snap.modem.connected = true;
+    snap.modem.carrier = Some("中国联通".into());
+    snap.modem.ipv4 = Some("100.64.2.5".parse().unwrap());
+    snap.modem.ipv6 = Some("2408::1".parse().unwrap());
+    snap.modem.qos_5qi = Some(8);
+    snap.modem.ambr_dl_kbps = Some(500_000);
+    snap.modem.ambr_ul_kbps = Some(100_000);
+    snap.modem.primary = Some(CellTelemetry {
+        rat: Some(Rat::NrSa),
+        band: Some(78),
+        bandwidth_khz: Some(100_000),
+        pci: Some(713),
+        ..Default::default()
+    });
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_ambr(), "下 500M / 上 100M");
+    assert_eq!(ui.get_cell_qos_key(), "5QI");
+    assert_eq!(ui.get_cell_qos_val(), "8");
+    assert_eq!(ui.get_diag_meta_line(), "PCI 713 · 中国联通 · 5QI 8");
+    assert_eq!(ui.get_diag_qos_line(), "签约 下 500M / 上 100M · v4/v6");
+
+    // Gigabit / 10G / K / fractional M formatting in live telemetry
+    snap.modem.ambr_dl_kbps = Some(1_000_000);
+    snap.modem.ambr_ul_kbps = Some(12_500);
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_ambr(), "下 1000M / 上 12.5M");
+    assert_eq!(ui.get_diag_qos_line(), "签约 下 1000M / 上 12.5M · v4/v6");
+
+    snap.modem.ambr_dl_kbps = Some(10_000_000);
+    snap.modem.ambr_ul_kbps = Some(512);
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_ambr(), "下 10G / 上 512K");
+
+    // 5G NR NSA uses 5QI key
+    snap.modem.primary.as_mut().unwrap().rat = Some(Rat::NrNsa);
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_qos_key(), "5QI");
+
+    // LTE uses QCI key and tag
+    snap.modem.primary.as_mut().unwrap().rat = Some(Rat::Lte);
+    snap.modem.qos_5qi = Some(9);
+    snap.modem.ipv6 = None;
+    snap.modem.ambr_dl_kbps = Some(150_000);
+    snap.modem.ambr_ul_kbps = Some(50_000);
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_qos_key(), "QCI");
+    assert_eq!(ui.get_cell_qos_val(), "9");
+    assert_eq!(ui.get_cell_ambr(), "下 150M / 上 50M");
+    assert_eq!(ui.get_diag_meta_line(), "PCI 713 · 中国联通 · QCI 9");
+    assert_eq!(ui.get_diag_qos_line(), "签约 下 150M / 上 50M · v4");
+
+    // One-sided AMBR (DL only / UL only)
+    snap.modem.ambr_dl_kbps = Some(500_000);
+    snap.modem.ambr_ul_kbps = None;
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_ambr(), "下 500M");
+    assert_eq!(ui.get_diag_qos_line(), "签约 下 500M · v4");
+
+    snap.modem.ambr_dl_kbps = None;
+    snap.modem.ambr_ul_kbps = Some(100_000);
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_ambr(), "上 100M");
+    assert_eq!(ui.get_diag_qos_line(), "签约 上 100M · v4");
+
+    // AMBR present but qos_5qi missing
+    snap.modem.qos_5qi = None;
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_qos_val(), "--");
+    assert_eq!(ui.get_diag_meta_line(), "PCI 713 · 中国联通");
+
+    // Both AMBR missing -> honest "--" and fallback hint
+    snap.modem.ambr_dl_kbps = None;
+    snap.modem.ambr_ul_kbps = None;
+    model::telemetry(ui, &snap);
+    assert_eq!(ui.get_cell_ambr(), "--");
+    assert_eq!(ui.get_diag_qos_line(), "点击查看蜂窝与载波详情");
+    assert_eq!(ui.get_diag_meta_line(), "PCI 713 · 中国联通 · v4");
+
+    // Completely empty snapshot
+    model::telemetry(ui, &TelemetrySnapshot::default());
+    assert_eq!(ui.get_cell_ambr(), "--");
+    assert_eq!(ui.get_cell_qos_key(), "5QI / QCI");
+    assert_eq!(ui.get_cell_qos_val(), "--");
+    assert_eq!(ui.get_diag_meta_line(), "PCI -- · MU5250");
+    assert_eq!(ui.get_diag_qos_line(), "点击查看蜂窝与载波详情");
 }
