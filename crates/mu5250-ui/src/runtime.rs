@@ -1,7 +1,7 @@
 //! One poll loop for evdev, signals, IPC and the next frame or sleep deadline.
 use crate::{
     controller::Controller,
-    drm::{DisplayBackend, DrmDisplay},
+    drm::{DisplayBackend, DrmDisplay, PipelinedDisplay},
     input::{boottime, Devices, Input, Press},
     ipc_client::{Client, Update},
     model,
@@ -23,10 +23,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+// 从绘制起点计时，提交较快时留出时间收集触控事件。队列满时由后台
+// DIRTYFB 的 TE 节拍提供背压，超过 12 ms 就直接进入下一轮。
+const FRAME_FLOOR: Duration = Duration::from_millis(12);
 const STAGE: &str = "/tmp/.mu5250-boot-stage";
 const POWER_ON: &str = "/tmp/.mu5250-charger-poweron";
 const BATTERY: &str = "/sys/class/power_supply/battery";
+
+fn next_frame_schedule(
+    tick: Instant,
+    now: Instant,
+    presented: bool,
+    animating: bool,
+) -> (Instant, Option<Duration>) {
+    let next_frame = if presented { tick + FRAME_FLOOR } else { tick };
+    let wakeup = animating.then(|| next_frame.saturating_duration_since(now));
+    (next_frame, wakeup)
+}
 
 fn boot_timer(clock: libc::clockid_t) -> io::Result<File> {
     // SAFETY: timerfd_create creates an owned file descriptor on success.
@@ -98,7 +111,7 @@ fn signal(file: &mut File) -> io::Result<Option<i32>> {
 
 fn splash(
     mut screen: Screen,
-    mut display: DrmDisplay,
+    mut display: impl DisplayBackend,
     mut hardware: Hardware,
     mut signals: File,
 ) -> Result<()> {
@@ -136,12 +149,13 @@ fn splash(
             return Ok(display.drop_master()?);
         }
         if first {
+            display.sync()?;
             hardware.brightness(ScreenConfig::default().brightness_percent)?;
             first = false;
         }
         wait_readable(
             &[signals.as_raw_fd()],
-            Some(FRAME.saturating_sub(now.elapsed())),
+            Some(FRAME_FLOOR.saturating_sub(now.elapsed())),
         )?;
     }
 }
@@ -149,7 +163,7 @@ fn splash(
 pub fn run(opts: Options) -> Result<()> {
     let mut signals = signals()?;
     let mut screen = Screen::new()?;
-    let mut display = DrmDisplay::open()?;
+    let mut display = PipelinedDisplay::new(DrmDisplay::open()?)?;
     let mut hardware = Hardware::new(Path::new("/sys"));
     if opts.mode == Mode::Bootsplash {
         return splash(screen, display, hardware, signals);
@@ -291,11 +305,20 @@ pub fn run(opts: Options) -> Result<()> {
                 }
                 let clips = screen.draw(restore);
                 display.present(&screen.frame, &clips)?;
+                if restore {
+                    display.sync()?;
+                }
                 hardware.brightness(screen.ui.get_brightness() as u8)?;
                 restore = false;
-                next_frame = tick + FRAME;
-                if charger || screen.window.has_active_animations() {
-                    schedule(next_frame.saturating_duration_since(Instant::now()));
+                let (deadline, wakeup) = next_frame_schedule(
+                    tick,
+                    Instant::now(),
+                    !clips.is_empty(),
+                    charger || screen.window.has_active_animations(),
+                );
+                next_frame = deadline;
+                if let Some(delay) = wakeup {
+                    schedule(delay);
                 }
             } else {
                 schedule(next_frame - tick);
@@ -329,5 +352,44 @@ mod tests {
         assert_eq!(u64::from_ne_bytes(value), 1);
         arm(&timer, None).unwrap();
         assert!(!wait_readable(&fds, Some(Duration::ZERO)).unwrap()[0]);
+    }
+
+    #[test]
+    fn te_synced_present_schedules_zero_delay_without_phase_drift() {
+        let tick = Instant::now();
+        for present_cost in [Duration::from_micros(16_515), Duration::from_micros(13_500)] {
+            let (next_frame, wakeup) = next_frame_schedule(tick, tick + present_cost, true, true);
+            assert_eq!(next_frame, tick + FRAME_FLOOR);
+            assert_eq!(wakeup, Some(Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn nonblocking_present_keeps_frame_floor_to_avoid_busy_loop() {
+        let tick = Instant::now();
+        let (next_frame, wakeup) = next_frame_schedule(tick, tick, true, true);
+        assert_eq!(next_frame, tick + FRAME_FLOOR);
+        assert_eq!(wakeup, Some(FRAME_FLOOR));
+
+        let (next_frame, wakeup) =
+            next_frame_schedule(tick, tick + Duration::from_millis(4), true, true);
+        assert_eq!(next_frame, tick + FRAME_FLOOR);
+        assert_eq!(wakeup, Some(FRAME_FLOOR - Duration::from_millis(4)));
+
+        let (next_frame, wakeup) = next_frame_schedule(tick, tick, true, false);
+        assert_eq!(next_frame, tick + FRAME_FLOOR);
+        assert_eq!(wakeup, None);
+    }
+
+    #[test]
+    fn empty_clips_do_not_delay_subsequent_touch_redraw() {
+        let tick = Instant::now();
+        let (next_frame, wakeup) =
+            next_frame_schedule(tick, tick + Duration::from_micros(200), false, false);
+        assert_eq!(next_frame, tick);
+        assert_eq!(wakeup, None);
+
+        let touch_tick = tick + Duration::from_millis(1);
+        assert!(touch_tick >= next_frame);
     }
 }

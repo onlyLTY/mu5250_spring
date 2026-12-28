@@ -2438,3 +2438,225 @@ fn cellular_qos_and_ambr_formatting_across_5g_lte_partial_and_missing() {
     assert_eq!(ui.get_diag_meta_line(), "PCI -- · MU5250");
     assert_eq!(ui.get_diag_qos_line(), "点击查看蜂窝与载波详情");
 }
+
+fn flick_two_packet(screen: &mut Screen, from: (i32, i32), to: (i32, i32)) -> bool {
+    screen.draw(false);
+    let button = PointerEventButton::Left;
+    screen.dispatch_pointer(WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(from.0 as f32, from.1 as f32),
+        button,
+    });
+    let swiped = screen.dispatch_pointer(WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(to.0 as f32, to.1 as f32),
+        button,
+    });
+    screen.draw(false);
+    swiped
+}
+
+#[test]
+fn gesture_axis_lock_prevents_accidental_clicks_across_main_tabs_and_subpages() {
+    let mut screen = Screen::new().unwrap();
+    model::sample(&screen.ui);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    // 1. Short horizontal swipes (18px / 30px, below 36px threshold) on Tab 0, Tab 1, Tab 2
+    // must NOT trigger any Action or open any subpage.
+    screen.page(0);
+    screen.draw(true);
+    for (from, to) in [
+        ((160, 230), (142, 230)), // Tab 0 status banner, -18px
+        ((160, 230), (130, 230)), // Tab 0 status banner, -30px
+        ((80, 320), (98, 320)),   // Tab 0 left Bento tile, +18px
+        ((80, 320), (50, 320)),   // Tab 0 left Bento tile, -30px
+        ((236, 320), (206, 320)), // Tab 0 right Bento tile, -30px
+    ] {
+        drag(&mut screen, from, to, 4);
+        assert_eq!(screen.ui.get_tab(), 0);
+        assert_eq!(screen.ui.get_subpage(), 0);
+        assert!(
+            emitted.borrow().is_empty(),
+            "Tab 0 short horizontal drag {from:?}->{to:?} triggered {:?}",
+            *emitted.borrow()
+        );
+    }
+
+    screen.page(1);
+    screen.draw(true);
+    for (from, to) in [
+        ((80, 114), (98, 114)),   // Tab 1 Wi-Fi tile, +18px
+        ((90, 114), (60, 114)),   // Tab 1 Wi-Fi tile, -30px
+        ((230, 114), (200, 114)), // Tab 1 diagnostic tile, -30px
+    ] {
+        drag(&mut screen, from, to, 4);
+        assert_eq!(screen.ui.get_tab(), 1);
+        assert_eq!(screen.ui.get_subpage(), 0);
+        assert!(
+            emitted.borrow().is_empty(),
+            "Tab 1 short horizontal drag {from:?}->{to:?} triggered {:?}",
+            *emitted.borrow()
+        );
+    }
+
+    screen.page(2);
+    screen.draw(true);
+    for (from, to) in [
+        ((160, 118), (178, 118)), // Tab 2 SMS NavRow, +18px
+        ((160, 118), (130, 118)), // Tab 2 SMS NavRow, -30px
+        ((160, 262), (190, 262)), // Tab 2 Wi-Fi NavRow, +30px
+    ] {
+        drag(&mut screen, from, to, 4);
+        assert_eq!(screen.ui.get_tab(), 2);
+        assert_eq!(screen.ui.get_subpage(), 0);
+        assert!(
+            emitted.borrow().is_empty(),
+            "Tab 2 short horizontal drag {from:?}->{to:?} triggered {:?}",
+            *emitted.borrow()
+        );
+    }
+
+    // 2. Boundary-direction swipes (right on Tab 0: 20px / 60px; left on Tab 2: 20px / 60px)
+    // must NOT misclick underlying cards.
+    screen.page(0);
+    screen.draw(true);
+    for (from, to) in [((100, 230), (120, 230)), ((100, 230), (160, 230))] {
+        drag(&mut screen, from, to, 4);
+        assert_eq!(screen.ui.get_tab(), 0);
+        assert_eq!(screen.ui.get_subpage(), 0);
+        assert!(emitted.borrow().is_empty());
+    }
+
+    screen.page(2);
+    screen.draw(true);
+    for (from, to) in [((200, 118), (180, 118)), ((200, 118), (140, 118))] {
+        drag(&mut screen, from, to, 4);
+        assert_eq!(screen.ui.get_tab(), 2);
+        assert_eq!(screen.ui.get_subpage(), 0);
+        assert!(emitted.borrow().is_empty());
+    }
+
+    // 3. Slightly diagonal horizontal swipe (dx = -44, dy = 24) switches tabs cleanly
+    // without clicking the status banner beneath.
+    screen.page(0);
+    screen.draw(true);
+    drag(&mut screen, (200, 224), (156, 248), 5);
+    assert_eq!(screen.ui.get_tab(), 1);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    // 4. Ultra-fast 2-packet flicks (PointerPressed -> PointerReleased without PointerMoved):
+    // 22px offset cancels click without switching; 50px offset switches tab without clicking.
+    screen.page(0);
+    screen.draw(true);
+    assert!(!flick_two_packet(&mut screen, (160, 230), (138, 230)));
+    assert_eq!(screen.ui.get_tab(), 0);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    assert!(flick_two_packet(&mut screen, (180, 230), (130, 230)));
+    assert_eq!(screen.ui.get_tab(), 1);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    // 5. Subpage horizontal gestures:
+    // - Non-edge horizontal drag over clickable card/switch neither pops back nor clicks;
+    // - Left-edge short swipe (20px) over left-edge card/back button neither pops back nor clicks;
+    // - Left-edge long swipe (48px) cleanly pops back.
+    screen.ui.set_subpage(6);
+    screen.ui.set_subpage_prev(0);
+    screen.draw(true);
+    drag(&mut screen, (80, 180), (200, 180), 5); // over cellular summary card (opens subpage 7)
+    assert_eq!(screen.ui.get_subpage(), 6);
+    assert!(emitted.borrow().is_empty());
+
+    drag(&mut screen, (18, 180), (38, 180), 4); // left-edge 20px short swipe on card
+    assert_eq!(screen.ui.get_subpage(), 6);
+    assert!(emitted.borrow().is_empty());
+
+    drag(&mut screen, (14, 24), (34, 24), 4); // left-edge 20px short swipe on "< 返回"
+    assert_eq!(screen.ui.get_subpage(), 6);
+    assert!(emitted.borrow().is_empty());
+
+    drag(&mut screen, (18, 180), (66, 180), 5); // left-edge 48px swipe -> back
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert_eq!(*emitted.borrow(), vec![(Action::Back, 6)]);
+    emitted.borrow_mut().clear();
+
+    // Non-edge horizontal drag over ToggleSwitch on Subpage 2 must not toggle it or go back.
+    screen.ui.set_subpage(2);
+    screen.ui.set_subpage_prev(0);
+    screen.draw(true);
+    drag(&mut screen, (266, 308), (180, 308), 5);
+    assert_eq!(screen.ui.get_subpage(), 2);
+    assert!(emitted.borrow().is_empty());
+
+    // 2-packet left-edge flick on Subpage 6 pops back without clicking underlying card.
+    screen.ui.set_subpage(6);
+    screen.ui.set_subpage_prev(0);
+    screen.draw(true);
+    assert!(flick_two_packet(&mut screen, (16, 180), (66, 180)));
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert_eq!(*emitted.borrow(), vec![(Action::Back, 6)]);
+    emitted.borrow_mut().clear();
+
+    // 6. Normal taps with slight finger jitter (<= 8px) still open subpages cleanly.
+    screen.page(0);
+    screen.draw(true);
+    drag(&mut screen, (160, 230), (166, 235), 2); // dx = +6, dy = +5
+    assert_eq!(screen.ui.get_subpage(), 6);
+    assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 6)]);
+    emitted.borrow_mut().clear();
+
+    screen.page(1);
+    screen.draw(true);
+    drag(&mut screen, (80, 114), (87, 110), 2); // dx = +7, dy = -4
+    assert_eq!(screen.ui.get_subpage(), 5);
+    assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 5)]);
+    emitted.borrow_mut().clear();
+
+    // 7. Vertical scrolling in Tab 2 and Subpage 2 Flickables still works smoothly without
+    // accidentally switching tabs or emitting actions.
+    screen.page(2);
+    screen.draw(true);
+    let tab2_before = screen.frame.clone();
+    drag(&mut screen, (160, 380), (160, 120), 8);
+    screen.draw(true);
+    assert_eq!(screen.ui.get_tab(), 2);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+    assert_ne!(
+        tab2_before, screen.frame,
+        "Tab 2 Flickable must still scroll vertically"
+    );
+
+    scroll_subpage2_to_bottom(&mut screen);
+    assert_eq!(screen.ui.get_subpage(), 2);
+    assert!(emitted.borrow().is_empty());
+    // Card 8 (USB mode) is only reachable at y=280 after Subpage 2 Flickable scrolled down.
+    tap_at(&mut screen, 160, 280);
+    assert_eq!(screen.ui.get_subpage(), 12);
+    assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 12)]);
+    emitted.borrow_mut().clear();
+
+    // 8. Vertical drag (30px) on non-scrollable Tab 0 must NOT misclick Bento tiles.
+    screen.page(0);
+    screen.draw(true);
+    drag(&mut screen, (80, 300), (80, 330), 4);
+    assert_eq!(screen.ui.get_tab(), 0);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    drag(&mut screen, (80, 340), (80, 310), 4);
+    assert_eq!(screen.ui.get_tab(), 0);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    assert!(!flick_two_packet(&mut screen, (236, 300), (236, 330)));
+    assert_eq!(screen.ui.get_tab(), 0);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+}

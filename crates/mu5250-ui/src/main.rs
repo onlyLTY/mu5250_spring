@@ -88,17 +88,30 @@ impl Platform for Display {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-const SWIPE_THRESHOLD_PX: f32 = 48.0;
+const GESTURE_LOCK_PX: f32 = 12.0;
+#[cfg(any(test, target_os = "linux"))]
+const SWIPE_THRESHOLD_PX: f32 = 36.0;
 #[cfg(any(test, target_os = "linux"))]
 const EDGE_BACK_START_MAX_X: f32 = 36.0;
 #[cfg(any(test, target_os = "linux"))]
-const EDGE_BACK_THRESHOLD_PX: f32 = 52.0;
+const EDGE_BACK_THRESHOLD_PX: f32 = 40.0;
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GestureAxis {
+    #[default]
+    Undecided,
+    Horizontal,
+    Vertical,
+}
 
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Default)]
 struct SwipeState {
     start: Option<slint::LogicalPosition>,
+    axis: GestureAxis,
     swiped: bool,
+    cancelled_click: bool,
 }
 
 struct Screen {
@@ -144,25 +157,39 @@ impl Screen {
         self.ui.get_screen() == 0 && !self.modal_open()
     }
 
-    /// Dispatches pointer events while detecting:
-    /// 1) Horizontal swipes (>48px) on main screens (subpage == 0) to switch tabs 0..=2.
-    /// 2) Left-edge right swipes (start.x < 36px, dx > 52px) on subpages (subpage > 0) to pop back.
+    #[cfg(any(test, target_os = "linux"))]
+    fn try_complete_horizontal_swipe(&self, start: slint::LogicalPosition, dx: f32) -> bool {
+        let subpage = self.ui.get_subpage();
+        if subpage == 0 && dx.abs() >= SWIPE_THRESHOLD_PX {
+            let tab = self.ui.get_tab();
+            let next = if dx < 0.0 {
+                (tab + 1).min(2)
+            } else {
+                (tab - 1).max(0)
+            };
+            self.ui.set_tab(next);
+            return true;
+        }
+        if subpage > 0 && start.x < EDGE_BACK_START_MAX_X && dx >= EDGE_BACK_THRESHOLD_PX {
+            self.ui.invoke_go_back();
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches pointer events with early axis locking (>12px) to prevent accidental clicks:
+    /// 1) Horizontal swipes (>=36px) on main screens (subpage == 0) switch tabs 0..=2.
+    /// 2) Left-edge right swipes (start.x < 36px, dx >= 40px) on subpages (subpage > 0) pop back.
+    /// 3) Any locked horizontal drag (or vertical drag on non-scrollable Tab 0) cancels the
+    ///    underlying click immediately via PointerExited and drops subsequent PointerReleased.
     #[cfg(any(test, target_os = "linux"))]
     fn dispatch_pointer(&mut self, ev: WindowEvent) -> bool {
         match ev {
             WindowEvent::PointerPressed { position, .. } => {
-                self.swipe.swiped = false;
-                if self.gesture_allowed() {
-                    let subpage = self.ui.get_subpage();
-                    let track = if subpage == 0 {
-                        true
-                    } else {
-                        position.x < EDGE_BACK_START_MAX_X
-                    };
-                    self.swipe.start = track.then_some(position);
-                } else {
-                    self.swipe.start = None;
-                }
+                self.swipe = SwipeState {
+                    start: self.gesture_allowed().then_some(position),
+                    ..SwipeState::default()
+                };
                 self.window.dispatch_event(ev);
                 false
             }
@@ -174,30 +201,28 @@ impl Screen {
                     if self.gesture_allowed() {
                         let dx = position.x - start.x;
                         let dy = position.y - start.y;
-                        let subpage = self.ui.get_subpage();
-                        if subpage == 0 {
-                            if dx.abs() > SWIPE_THRESHOLD_PX && dx.abs() > dy.abs() {
-                                self.swipe.swiped = true;
-                                self.swipe.start = None;
+                        if self.swipe.axis == GestureAxis::Undecided {
+                            if dx.abs() >= GESTURE_LOCK_PX && dx.abs() >= dy.abs() * 0.85 {
+                                self.swipe.axis = GestureAxis::Horizontal;
+                                self.swipe.cancelled_click = true;
                                 self.window.dispatch_event(WindowEvent::PointerExited);
-                                let tab = self.ui.get_tab();
-                                let next = if dx < 0.0 {
-                                    (tab + 1).min(2)
-                                } else {
-                                    (tab - 1).max(0)
-                                };
-                                self.ui.set_tab(next);
-                                return true;
+                            } else if dy.abs() >= GESTURE_LOCK_PX && dy.abs() > dx.abs() {
+                                self.swipe.axis = GestureAxis::Vertical;
+                                if self.ui.get_subpage() == 0 && self.ui.get_tab() == 0 {
+                                    self.swipe.cancelled_click = true;
+                                    self.window.dispatch_event(WindowEvent::PointerExited);
+                                }
                             }
-                        } else if start.x < EDGE_BACK_START_MAX_X
-                            && dx > EDGE_BACK_THRESHOLD_PX
-                            && dx > dy.abs()
+                        }
+                        if self.swipe.axis == GestureAxis::Horizontal
+                            && self.try_complete_horizontal_swipe(start, dx)
                         {
                             self.swipe.swiped = true;
                             self.swipe.start = None;
-                            self.window.dispatch_event(WindowEvent::PointerExited);
-                            self.ui.invoke_go_back();
                             return true;
+                        }
+                        if self.swipe.cancelled_click {
+                            return false;
                         }
                     } else {
                         self.swipe.start = None;
@@ -206,18 +231,43 @@ impl Screen {
                 self.window.dispatch_event(ev);
                 false
             }
-            WindowEvent::PointerReleased { .. } => {
-                self.swipe.start = None;
-                if self.swipe.swiped {
-                    self.swipe.swiped = false;
+            WindowEvent::PointerReleased { position, .. } => {
+                let SwipeState {
+                    start,
+                    axis,
+                    swiped,
+                    cancelled_click,
+                } = std::mem::take(&mut self.swipe);
+                if swiped || cancelled_click {
                     return false;
+                }
+                if axis == GestureAxis::Undecided {
+                    if let Some(start) = start {
+                        let dx = position.x - start.x;
+                        let dy = position.y - start.y;
+                        if dx.abs() >= GESTURE_LOCK_PX && dx.abs() >= dy.abs() * 0.85 {
+                            self.window.dispatch_event(WindowEvent::PointerExited);
+                            if self.gesture_allowed() {
+                                return self.try_complete_horizontal_swipe(start, dx);
+                            }
+                            return false;
+                        }
+                        if dy.abs() >= GESTURE_LOCK_PX
+                            && dy.abs() > dx.abs()
+                            && self.gesture_allowed()
+                            && self.ui.get_subpage() == 0
+                            && self.ui.get_tab() == 0
+                        {
+                            self.window.dispatch_event(WindowEvent::PointerExited);
+                            return false;
+                        }
+                    }
                 }
                 self.window.dispatch_event(ev);
                 false
             }
             WindowEvent::PointerExited => {
-                self.swipe.start = None;
-                self.swipe.swiped = false;
+                self.swipe = SwipeState::default();
                 self.window.dispatch_event(ev);
                 false
             }

@@ -44,35 +44,501 @@ impl Clip {
 
 #[cfg(any(test, target_os = "linux"))]
 pub trait DisplayBackend {
-    /// Pitch is measured in pixels, including any padding.
-    fn pixels(&mut self) -> (&mut [Rgb565Pixel], usize);
-    fn flush(&mut self, clips: &[Clip]) -> io::Result<()>;
+    fn present(&mut self, frame: &[Rgb565Pixel], clips: &[Clip]) -> io::Result<()>;
 
-    fn present(&mut self, frame: &[Rgb565Pixel], clips: &[Clip]) -> io::Result<()> {
-        if clips.is_empty() {
-            return Ok(());
-        }
-        let (target, pitch) = self.pixels();
-        for &Clip { x1, y1, x2, y2 } in clips {
-            let width = (x2 - x1) as usize;
-            for y in y1 as usize..y2 as usize {
-                let src = y * WIDTH + x1 as usize;
-                let dst = y * pitch + x1 as usize;
-                target[dst..dst + width].copy_from_slice(&frame[src..src + width]);
-            }
-        }
-        self.flush(clips)
+    /// Wait until all submitted frames have reached the display.
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
     }
 
     /// Keep the QPIC CRTC bound through both sleep stages. s2idle handles
     /// clock teardown once, in the kernel's own suspend callback.
+    fn blank_black(&mut self) -> io::Result<()>;
+
+    fn drop_master(&mut self) -> io::Result<()>;
+}
+
+/// Only the owner of the synchronous framebuffer can access its mapping.
+#[cfg(any(test, target_os = "linux"))]
+pub trait Framebuffer {
+    /// Pitch is measured in pixels, including any padding.
+    fn pixels(&mut self) -> (&mut [Rgb565Pixel], usize);
+    fn flush(&mut self, clips: &[Clip]) -> io::Result<()>;
+
+    fn release_master(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn copy_clips(
+    frame: &[Rgb565Pixel],
+    (target, pitch): (&mut [Rgb565Pixel], usize),
+    clips: &[Clip],
+) -> io::Result<()> {
+    if frame.len() < WIDTH * HEIGHT || pitch < WIDTH || pitch > target.len() / HEIGHT {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for &Clip { x1, y1, x2, y2 } in clips {
+        let (left, right) = (x1 as usize, x2 as usize);
+        let (top, bottom) = (y1 as usize, y2 as usize);
+        if left >= right || right > WIDTH || top >= bottom || bottom > HEIGHT {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if pitch == WIDTH && left == 0 && right == WIDTH {
+            let rows = top * WIDTH..bottom * WIDTH;
+            target[rows.clone()].copy_from_slice(&frame[rows]);
+        } else {
+            for y in top..bottom {
+                target[y * pitch + left..y * pitch + right]
+                    .copy_from_slice(&frame[y * WIDTH + left..y * WIDTH + right]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl<B: Framebuffer> DisplayBackend for B {
+    fn present(&mut self, frame: &[Rgb565Pixel], clips: &[Clip]) -> io::Result<()> {
+        if clips.is_empty() {
+            return Ok(());
+        }
+        copy_clips(frame, self.pixels(), clips)?;
+        self.flush(clips)
+    }
+
     fn blank_black(&mut self) -> io::Result<()> {
         self.pixels().0.fill(Rgb565Pixel(0));
         self.flush(&[Clip::FULL])
     }
 
     fn drop_master(&mut self) -> io::Result<()> {
-        Ok(())
+        self.release_master()
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub use pipeline::PipelinedDisplay;
+
+#[cfg(any(test, target_os = "linux"))]
+mod pipeline {
+    use super::*;
+    use std::marker::PhantomData;
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+    use std::thread::{self, JoinHandle};
+
+    #[derive(Clone, Copy)]
+    enum ControlCmd {
+        BlankBlack,
+        DropMaster,
+        Shutdown,
+    }
+
+    #[derive(Default)]
+    struct State {
+        staging: Vec<Rgb565Pixel>,
+        pending_clips: Vec<Clip>,
+        busy: bool,
+        cmd: Option<ControlCmd>,
+        cmd_result: Option<io::Result<()>>,
+        async_error: Option<io::Error>,
+        exited: bool,
+    }
+
+    impl State {
+        fn check_error(&mut self) -> io::Result<()> {
+            self.async_error.take().map_or(Ok(()), Err)
+        }
+    }
+
+    type Shared = (Mutex<State>, Condvar);
+
+    // Wake the producer even if the backend panics during an unlocked flush.
+    struct Worker(Arc<Shared>);
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let (mutex, wake) = &*self.0;
+            mutex.lock().unwrap_or_else(|e| e.into_inner()).exited = true;
+            wake.notify_all();
+        }
+    }
+
+    impl Worker {
+        fn run(&self, mut backend: impl Framebuffer) {
+            let (mutex, wake) = &*self.0;
+            let mut clips = Vec::new();
+            let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                state = wake
+                    .wait_while(state, |s| s.pending_clips.is_empty() && s.cmd.is_none())
+                    .unwrap_or_else(|e| e.into_inner());
+                match state.cmd {
+                    Some(ControlCmd::Shutdown) => return,
+                    Some(ControlCmd::BlankBlack) => {
+                        state.pending_clips.clear();
+                        wake.notify_all();
+                    }
+                    _ if !state.pending_clips.is_empty() => {
+                        // Swap back the empty Vec so both threads can reuse their allocations.
+                        std::mem::swap(&mut clips, &mut state.pending_clips);
+                        let copied = copy_clips(&state.staging, backend.pixels(), &clips);
+                        state.busy = true;
+                        wake.notify_all();
+                        drop(state);
+
+                        let result = copied.and_then(|()| backend.flush(&clips));
+                        clips.clear();
+                        state = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        state.busy = false;
+                        if let Err(err) = result {
+                            state.async_error.get_or_insert(err);
+                        }
+                        wake.notify_all();
+                        continue;
+                    }
+                    Some(ControlCmd::DropMaster) => {}
+                    None => unreachable!(),
+                }
+
+                let cmd = state.cmd.take().unwrap();
+                drop(state);
+                let result = match cmd {
+                    ControlCmd::BlankBlack => backend.blank_black(),
+                    ControlCmd::DropMaster => backend.drop_master(),
+                    ControlCmd::Shutdown => unreachable!(),
+                };
+                state = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                state.cmd_result = Some(result);
+                wake.notify_all();
+            }
+        }
+    }
+
+    /// One queued frame can be prepared while the framebuffer is busy with DMA.
+    pub struct PipelinedDisplay<B: DisplayBackend + Send + 'static> {
+        shared: Arc<Shared>,
+        worker: Option<JoinHandle<()>>,
+        backend: PhantomData<B>,
+    }
+
+    impl<B: DisplayBackend + Send + 'static> PipelinedDisplay<B> {
+        pub fn new(backend: B) -> io::Result<Self>
+        where
+            B: Framebuffer,
+        {
+            let state = State {
+                staging: vec![Rgb565Pixel(0); WIDTH * HEIGHT],
+                ..State::default()
+            };
+            let shared = Arc::new((Mutex::new(state), Condvar::new()));
+            let worker = Worker(shared.clone());
+            let handle = thread::Builder::new()
+                .name("drm-present".into())
+                .spawn(move || worker.run(backend))?;
+            Ok(Self {
+                shared,
+                worker: Some(handle),
+                backend: PhantomData,
+            })
+        }
+
+        fn wait_while(
+            &self,
+            condition: impl Fn(&mut State) -> bool,
+        ) -> io::Result<MutexGuard<'_, State>> {
+            let (mutex, wake) = &*self.shared;
+            let state = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let state = wake
+                .wait_while(state, |s| !s.exited && condition(s))
+                .unwrap_or_else(|e| e.into_inner());
+            if state.exited {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "drm-present exited",
+                ));
+            }
+            Ok(state)
+        }
+
+        fn control(&mut self, cmd: ControlCmd) -> io::Result<()> {
+            // Only the producer issues commands, synchronously, so a single reply suffices.
+            let mut state = self.wait_while(|s| {
+                if matches!(cmd, ControlCmd::BlankBlack) {
+                    s.pending_clips.clear();
+                }
+                s.busy || !s.pending_clips.is_empty()
+            })?;
+            state.cmd = Some(cmd);
+            self.shared.1.notify_all();
+            drop(state);
+
+            let mut state = self.wait_while(|s| s.cmd_result.is_none())?;
+            let result = state.cmd_result.take().unwrap();
+            state.check_error().and(result)
+        }
+    }
+
+    impl<B: DisplayBackend + Send + 'static> DisplayBackend for PipelinedDisplay<B> {
+        fn present(&mut self, frame: &[Rgb565Pixel], clips: &[Clip]) -> io::Result<()> {
+            let mut state =
+                self.wait_while(|s| !clips.is_empty() && !s.pending_clips.is_empty())?;
+            state.check_error()?;
+            if !clips.is_empty() {
+                copy_clips(frame, (&mut state.staging, WIDTH), clips)?;
+                state.pending_clips.extend_from_slice(clips);
+                self.shared.1.notify_all();
+            }
+            Ok(())
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.wait_while(|s| s.busy || !s.pending_clips.is_empty())?
+                .check_error()
+        }
+
+        fn blank_black(&mut self) -> io::Result<()> {
+            self.control(ControlCmd::BlankBlack)
+        }
+
+        fn drop_master(&mut self) -> io::Result<()> {
+            self.control(ControlCmd::DropMaster)
+        }
+    }
+
+    impl<B: DisplayBackend + Send + 'static> Drop for PipelinedDisplay<B> {
+        fn drop(&mut self) {
+            let (mutex, wake) = &*self.shared;
+            mutex.lock().unwrap_or_else(|e| e.into_inner()).cmd = Some(ControlCmd::Shutdown);
+            wake.notify_all();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use crate::drm::{
+            Clip, DisplayBackend, Framebuffer, PipelinedDisplay, Rgb565Pixel, HEIGHT, WIDTH,
+        };
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const PITCH: usize = WIDTH + 8;
+        const DMA: Duration = Duration::from_millis(20);
+        const DRAW: Duration = Duration::from_millis(10);
+
+        enum Event {
+            Frame(Instant, Instant, Vec<Clip>, Vec<Rgb565Pixel>),
+            Black,
+            Release,
+            Dropped,
+        }
+
+        type Log = Arc<Mutex<Vec<Event>>>;
+
+        enum Behavior {
+            Flush,
+            Fail,
+            Panic,
+        }
+
+        struct SlowDisplay {
+            pixels: Vec<Rgb565Pixel>,
+            log: Log,
+            behavior: Behavior,
+        }
+
+        impl SlowDisplay {
+            fn start(behavior: Behavior) -> (PipelinedDisplay<Self>, Log) {
+                let log = Log::default();
+                let backend = Self {
+                    pixels: vec![Rgb565Pixel(1); PITCH * HEIGHT],
+                    log: log.clone(),
+                    behavior,
+                };
+                (PipelinedDisplay::new(backend).unwrap(), log)
+            }
+        }
+
+        impl Framebuffer for SlowDisplay {
+            fn pixels(&mut self) -> (&mut [Rgb565Pixel], usize) {
+                (&mut self.pixels, PITCH)
+            }
+
+            fn flush(&mut self, clips: &[Clip]) -> io::Result<()> {
+                assert_eq!(thread::current().name(), Some("drm-present"));
+                if matches!(self.behavior, Behavior::Panic) {
+                    panic!("simulated worker panic");
+                }
+                let start = Instant::now();
+                thread::sleep(DMA);
+                if matches!(self.behavior, Behavior::Fail) {
+                    return Err(io::Error::other("simulated flush failure"));
+                }
+                let event = if clips == [Clip::FULL] && self.pixels.iter().all(|p| p.0 == 0) {
+                    Event::Black
+                } else {
+                    Event::Frame(start, Instant::now(), clips.to_vec(), self.pixels.clone())
+                };
+                self.log.lock().unwrap().push(event);
+                Ok(())
+            }
+
+            fn release_master(&mut self) -> io::Result<()> {
+                self.log.lock().unwrap().push(Event::Release);
+                Ok(())
+            }
+        }
+
+        impl Drop for SlowDisplay {
+            fn drop(&mut self) {
+                self.log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Event::Dropped);
+            }
+        }
+
+        fn submit(display: &mut impl DisplayBackend, n: u16) {
+            display
+                .present(&vec![Rgb565Pixel(n); WIDTH * HEIGHT], &[Clip::FULL])
+                .unwrap();
+        }
+
+        #[test]
+        fn drawing_overlaps_dma_and_preserves_order_clips_and_padding() {
+            let (mut display, log) = SlowDisplay::start(Behavior::Flush);
+            let mut frame = vec![Rgb565Pixel(0); WIDTH * HEIGHT];
+            let mut draws = Vec::new();
+            let start = Instant::now();
+            for n in 2..=6 {
+                let begin = Instant::now();
+                thread::sleep(DRAW);
+                frame.fill(Rgb565Pixel(n));
+                let clips = [
+                    Clip {
+                        x1: 0,
+                        x2: 1,
+                        y1: 0,
+                        y2: 1,
+                    },
+                    Clip {
+                        x1: WIDTH as u16 - n,
+                        y1: n,
+                        x2: WIDTH as u16,
+                        y2: n + 2,
+                    },
+                ];
+                draws.push((begin, Instant::now(), clips));
+                display.present(&frame, &clips).unwrap();
+            }
+            display.sync().unwrap();
+            let elapsed = start.elapsed();
+            let events = log.lock().unwrap();
+            assert_eq!(events.len(), 5);
+            let mut expected = vec![Rgb565Pixel(1); PITCH * HEIGHT];
+            let mut overlaps = 0;
+            for (i, event) in events.iter().enumerate() {
+                let Event::Frame(begin, end, clips, pixels) = event else {
+                    panic!("missing frame {i}")
+                };
+                if draws.iter().any(|(a, b, _)| a < end && b > begin) {
+                    overlaps += 1;
+                }
+                assert_eq!(clips, &draws[i].2);
+                let n = i + 2;
+                let color = Rgb565Pixel(n as u16);
+                expected[0] = color;
+                for y in n..n + 2 {
+                    expected[y * PITCH + WIDTH - n..y * PITCH + WIDTH].fill(color);
+                }
+                assert!(pixels == &expected, "incorrect pixels in frame {i}");
+            }
+            assert!(overlaps >= 2);
+            assert!(
+                elapsed < 5 * (DRAW + DMA) - DRAW,
+                "five frames took {elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn sync_waits_for_flush() {
+            let (mut display, log) = SlowDisplay::start(Behavior::Flush);
+            submit(&mut display, 2);
+            display.sync().unwrap();
+            assert!(matches!(log.lock().unwrap().as_slice(), [Event::Frame(..)]));
+        }
+
+        #[test]
+        fn blank_discards_queued_frame_and_finishes_black() {
+            let (mut display, log) = SlowDisplay::start(Behavior::Flush);
+            submit(&mut display, 2);
+            submit(&mut display, 3);
+            display.blank_black().unwrap();
+            assert!(matches!(log.lock().unwrap().last(), Some(Event::Black)));
+            display.sync().unwrap();
+            assert!(matches!(log.lock().unwrap().as_slice(),
+                [Event::Frame(_, _, _, first), Event::Black] if first[0].0 == 2));
+        }
+
+        #[test]
+        fn release_waits_for_last_queued_frame() {
+            let (mut display, log) = SlowDisplay::start(Behavior::Flush);
+            submit(&mut display, 2);
+            submit(&mut display, 3);
+            display.drop_master().unwrap();
+            assert!(matches!(log.lock().unwrap().as_slice(),
+                [Event::Frame(..), Event::Frame(_, _, _, last), Event::Release] if last[0].0 == 3));
+        }
+
+        #[test]
+        fn flush_error_is_reported_once_by_sync_or_next_present() {
+            let (mut display, _) = SlowDisplay::start(Behavior::Fail);
+            submit(&mut display, 2);
+            assert_eq!(
+                display.sync().unwrap_err().to_string(),
+                "simulated flush failure"
+            );
+            display.sync().unwrap();
+            for clips in [&[][..], &[Clip::FULL][..]] {
+                submit(&mut display, 3);
+                drop(
+                    display
+                        .wait_while(|s| s.busy || !s.pending_clips.is_empty())
+                        .unwrap(),
+                );
+                let err = display.present(&[], clips).unwrap_err();
+                assert_eq!(err.to_string(), "simulated flush failure");
+                display.sync().unwrap();
+            }
+        }
+
+        #[test]
+        fn worker_panic_wakes_waiters() {
+            let (mut display, _) = SlowDisplay::start(Behavior::Panic);
+            submit(&mut display, 2);
+            assert_eq!(
+                display.sync().unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+
+        #[test]
+        fn drop_joins_worker_and_releases_backend() {
+            let (mut display, log) = SlowDisplay::start(Behavior::Flush);
+            submit(&mut display, 2);
+            submit(&mut display, 3);
+            drop(display);
+            assert!(matches!(
+                log.lock().unwrap().as_slice(),
+                [Event::Frame(..), Event::Dropped]
+            ));
+        }
     }
 }
 
@@ -249,6 +715,10 @@ mod linux {
         active: bool,
     }
 
+    // SAFETY: DrmDisplay exclusively owns the card fd and mapping. Ownership
+    // moves once to the presentation thread, with no cross-thread access to either.
+    unsafe impl Send for DrmDisplay {}
+
     impl DrmDisplay {
         pub fn open() -> io::Result<Self> {
             let card = OpenOptions::new()
@@ -342,7 +812,7 @@ mod linux {
         }
     }
 
-    impl DisplayBackend for DrmDisplay {
+    impl Framebuffer for DrmDisplay {
         fn pixels(&mut self) -> (&mut [Rgb565Pixel], usize) {
             // SAFETY: page-aligned mapping lives as long as self, exclusively
             // borrowed for this call. RGB565 accepts every 16-bit pattern.
@@ -365,7 +835,7 @@ mod linux {
             ioctl(&self.card, 0xb1, &mut dirty)
         }
 
-        fn drop_master(&mut self) -> io::Result<()> {
+        fn release_master(&mut self) -> io::Result<()> {
             ioctl(&self.card, 0x1f, &mut ())?;
             // Closing the fd while QPIC still scans our FB unprepares the panel.
             // Observe the replacement directly, allowing 3 s for a failed boot.
@@ -411,13 +881,18 @@ impl MemoryDisplay {
             flushes: 0,
         }
     }
+
+    pub fn pixels(&mut self) -> (&mut [Rgb565Pixel], usize) {
+        (&mut self.frame, WIDTH + 8)
+    }
 }
 
 #[cfg(test)]
-impl DisplayBackend for MemoryDisplay {
+impl Framebuffer for MemoryDisplay {
     fn pixels(&mut self) -> (&mut [Rgb565Pixel], usize) {
-        (&mut self.frame, WIDTH + 8)
+        self.pixels()
     }
+
     fn flush(&mut self, _: &[Clip]) -> io::Result<()> {
         self.flushes += 1;
         Ok(())
