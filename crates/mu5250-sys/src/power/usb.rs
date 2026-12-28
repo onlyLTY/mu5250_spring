@@ -292,7 +292,38 @@ fn resolve_udc(d: &dyn Device) -> Result<String> {
     anyhow::bail!("当前 USB 处于主机 (OTG) 模式，未检测到可用设备控制器，请先断开 OTG 外设后重试")
 }
 
+fn clear_config(d: &dyn Device) -> Result<()> {
+    for name in d.list(CONFIG) {
+        let path = format!("{CONFIG}/{name}");
+        if name.starts_with('f') && d.read_link(&path).is_some() {
+            d.unlink(&path)?;
+        }
+    }
+    reset_os_desc(d)
+}
+
+fn configfs_conflict(error: &anyhow::Error) -> bool {
+    matches!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error),
+        Some(libc::EINVAL | libc::EEXIST | libc::EBUSY)
+    )
+}
+
 pub fn apply_usb_mode(d: &dyn Device, mode: UsbMode) -> Result<()> {
+    match apply_usb_mode_once(d, mode) {
+        Err(e) if configfs_conflict(&e) => {
+            // Q6 启动时原厂 usb_composition 可能在清理后重建 f1..f8 并绑定 UDC。
+            tracing::warn!("USB 配置冲突，400 毫秒后重新解绑并配置，{e:#}");
+            d.delay(Duration::from_millis(400));
+            apply_usb_mode_once(d, mode)
+        }
+        result => result,
+    }
+}
+
+fn apply_usb_mode_once(d: &dyn Device, mode: UsbMode) -> Result<()> {
     ensure!(
         mode == UsbMode::Charging || !powerbank_online(d),
         "请先关闭充电宝模式"
@@ -312,13 +343,7 @@ pub fn apply_usb_mode(d: &dyn Device, mode: UsbMode) -> Result<()> {
             ("0x1404", "rndis.rndis", "rndis0")
         }
     };
-    for name in d.list(CONFIG) {
-        let path = format!("{CONFIG}/{name}");
-        if name.starts_with('f') && d.read_link(&path).is_some() {
-            d.unlink(&path)?;
-        }
-    }
-    reset_os_desc(d)?;
+    clear_config(d)?;
     // 旧软件网卡即使已经解绑也会占用 usb0。
     for old in ["ncm.0", "ecm.ecm", "rndis.rndis"] {
         if old != function {
@@ -366,7 +391,7 @@ pub fn apply_usb_mode(d: &dyn Device, mode: UsbMode) -> Result<()> {
     }
     let controller = resolve_udc(d)?;
     if let Err(e) = d.set(UDC, &controller) {
-        if mode != UsbMode::Debug || adbd_command(d).is_none() {
+        if configfs_conflict(&e) || mode != UsbMode::Debug || adbd_command(d).is_none() {
             return Err(e);
         }
         // 即使 ep0 文件存在，adbd 也可能尚未写入 FunctionFS 描述符。
@@ -665,6 +690,105 @@ mod tests {
             "ip link set usb1 up".into(),
             "ip link set usb1 master br-lan".into()
         ]));
+    }
+
+    #[test]
+    fn debug_rebuilds_config_once_after_stock_usb_script_recreates_links() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RacingDevice {
+            d: Fake,
+            attempts: AtomicUsize,
+            persistent: bool,
+        }
+        impl Device for RacingDevice {
+            fn read(&self, path: &str) -> Option<String> {
+                self.d.read(path)
+            }
+            fn list(&self, path: &str) -> Vec<String> {
+                self.d.list(path)
+            }
+            fn write(&self, path: &str, value: &str) -> Result<()> {
+                self.d.write(path, value)
+            }
+            fn mkdir(&self, path: &str) -> Result<()> {
+                self.d.mkdir(path)
+            }
+            fn unlink(&self, path: &str) -> Result<()> {
+                self.d.unlink(path)
+            }
+            fn symlink(&self, target: &str, path: &str) -> Result<()> {
+                if path == format!("{CONFIG}/f2") {
+                    assert!(!self.exists(path));
+                    if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 || self.persistent {
+                        self.d.put(path, "../../functions/ffs.diag");
+                        self.d
+                            .put(&format!("{CONFIG}/f6"), "../../functions/ffs.adb");
+                        self.d.put(UDC, "stock.dwc3");
+                        return Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                            .with_context(|| path.to_owned());
+                    }
+                }
+                self.d.symlink(target, path)
+            }
+            fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+                self.d.run(program, args)
+            }
+            fn delay(&self, duration: Duration) {
+                self.d.delay(duration);
+            }
+        }
+
+        for persistent in [false, true] {
+            let device = RacingDevice {
+                d: Fake::default(),
+                attempts: AtomicUsize::new(0),
+                persistent,
+            };
+            let d = &device.d;
+            d.put(UDC, "");
+            d.put("/sys/class/net/usb0", "");
+            let result = apply_usb_mode(&device, Debug);
+            assert_eq!(device.attempts.load(Ordering::Relaxed), 2);
+            let log = d.take();
+            assert_eq!(log.iter().filter(|l| *l == "delay 400ms").count(), 1);
+            assert_eq!(log.iter().filter(|l| *l == "UDC=").count(), 1);
+            for link in ["f1", "f2", "f6"] {
+                assert!(log.contains(&format!("unlink {CONFIG}/{link}")));
+            }
+            assert!(log.contains(&format!("unlink {GADGET}/os_desc/c.1")));
+            if persistent {
+                assert!(configfs_conflict(&result.unwrap_err()));
+                continue;
+            }
+            result.unwrap();
+            assert!(!d.exists(&format!("{CONFIG}/f6")));
+            for (link, function) in [("f1", "rndis.rndis"), ("f2", "ffs.adb")] {
+                assert_eq!(
+                    d.read_link(&format!("{CONFIG}/{link}")),
+                    Some(format!("{GADGET}/functions/{function}"))
+                );
+            }
+            assert_eq!(d.read(UDC).unwrap().trim(), "a600000.dwc3");
+        }
+    }
+
+    #[test]
+    fn debug_retries_configfs_bind_conflict_before_restarting_adbd() {
+        for errno in [libc::EBUSY, libc::EEXIST, libc::EINVAL] {
+            let d = Fake::default();
+            d.put(UDC, "");
+            d.put("/etc/launch_adbd", "");
+            d.put("/proc/123/comm", "adbd");
+            d.put("/dev/usb-ffs/adb/ep0", "");
+            d.put("/sys/class/net/usb0", "");
+            d.fail_next_write(UDC, errno);
+            apply_usb_mode(&d, Debug).unwrap();
+            let log = d.take();
+            assert_eq!(log.iter().filter(|l| *l == "delay 400ms").count(), 1);
+            assert!(!log.iter().any(|line| line.starts_with("sh ")));
+            assert_eq!(detect_usb_mode(&d).1, Some(Debug));
+        }
     }
 
     #[test]

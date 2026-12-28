@@ -174,22 +174,61 @@ async fn dispatch(
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn server_port(data: &[u8], service: u32) -> Option<u32> {
-    let mut words = data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes);
-    if data.len() != 20
-        || words.next()? != 4
-        || words.next()? != service
-        || words.next()? >> 8 != 0
-        || words.next()? != crate::MODEM_NODE
-    {
+const CTRL: u32 = 0xfffffffe;
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, PartialEq)]
+enum LookupReply {
+    Server(u32, u32), // instance, port
+    End,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn lookup_reply(data: &[u8], service: u32) -> Option<LookupReply> {
+    let (words, []) = data.as_chunks::<4>() else {
         return None;
+    };
+    let words: [[u8; 4]; 5] = words.try_into().ok()?;
+    match words.map(u32::from_le_bytes) {
+        [4, 0, 0, 0, 0] => Some(LookupReply::End),
+        [4, svc, version_and_inst, crate::MODEM_NODE, port]
+            if svc == service && port != 0 && port != CTRL =>
+        {
+            Some(LookupReply::Server(version_and_inst >> 8, port))
+        }
+        _ => None,
     }
-    words.next().filter(|&p| p != 0 && p != 0xfffffffe)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn preferred_server(best: Option<(u32, u32)>, instance: u32, port: u32) -> (u32, u32) {
+    // 标准服务优先实例 0，ZTE 服务 256 在 MU5250 上仅注册实例 1。
+    best.filter(|&(current, _)| current <= instance)
+        .unwrap_or((instance, port))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+async fn discover_port(socket: &impl QmiTransport, service: u32) -> Result<u32> {
+    let mut lookup = [0u8; 20];
+    lookup[..4].copy_from_slice(&10u32.to_le_bytes());
+    lookup[4..8].copy_from_slice(&service.to_le_bytes());
+    loop {
+        socket.send(&lookup).await?;
+        let mut best = None;
+        loop {
+            match lookup_reply(&socket.recv().await?, service) {
+                Some(LookupReply::Server(instance, port)) => {
+                    best = Some(preferred_server(best, instance, port));
+                }
+                Some(LookupReply::End) => break,
+                None => continue,
+            }
+        }
+        if let Some((_, port)) = best {
+            return Ok(port);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -206,7 +245,6 @@ mod linux {
     use tokio::io::unix::AsyncFd;
     use tokio::time::timeout;
     const AF_QIPCRTR: i32 = 42;
-    const CTRL: u32 = 0xfffffffe;
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     #[repr(C)]
     struct Addr {
@@ -248,19 +286,9 @@ mod linux {
             // SAFETY: OwnedFd 独占描述符，直到 AsyncFd 析构才释放。
             let fd = unsafe { AsyncFd::register(fd) }?;
             let mut socket = Self { fd, peer };
-            let mut lookup = [0u8; 20];
-            lookup[..4].copy_from_slice(&10u32.to_le_bytes());
-            lookup[4..8].copy_from_slice(&service.to_le_bytes());
-            let port = timeout(Duration::from_secs(3), async {
-                socket.send(&lookup).await?;
-                loop {
-                    if let Some(p) = server_port(&socket.recv().await?, service) {
-                        break Ok::<_, anyhow::Error>(p);
-                    }
-                }
-            })
-            .await
-            .with_context(|| format!("QRTR 服务 {service} 发现超时"))??;
+            let port = timeout(Duration::from_secs(3), discover_port(&socket, service))
+                .await
+                .with_context(|| format!("QRTR 服务 {service} 发现超时"))??;
             socket.peer.node = crate::MODEM_NODE;
             socket.peer.port = port;
             Ok(socket)
@@ -336,23 +364,70 @@ mod linux {
 mod tests {
     use super::*;
     use crate::mock::Mock;
+    fn packet(words: [u32; 5]) -> Vec<u8> {
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
     #[test]
-    fn only_modem_instance_zero() {
-        let mut pkt = [4u32, 11, 255, 3, 37];
-        let port = |p: [u32; 5]| {
-            server_port(
-                &p.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(),
-                11,
-            )
-        };
-        assert_eq!(port(pkt), Some(37));
-        for (i, v) in [(0, 5), (1, 3), (2, 256), (3, 1), (4, 0)] {
-            let old = pkt[i];
-            pkt[i] = v;
-            assert_eq!(port(pkt), None);
-            pkt[i] = old;
+    fn lookup_filters_invalid_entries_and_recognizes_only_the_full_sentinel() {
+        let parse = |words| lookup_reply(&packet(words), 256);
+        assert_eq!(
+            parse([4, 256, 0x101, 3, 15]),
+            Some(LookupReply::Server(1, 15))
+        );
+        assert_eq!(parse([4, 0, 0, 0, 0]), Some(LookupReply::End));
+        assert_eq!(lookup_reply(&[], 256), None);
+        assert_eq!(lookup_reply(&[4; 21], 256), None);
+        for words in [
+            [5, 256, 1, 3, 15],
+            [4, 11, 1, 3, 15],
+            [4, 256, 1, 1, 15],
+            [4, 256, 1, 3, CTRL],
+            [4, 256, 1, 3, 0],
+            [4, 0, 0, 3, 0],
+        ] {
+            assert_eq!(parse(words), None);
         }
     }
+
+    #[test]
+    fn preferred_server_uses_instance_before_port() {
+        assert_eq!(preferred_server(None, 1, 15), (1, 15));
+        assert_eq!(preferred_server(Some((2, 7)), 1, 15), (1, 15));
+        assert_eq!(preferred_server(Some((1, 15)), 0, 37), (0, 37));
+        assert_eq!(preferred_server(Some((0, 37)), 1, 15), (0, 37));
+    }
+
+    #[tokio::test]
+    async fn lookup_drains_each_round_retries_empty_and_prefers_lowest_instance() {
+        struct Directory(std::sync::Mutex<std::vec::IntoIter<[u32; 5]>>);
+        #[async_trait]
+        impl QmiTransport for Directory {
+            async fn send(&self, data: &[u8]) -> Result<()> {
+                assert_eq!(data, packet(self.0.lock().unwrap().next().unwrap()));
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Vec<u8>> {
+                Ok(packet(self.0.lock().unwrap().next().unwrap()))
+            }
+        }
+        let query = [10, 256, 0, 0, 0];
+        let end = [4, 0, 0, 0, 0];
+        let zte = [4, 256, 0x101, 3, 15];
+        let zero = [4, 256, 0xff, 3, 37];
+        let other = [4, 256, 0x201, 3, 7];
+        let socket = Directory(std::sync::Mutex::new(
+            vec![
+                query, end, query, zte, end, query, zte, zero, other, end, query, other, zte, end,
+            ]
+            .into_iter(),
+        ));
+        for port in [15, 37, 15] {
+            assert_eq!(discover_port(&socket, 256).await.unwrap(), port);
+        }
+        assert_eq!(socket.0.lock().unwrap().len(), 0);
+    }
+
     #[tokio::test]
     async fn matches_both_ids_delivers_indication_and_times_out() {
         let (client, mut modem) = Mock::pair::<1>();

@@ -838,6 +838,22 @@ mod tests {
     }
 
     #[test]
+    fn nr_unicom_b800_session_accept() {
+        // MU5250 联通 5G 实机，log_type=2，截取至 QoS flow descriptions。
+        let prefix = hex::decode(concat!(
+            "a90000b855b4a8bcb6211401010000000f04002e020ac213",
+            "000901000631200101ff01060601f4060064290d0318f553",
+            "9a23db96000a27087c22040100000075000f60000c520406",
+            "fefef49e0100010108790009012042070160010108",
+        ))
+        .unwrap();
+        let info = parse_nr5g_pdu_accept(&prefix).unwrap();
+        assert_eq!(info.ambr_dl_kbps, Some(500_000));
+        assert_eq!(info.ambr_ul_kbps, Some(100_000));
+        assert_eq!(info.qos_5qi, Some(8));
+    }
+
+    #[test]
     fn nr_ambr_units_and_optional_elements() {
         let packet = nr_session(8, b"\x05CMNET");
         assert_eq!(

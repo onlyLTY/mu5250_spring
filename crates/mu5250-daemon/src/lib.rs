@@ -67,6 +67,17 @@ impl std::ops::Deref for App {
     }
 }
 #[derive(Default)]
+enum PortStartup {
+    #[default]
+    Pending,
+    Retry {
+        after: tokio::time::Instant,
+        failures: u8,
+    },
+    Done,
+}
+
+#[derive(Default)]
 struct Runtime {
     services: Services,
     firewall: Firewall,
@@ -79,7 +90,7 @@ struct Runtime {
     last_ipacm_start: Option<Instant>,
     screen_off: bool,
     radio_changed: bool,
-    ports_initialized: bool,
+    port_startup: PortStartup,
     started: bool,
 }
 
@@ -775,18 +786,39 @@ impl Runtime {
         });
         Ok(())
     }
+    async fn tick_ports(&mut self, app: &App) {
+        let failures = match self.port_startup {
+            PortStartup::Pending => 0,
+            PortStartup::Retry { after, failures } if tokio::time::Instant::now() >= after => {
+                failures
+            }
+            _ => return,
+        };
+        self.port_startup = match app.start_ports().await {
+            Ok(()) => PortStartup::Done,
+            Err(e) if failures < 2 => {
+                tracing::warn!("恢复 USB 与充电宝设置失败，2 秒后重试，{e:#}");
+                PortStartup::Retry {
+                    after: tokio::time::Instant::now() + Duration::from_secs(2),
+                    failures: failures + 1,
+                }
+            }
+            Err(e) => {
+                tracing::warn!("恢复 USB 与充电宝设置连续失败 3 次，停止重试，{e:#}");
+                PortStartup::Done
+            }
+        };
+    }
+
     async fn tick(&mut self, app: &App) -> Result<()> {
         let c = app.config();
         if !self.started {
             Linux.mkdir("/tmp/mu5250")?;
             self.firewall.apply(&Linux, &ProxyConfig::default())?;
             net::bridge(&Linux, &c.lan)?;
-            if !self.ports_initialized {
-                self.ports_initialized = true;
-                if let Err(e) = app.start_ports().await {
-                    tracing::warn!("恢复 USB 与充电宝设置失败，{e:#}");
-                }
-            }
+        }
+        self.tick_ports(app).await;
+        if !self.started {
             app.tuning.lock().await.prepare(&Linux);
             if c.modem.network_mode != NetworkMode::Auto
                 || c.modem.bands != BandSelection::default()
@@ -938,7 +970,12 @@ impl Runtime {
             if change_policy {
                 sync_charge(&*app.device, &mut charge, next.power.policy)?;
             }
-            app.commit_settings(&next, ports).await
+            app.commit_settings(&next, ports).await?;
+            // 手动切换成功后，取消尚未执行的启动恢复，包括重复指定同一模式。
+            if !ports.is_empty() || old.power.usb_mode != next.power.usb_mode {
+                self.port_startup = PortStartup::Done;
+            }
+            Ok(())
         }
         .await;
         if result.is_err() {

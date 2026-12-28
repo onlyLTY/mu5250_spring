@@ -276,6 +276,76 @@ pub(crate) mod tests {
         }
     }
 
+    async fn failed_debug_startup(dir: &tempfile::TempDir) -> (App, Ports) {
+        let mut cfg = AppConfig::default();
+        cfg.power.usb_mode = Some(UsbMode::Debug);
+        let (app, d) = fixture(dir.path().join("config.toml"), cfg);
+        // 控制器尚未注册，首次恢复只能解绑。
+        d.set("/sys/class/udc", "").unwrap();
+        app.state.lock().await.tick_ports(&app).await;
+        assert_eq!(power::detect_usb_mode(&d).1, Some(UsbMode::Charging));
+        (app, d)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn port_startup_retries_after_two_seconds_and_stops_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, d) = failed_debug_startup(&dir).await;
+        let mut rt = app.state.lock().await;
+        d.set("/sys/class/udc/test.dwc3", "").unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        rt.tick_ports(&app).await;
+        assert_eq!(power::detect_usb_mode(&d).1, Some(UsbMode::Charging));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        rt.tick_ports(&app).await;
+        assert_eq!(power::detect_usb_mode(&d).1, Some(UsbMode::Debug));
+        assert_eq!(app.status().battery.usb_mode, Some(UsbMode::Debug));
+        assert!(matches!(rt.port_startup, PortStartup::Done));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn port_startup_stops_after_two_failed_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, d) = failed_debug_startup(&dir).await;
+        let mut rt = app.state.lock().await;
+        for expected in [1, 2] {
+            assert!(
+                matches!(rt.port_startup, PortStartup::Retry { failures, .. } if failures == expected)
+            );
+            tokio::time::advance(Duration::from_secs(2)).await;
+            rt.tick_ports(&app).await;
+        }
+        d.set("/sys/class/udc/test.dwc3", "").unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        rt.tick_ports(&app).await;
+        assert_eq!(power::detect_usb_mode(&d).1, Some(UsbMode::Charging));
+        assert!(matches!(rt.port_startup, PortStartup::Done));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_port_changes_cancel_pending_startup_retry() {
+        for request in [
+            IpcRequest::SetUsbMode {
+                mode: UsbMode::Rndis,
+            },
+            IpcRequest::SetPowerbankEnabled { enabled: true },
+            IpcRequest::SetPowerbankEnabled { enabled: false },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, d) = failed_debug_startup(&dir).await;
+            d.set("/sys/class/udc/test.dwc3", "").unwrap();
+            assert_eq!(app.dispatch(1, request).await, IpcResponse::Ok);
+            let mode = power::detect_usb_mode(&d);
+            let bank = d.number(BANK);
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let mut rt = app.state.lock().await;
+            assert!(matches!(rt.port_startup, PortStartup::Done));
+            rt.tick_ports(&app).await;
+            assert_eq!(power::detect_usb_mode(&d), mode);
+            assert_eq!(d.number(BANK), bank);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn sample_shuts_off_and_persists_while_network_lock_is_held() {
         for (path, value) in [(PCT, "15"), (TEMP, "530")] {

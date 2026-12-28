@@ -21,7 +21,7 @@ if [ "${MU5250_STOCK_FALLBACK:-0}" != 1 ] && [ "${2:-}" = boot ] && [ -x @BOOT@ 
     fi
     if [ "$(cat @DECISION@ 2>/dev/null)" = custom ]; then
         case "${1##*/}" in
-            S02rpmb.init|S03*|S04*|S05qrng.init|S05tz_log.init|\
+            S02rpmb.init|S03*|S04*|S05diag-router.init|S05qrng.init|S05tz_log.init|\
             S06smcinvoke.init|S07qcedev.init|S07sfsconfig.init|\
             S09boot|S09qseecomd.init|S09ssgtzd.init|\
             S10adbd.init|adbd.init|S10wlan-cnss.init|\

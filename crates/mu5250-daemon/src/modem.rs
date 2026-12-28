@@ -711,12 +711,14 @@ pub async fn observe_signal(app: App) {
                     nas.cell_location(),
                     sample_nr_ca(&mut zte, app.takeover(), nas::Zte::connect())
                 );
-                if ca.is_err() {
-                    zte = None;
-                }
                 if reg.is_err() && signals.is_err() && carriers.is_err() {
+                    if ca.is_err() {
+                        zte = None;
+                    }
                     break;
                 }
+                // NR-CA 和 QoS 使用不同的厂商消息，先尝试读取缓存再决定是否重连。
+                let ca_failed = ca.is_err();
                 if let Ok(info) = &reg {
                     if app.takeover() && !app.stopping() && info.timezone_minutes.is_some() {
                         if let Err(e) = time::apply_timezone(&Linux, info.timezone_minutes) {
@@ -741,7 +743,7 @@ pub async fn observe_signal(app: App) {
                     Some(client) => client.qos_info(rat).await,
                     None => Err(anyhow::anyhow!("ZTE 服务不可用")),
                 };
-                if qos.is_err() {
+                if ca_failed || qos.is_err() {
                     zte = None;
                 }
                 app.snapshot.send_modify(|s| {
@@ -965,6 +967,50 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_log_enable_still_reads_cached_nr_qos() {
+        use mu5250_qmi::{codec::TlvBuilder, mock::Mock};
+
+        let (client, mut io) = Mock::pair::<256>();
+        let mut zte = None;
+        let (info, ()) = tokio::join!(
+            async {
+                sample_nr_ca(&mut zte, true, async { Ok(client) })
+                    .await
+                    .unwrap();
+                zte.unwrap()
+                    .qos_info(Some(Rat::NrSa))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            },
+            async {
+                let enable = io
+                    .reply(0x000d, TlvBuilder::new().put(4, [1, 0, 3, 0]))
+                    .await;
+                assert_eq!(enable.tlvs.u32(1).unwrap(), 0x12);
+                io.reply(0x000b, TlvBuilder::new()).await;
+                io.reply(0x000d, TlvBuilder::new()).await;
+                let req = io.next().await;
+                assert_eq!(req.msg_id, 0x000d);
+                assert_eq!(req.tlvs.u32(1).unwrap(), 0x13);
+                assert_eq!(&req.tlvs.get(3).unwrap()[..3], &[0, 0xb8, 2]);
+                let mut packet = vec![0; 0x13];
+                packet.extend(
+                    hex::decode("2e020ac213000901000631200101ff01060601f4060064790006012041010108")
+                        .unwrap(),
+                );
+                let reply = TlvBuilder::new()
+                    .put(2, (packet.len() as u32).to_le_bytes())
+                    .put(3, packet);
+                io.emit(2, req.txn_id, req.msg_id, reply);
+            }
+        );
+        assert_eq!(info.qos_5qi, Some(8));
+        assert_eq!(info.ambr_dl_kbps, Some(500_000));
+        assert_eq!(info.ambr_ul_kbps, Some(100_000));
     }
 
     #[test]
