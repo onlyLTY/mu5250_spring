@@ -111,10 +111,29 @@ async fn clash(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        (Method::GET, "/proxies") => {
-            Json(json!({"proxies":{"中 🚀":{"type":"Selector","now":engine.selected}}}))
-                .into_response()
-        }
+        (Method::GET, "/proxies") => Json(json!({
+            "proxies": {
+                "DIRECT": {"type": "Direct"},
+                "港 / 1": {"type": "Shadowsocks", "history": [{"delay": 42}]},
+                "NodeA": {"type": "VMess", "history": [{"delay": 88}]},
+                "Auto / HK": {
+                    "type": "URLTest",
+                    "now": "NodeA",
+                    "all": ["NodeA", "港 / 1"]
+                },
+                "中 🚀": {
+                    "type": "Selector",
+                    "now": engine.selected,
+                    "all": ["港 / 1", "NodeA"]
+                },
+                "GLOBAL": {
+                    "type": "Selector",
+                    "now": "中 🚀",
+                    "all": ["Auto / HK", "中 🚀", "DIRECT"]
+                }
+            }
+        }))
+        .into_response(),
         (Method::PUT, "/proxies/%E4%B8%AD%20%F0%9F%9A%80") => {
             assert_eq!(data, json!({"name":"港 / 1"}));
             engine.selected = data["name"].as_str().unwrap().to_owned();
@@ -616,4 +635,185 @@ async fn proxy_routes_guard_upload_reload_select_and_measure() {
     mock.0.lock().unwrap().offline = true;
     assert_eq!(get("proxies").await.0, 502);
     assert_eq!(get(NODE).await.0, 502);
+}
+
+#[tokio::test]
+async fn ipc_tracks_proxy_configured_lifecycle_and_initial_state() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    assert_eq!(app.status().proxy, ProxyTelemetry::default());
+
+    app.import_proxy(Bytes::from_static(b"proxies: []"))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.status().proxy,
+        ProxyTelemetry {
+            running: false,
+            configured: true,
+            engine: Some(ProxyEngine::Mihomo),
+            mode: Some(ProxyMode::Rule),
+            current_node: None,
+        }
+    );
+
+    assert_eq!(
+        app.dispatch(
+            1,
+            IpcRequest::StartProxy {
+                engine: ProxyEngine::Mihomo,
+            },
+        )
+        .await,
+        IpcResponse::Ok
+    );
+    let running = app.status().proxy;
+    assert!(running.running);
+    assert!(running.configured);
+    assert_eq!(running.engine, Some(ProxyEngine::Mihomo));
+    assert_eq!(running.mode, Some(ProxyMode::Rule));
+
+    assert_eq!(
+        app.dispatch(2, IpcRequest::StopProxy).await,
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        app.status().proxy,
+        ProxyTelemetry {
+            running: false,
+            configured: true,
+            engine: Some(ProxyEngine::Mihomo),
+            mode: Some(ProxyMode::Rule),
+            current_node: None,
+        }
+    );
+
+    // 接管模式重启时若配置已存在，初始快照即标记 configured = true。
+    let restart_dir = tempfile::tempdir().unwrap();
+    let restarted = App::new_with_device(
+        Mode::Takeover,
+        restart_dir.path().join("config.toml"),
+        AppConfig::default(),
+        Box::new(mock),
+    )
+    .unwrap();
+    assert_eq!(
+        restarted.status().proxy,
+        ProxyTelemetry {
+            running: false,
+            configured: true,
+            engine: Some(ProxyEngine::Mihomo),
+            mode: Some(ProxyMode::Rule),
+            current_node: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn ipc_proxy_groups_select_and_group_delay_commands() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    for (id, req) in [
+        (1, IpcRequest::ListProxyGroups),
+        (
+            2,
+            IpcRequest::SelectProxyNode {
+                group: "中 🚀".into(),
+                node: "港 / 1".into(),
+            },
+        ),
+        (
+            3,
+            IpcRequest::MeasureProxyGroupDelay {
+                group: "Auto / HK".into(),
+            },
+        ),
+    ] {
+        let res = app.dispatch(id, req).await;
+        assert!(
+            matches!(
+                res,
+                IpcResponse::Error {
+                    code: ErrorCode::Busy,
+                    ref message,
+                } if message == "代理尚未运行，请先启动代理"
+            ),
+            "unexpected stopped response: {res:?}"
+        );
+    }
+
+    start_proxy(&app, &mock).await;
+
+    match app.dispatch(4, IpcRequest::ListProxyGroups).await {
+        IpcResponse::ProxyGroups { groups } => {
+            let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+            assert_eq!(names, vec!["中 🚀", "Auto / HK", "GLOBAL"]);
+            assert!(groups[0].selectable);
+            assert_eq!(groups[0].nodes.len(), 2);
+            assert_eq!(groups[0].nodes[0].name, "港 / 1");
+            assert_eq!(groups[0].nodes[0].kind, "Shadowsocks");
+            assert_eq!(groups[0].nodes[0].delay_ms, Some(42));
+            assert!(!groups[1].selectable);
+            assert_eq!(groups[1].now.as_deref(), Some("NodeA"));
+        }
+        other => panic!("unexpected list groups response: {other:?}"),
+    }
+
+    assert_eq!(
+        app.dispatch(
+            5,
+            IpcRequest::SelectProxyNode {
+                group: "中 🚀".into(),
+                node: "港 / 1".into(),
+            },
+        )
+        .await,
+        IpcResponse::Ok
+    );
+    let snap = app.status().proxy;
+    assert!(snap.running);
+    assert!(snap.configured);
+    assert_eq!(snap.current_node.as_deref(), Some("港 / 1"));
+
+    assert_eq!(
+        app.dispatch(
+            6,
+            IpcRequest::MeasureProxyGroupDelay {
+                group: "Auto / HK".into(),
+            },
+        )
+        .await,
+        IpcResponse::ProxyGroupDelays {
+            group: "Auto / HK".into(),
+            delays: vec![("NodeA".into(), 88)],
+        }
+    );
+    assert!(mock.0.lock().unwrap().requests.iter().any(|(m, u)| {
+        *m == Method::GET
+            && u == "/group/Auto%20%2F%20HK/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000"
+    }));
+}
+
+#[tokio::test]
+async fn monitor_mode_rejects_select_proxy_node_as_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::new(
+        Mode::Monitor,
+        dir.path().join("config.toml"),
+        AppConfig::default(),
+    )
+    .unwrap();
+    assert!(!app.status().proxy.configured);
+    assert!(matches!(
+        app.dispatch(
+            1,
+            IpcRequest::SelectProxyNode {
+                group: "中 🚀".into(),
+                node: "港 / 1".into(),
+            },
+        )
+        .await,
+        IpcResponse::Error {
+            code: ErrorCode::Unsupported,
+            ..
+        }
+    ));
 }

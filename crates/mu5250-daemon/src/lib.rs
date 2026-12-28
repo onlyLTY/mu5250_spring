@@ -102,6 +102,24 @@ fn sync_modem_settings(snapshot: &mut TelemetrySnapshot, c: &ModemConfig) {
     snapshot.modem.roaming_enabled = c.roaming;
 }
 
+fn proxy_configured(d: &dyn Device, c: &ProxyConfig) -> bool {
+    proxy::config_path(c).is_ok_and(|p| d.exists(&p))
+}
+
+fn stopped_proxy_telemetry(d: &dyn Device, c: &ProxyConfig) -> ProxyTelemetry {
+    if proxy_configured(d, c) {
+        ProxyTelemetry {
+            running: false,
+            configured: true,
+            engine: Some(c.engine),
+            mode: Some(c.mode),
+            current_node: None,
+        }
+    } else {
+        ProxyTelemetry::default()
+    }
+}
+
 impl App {
     pub fn new(mode: Mode, path: PathBuf, config: AppConfig) -> Result<Self> {
         Self::new_with_device(mode, path, config, Box::new(Linux))
@@ -119,6 +137,7 @@ impl App {
         let mut snapshot = TelemetrySnapshot::default();
         if mode == Mode::Takeover {
             snapshot.wifi.blacklist.clone_from(&config.wifi.blacklist);
+            snapshot.proxy = stopped_proxy_telemetry(&*device, &config.proxy);
         }
         sync_modem_settings(&mut snapshot, &config.modem);
         snapshot.system.boot_mode = if mode == Mode::Takeover {
@@ -460,7 +479,16 @@ impl App {
         next.proxy.subscription_url = url;
         next.proxy.config_updated_at =
             Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-        self.commit_settings(&next, Default::default()).await
+        self.commit_settings(&next, Default::default()).await?;
+        let status = stopped_proxy_telemetry(&*self.device, &next.proxy);
+        self.snapshot.send_modify(|s| {
+            if s.proxy.running {
+                s.proxy.configured = true;
+            } else {
+                s.proxy = status;
+            }
+        });
+        Ok(())
     }
     async fn clear_proxy_subscription(&self) -> Result<()> {
         let _state = self.state.lock().await;
@@ -573,6 +601,66 @@ impl App {
         ) {
             return error(ErrorCode::InvalidRequest, "请通过 IPC 连接订阅");
         }
+        if matches!(req, IpcRequest::ListProxyGroups) {
+            if self.stopping() {
+                return error(ErrorCode::Busy, "正在退出");
+            }
+            if !self.snapshot.borrow().proxy.running {
+                return error(ErrorCode::Busy, "代理尚未运行，请先启动代理");
+            }
+            return match self.controller.proxies().await {
+                Ok(raw) => IpcResponse::ProxyGroups {
+                    groups: proxy::parse_groups(&raw),
+                },
+                Err(e) => error(
+                    ErrorCode::Device,
+                    format!("读取代理节点失败，请检查代理控制器：{e:#}"),
+                ),
+            };
+        }
+        if let IpcRequest::MeasureProxyGroupDelay { group } = req {
+            if self.stopping() {
+                return error(ErrorCode::Busy, "正在退出");
+            }
+            if !self.snapshot.borrow().proxy.running {
+                return error(ErrorCode::Busy, "代理尚未运行，请先启动代理");
+            }
+            return match self
+                .controller
+                .group_delay(&group, "https://www.gstatic.com/generate_204", 5000)
+                .await
+            {
+                Ok(raw) => {
+                    let delays = raw
+                        .as_object()
+                        .map(|map| {
+                            map.iter()
+                                .filter_map(|(name, value)| {
+                                    let ms = u32::try_from(value.as_u64()?).ok()?;
+                                    (ms > 0).then(|| (name.clone(), ms))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    IpcResponse::ProxyGroupDelays { group, delays }
+                }
+                Err(e) => {
+                    let message = match e.downcast_ref::<reqwest::Error>() {
+                        Some(err)
+                            if err.is_timeout()
+                                || err.status() == Some(reqwest::StatusCode::GATEWAY_TIMEOUT) =>
+                        {
+                            "策略组测速超时，请检查节点或调整超时时间"
+                        }
+                        Some(err) if err.status() == Some(reqwest::StatusCode::BAD_REQUEST) => {
+                            "策略组测速请求被拒绝，请检查策略组和测速地址"
+                        }
+                        _ => "策略组测速失败，请检查代理控制器和策略组名称",
+                    };
+                    error(ErrorCode::Device, message)
+                }
+            };
+        }
         if !self.takeover()
             && matches!(
                 req,
@@ -592,6 +680,7 @@ impl App {
                     | IpcRequest::StartProxy { .. }
                     | IpcRequest::StopProxy
                     | IpcRequest::SetProxyMode { .. }
+                    | IpcRequest::SelectProxyNode { .. }
             )
         {
             return error(ErrorCode::Unsupported, "monitor 模式不接管网络、电源与屏幕");
@@ -782,20 +871,20 @@ impl Runtime {
         Ok(())
     }
 
-    fn stop_proxy(&mut self, app: &App, lan: &LanConfig) -> Result<()> {
+    fn stop_proxy(&mut self, app: &App, lan: &LanConfig, proxy: &ProxyConfig) -> Result<()> {
         // 即使 nft 更新失败，也要尝试恢复 DNS，并让下次巡检重试失败的步骤。
         let firewall = self.firewall.apply(&*app.device, &ProxyConfig::default());
         let dns = self.sync_dns(app, lan, false);
         self.services.stop("proxy");
-        app.snapshot
-            .send_modify(|s| s.proxy = ProxyTelemetry::default());
+        let status = stopped_proxy_telemetry(&*app.device, proxy);
+        app.snapshot.send_modify(|s| s.proxy = status);
         dns.and(firewall)
     }
 
     async fn proxy(&mut self, app: &App, cfg: &AppConfig, restart: bool) -> Result<()> {
         let c = &cfg.proxy;
         if restart || !c.enabled {
-            self.stop_proxy(app, &cfg.lan)?;
+            self.stop_proxy(app, &cfg.lan, c)?;
         }
         if !c.enabled {
             return Ok(());
@@ -816,12 +905,13 @@ impl Runtime {
         }
         .await;
         if let Err(e) = setup {
-            self.stop_proxy(app, &cfg.lan)?;
+            self.stop_proxy(app, &cfg.lan, c)?;
             return Err(e);
         }
         app.snapshot.send_modify(|s| {
             s.proxy = ProxyTelemetry {
                 running: true,
+                configured: true,
                 engine: Some(c.engine),
                 mode: Some(c.mode),
                 current_node: None,
@@ -875,7 +965,7 @@ impl Runtime {
         }
         // 在可能阻塞的拨号前处理进程退出，避免重拨期间客户端仍拿到 Fake-IP。
         if app.snapshot.borrow().proxy.running && !self.services.running("proxy") {
-            self.stop_proxy(app, &c.lan)?;
+            self.stop_proxy(app, &c.lan, &c.proxy)?;
         }
         let proxy_dns = app.snapshot.borrow().proxy.running && proxy::uses_proxy_dns(&c.proxy);
         self.sync_dns(app, &c.lan, proxy_dns)?;
@@ -936,6 +1026,12 @@ impl Runtime {
     async fn supervise_proxy(&mut self, app: &App, cfg: &AppConfig) -> Result<()> {
         let c = &cfg.proxy;
         if !c.enabled {
+            let status = stopped_proxy_telemetry(&*app.device, c);
+            app.snapshot.send_modify(|s| {
+                if !s.proxy.running {
+                    s.proxy = status;
+                }
+            });
             return Ok(());
         }
         if !self.services.running("proxy") {
@@ -943,6 +1039,7 @@ impl Runtime {
         }
         let health = async {
             let mut status = app.controller.status(c.engine).await?;
+            status.configured = true;
             if status.mode != Some(c.mode) {
                 app.controller.set_mode(c.mode).await?;
                 status.mode = Some(c.mode);
@@ -954,7 +1051,7 @@ impl Runtime {
         match health {
             Ok(status) => app.snapshot.send_modify(|s| s.proxy = status),
             Err(e) => {
-                self.stop_proxy(app, &cfg.lan)?;
+                self.stop_proxy(app, &cfg.lan, c)?;
                 return Err(e);
             }
         }
@@ -1186,6 +1283,20 @@ impl Runtime {
             }
             StopProxy => c.proxy.enabled = false,
             SetProxyMode { mode } => c.proxy.mode = mode,
+            SelectProxyNode { group, node } => {
+                if !app.snapshot.borrow().proxy.running {
+                    return Ok(error(ErrorCode::Busy, "代理尚未运行，请先启动代理"));
+                }
+                app.controller
+                    .select_proxy(&group, &node)
+                    .await
+                    .context("切换节点失败，请检查策略组和节点名称")?;
+                if let Ok(mut status) = app.controller.status(c.proxy.engine).await {
+                    status.configured = true;
+                    app.snapshot.send_modify(|s| s.proxy = status);
+                }
+                return Ok(IpcResponse::Ok);
+            }
             SwitchSimSlot { slot } => {
                 let connected = self.link.is_some();
                 if connected {
@@ -1232,7 +1343,9 @@ impl Runtime {
             | GetWifiCredentials
             | RegisterScreen
             | Subscribe { .. }
-            | Unsubscribe => unreachable!(),
+            | Unsubscribe
+            | ListProxyGroups
+            | MeasureProxyGroupDelay { .. } => unreachable!(),
             ListSms { .. }
             | MarkSmsRead { .. }
             | SendSms { .. }

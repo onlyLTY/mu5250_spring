@@ -83,6 +83,14 @@ pub enum IpcRequest {
     SetProxyMode {
         mode: ProxyMode,
     },
+    ListProxyGroups,
+    SelectProxyNode {
+        group: String,
+        node: String,
+    },
+    MeasureProxyGroupDelay {
+        group: String,
+    },
     GetSmsForward,
     SetSmsForward {
         enabled: bool,
@@ -173,6 +181,24 @@ pub enum ErrorCode {
     Internal,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyNodeItem {
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub delay_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyGroupInfo {
+    pub name: String,
+    pub kind: String,
+    pub selectable: bool,
+    pub now: Option<String>,
+    pub nodes: Vec<ProxyNodeItem>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmsForwardStatus {
     pub enabled: bool,
@@ -244,6 +270,13 @@ pub enum IpcResponse {
     EsimNotifications {
         slot: SimSlot,
         notifications: Vec<EsimNotification>,
+    },
+    ProxyGroups {
+        groups: Vec<ProxyGroupInfo>,
+    },
+    ProxyGroupDelays {
+        group: String,
+        delays: Vec<(String, u32)>,
     },
 }
 
@@ -360,6 +393,15 @@ impl IpcRequest {
                 "激活码要求提供确认码"
             }
             SetBrightness { percent } if *percent > 100 => "亮度百分比超出 0 至 100",
+            SelectProxyNode { group, node }
+                if matches!(group.as_str(), "" | "." | "..")
+                    || matches!(node.as_str(), "" | "." | "..") =>
+            {
+                "策略组与节点名称无效"
+            }
+            MeasureProxyGroupDelay { group } if matches!(group.as_str(), "" | "." | "..") => {
+                "策略组名称无效"
+            }
             _ => return Ok(()),
         };
         Err(IpcError::Invalid(reason))

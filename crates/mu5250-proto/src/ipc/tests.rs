@@ -103,6 +103,14 @@ fn all_requests_roundtrip() {
         SetProxyMode {
             mode: ProxyMode::Rule,
         },
+        ListProxyGroups,
+        SelectProxyNode {
+            group: "🚀 节点选择".into(),
+            node: "港 / 1".into(),
+        },
+        MeasureProxyGroupDelay {
+            group: "Auto / HK".into(),
+        },
         GetSmsForward,
         SetSmsForward {
             enabled: true,
@@ -245,6 +253,7 @@ fn snapshot() -> Box<TelemetrySnapshot> {
         },
         proxy: ProxyTelemetry {
             running: true,
+            configured: true,
             engine: Some(ProxyEngine::SingBox),
             mode: Some(ProxyMode::Rule),
             current_node: Some("node-1".into()),
@@ -325,6 +334,7 @@ fn old_snapshots_default_missing_fields() {
         .unwrap()
         .remove("rssi_dbm_x10");
     value["wifi"].as_object_mut().unwrap().remove("blacklist");
+    value["proxy"].as_object_mut().unwrap().remove("configured");
     let old: TelemetrySnapshot = serde_json::from_value(value).unwrap();
     assert!(old.modem.connected);
     assert_eq!(old.modem.apn, None);
@@ -336,6 +346,8 @@ fn old_snapshots_default_missing_fields() {
         (None, None, None)
     );
     assert!(old.wifi.blacklist.is_empty());
+    assert!(old.proxy.running);
+    assert!(!old.proxy.configured);
 }
 
 #[test]
@@ -483,6 +495,30 @@ fn all_responses_and_events_roundtrip() {
         IpcResponse::EsimNotifications {
             slot,
             notifications: vec![notification.clone()],
+        },
+        IpcResponse::ProxyGroups {
+            groups: vec![ProxyGroupInfo {
+                name: "🚀 节点选择".into(),
+                kind: "Selector".into(),
+                selectable: true,
+                now: Some("港 / 1".into()),
+                nodes: vec![
+                    ProxyNodeItem {
+                        name: "港 / 1".into(),
+                        kind: "Shadowsocks".into(),
+                        delay_ms: Some(42),
+                    },
+                    ProxyNodeItem {
+                        name: "DIRECT".into(),
+                        kind: "Direct".into(),
+                        delay_ms: None,
+                    },
+                ],
+            }],
+        },
+        IpcResponse::ProxyGroupDelays {
+            group: "Auto / HK".into(),
+            delays: vec![("NodeA".into(), 88), ("港 / 1".into(), 123)],
         },
     ] {
         roundtrip(IpcMessage::Response { id: 17, data });
@@ -648,4 +684,59 @@ fn older_power_and_system_snapshots_default_new_fields() {
             ..Default::default()
         }
     );
+}
+
+#[test]
+fn proxy_group_requests_and_defaults_validate_boundaries() {
+    let node: ProxyNodeItem = serde_json::from_str(r#"{"name":"NodeA"}"#).unwrap();
+    assert_eq!(
+        node,
+        ProxyNodeItem {
+            name: "NodeA".into(),
+            kind: String::new(),
+            delay_ms: None,
+        }
+    );
+    for (data, json) in [
+        (IpcRequest::ListProxyGroups, r#"{"op":"list_proxy_groups"}"#),
+        (
+            IpcRequest::SelectProxyNode {
+                group: "🚀 节点选择".into(),
+                node: "港 / 1".into(),
+            },
+            r#"{"op":"select_proxy_node","group":"🚀 节点选择","node":"港 / 1"}"#,
+        ),
+        (
+            IpcRequest::MeasureProxyGroupDelay {
+                group: "Auto / HK".into(),
+            },
+            r#"{"op":"measure_proxy_group_delay","group":"Auto / HK"}"#,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&data).unwrap(), json);
+        roundtrip(request(data));
+    }
+    for invalid in ["", ".", ".."] {
+        for op in [
+            IpcRequest::SelectProxyNode {
+                group: invalid.into(),
+                node: "NodeA".into(),
+            },
+            IpcRequest::SelectProxyNode {
+                group: "Proxy".into(),
+                node: invalid.into(),
+            },
+            IpcRequest::MeasureProxyGroupDelay {
+                group: invalid.into(),
+            },
+        ] {
+            let msg = request(op);
+            assert!(matches!(msg.encode_line(), Err(IpcError::Invalid(_))));
+            let line = format!("{}\n", serde_json::to_string(&msg).unwrap());
+            assert!(matches!(
+                IpcMessage::decode_line(line.as_bytes()),
+                Err(IpcError::Invalid(_))
+            ));
+        }
+    }
 }

@@ -8,7 +8,7 @@ use crate::wallpaper::{
 use mu5250_proto::{
     config::{ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth},
     esim::{EsimProfile, ProfileClass, ProfileState, SimKind, SimSlot, SimSlotInfo},
-    ipc::ErrorCode,
+    ipc::{ErrorCode, ProxyGroupInfo, ProxyNodeItem},
     sms::{SmsDirection, SmsMessage},
     telemetry::{
         CellTelemetry, DailyTraffic, DeviceIdentity, Rat, RunningMode, TelemetrySnapshot,
@@ -219,6 +219,7 @@ fn all_main_screens_subpages_and_special_screens_render_cleanly() {
         SubpageCheck { name: "sub10_3c", page: 10, area: (98, 76, 96, 60), check_dark: true },
         SubpageCheck { name: "sub11_identity", page: 11, area: (30, 62, 240, 140), check_dark: false },
         SubpageCheck { name: "sub12_usb", page: 12, area: (30, 120, 240, 260), check_dark: false },
+        SubpageCheck { name: "sub13_proxy", page: 13, area: (24, 58, 272, 200), check_dark: false },
     ];
     for SubpageCheck { name, page: sp, area, check_dark } in subpages {
         screen.ui.set_subpage(sp);
@@ -2660,4 +2661,324 @@ fn gesture_axis_lock_prevents_accidental_clicks_across_main_tabs_and_subpages() 
     assert_eq!(screen.ui.get_tab(), 0);
     assert_eq!(screen.ui.get_subpage(), 0);
     assert!(emitted.borrow().is_empty());
+}
+
+#[test]
+fn proxy_subpage_control_groups_emoji_nodes_and_delay_testing() {
+    let mut screen = Screen::new().unwrap();
+    model::sample(&screen.ui);
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    // 1. Unconfigured proxy hides Tab 1 entry; configured-but-stopped shows entry with "已停止"
+    let mut snap = TelemetrySnapshot::default();
+    snap.system.boot_mode = RunningMode::Custom;
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(snap.clone()),
+        }),
+    );
+    assert!(!screen.ui.get_has_proxy());
+    assert!(!screen.ui.get_proxy_running());
+
+    snap.proxy.configured = true;
+    snap.proxy.running = false;
+    snap.proxy.engine = Some(ProxyEngine::Mihomo);
+    snap.proxy.mode = Some(ProxyMode::Rule);
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(snap.clone()),
+        }),
+    );
+    assert!(screen.ui.get_has_proxy());
+    assert!(!screen.ui.get_proxy_running());
+    assert_eq!(screen.ui.get_proxy_info(), "已停止");
+    assert_eq!(screen.ui.get_proxy_engine_label(), "Mihomo");
+
+    // Tapping 代理分流 NavRow on Tab 1 navigates to subpage 13 without sending Action::Proxy
+    screen.ui.set_stock_mode(false);
+    screen.page(1);
+    screen.draw(true);
+    drag(&mut screen, (160, 400), (160, 280), 6);
+    emitted.borrow_mut().clear();
+    tap_at(&mut screen, 160, 418);
+    assert_eq!(screen.ui.get_subpage(), 13);
+    assert_eq!(screen.ui.get_subpage_prev(), 0);
+    assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 13)]);
+
+    // Opening subpage 13 while stopped does not send ListProxyGroups
+    assert_eq!(c.action(&screen.ui, Action::OpenSubpage, 13), None);
+    screen.draw(true);
+    export_frame_if_requested(&screen.frame, "sub13_proxy_stopped");
+    assert!(ink(&screen.frame, (24, 54, 272, 260)) > 120);
+
+    // 2. Start proxy -> sends StartProxy { engine: Mihomo }; Ok auto-fetches ListProxyGroups
+    let start_req = c.action(&screen.ui, Action::ProxyToggle, 1).unwrap();
+    assert_eq!(
+        start_req,
+        IpcRequest::StartProxy {
+            engine: ProxyEngine::Mihomo,
+        }
+    );
+    let follow = c.update(&screen.ui, Update::Reply(start_req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::ListProxyGroups]);
+    assert!(screen.ui.get_proxy_running());
+    assert!(screen.ui.get_proxy_loading());
+    assert_eq!(screen.ui.get_proxy_info(), "规则");
+
+    // 3. Switch mode (Direct / Rule / Global) -> sends SetProxyMode and auto-refreshes on subpage 13
+    for (idx, mode, label) in [
+        (0, ProxyMode::Direct, "直连"),
+        (2, ProxyMode::Global, "全局"),
+        (1, ProxyMode::Rule, "规则"),
+    ] {
+        let mode_req = c.action(&screen.ui, Action::Proxy, idx).unwrap();
+        assert_eq!(mode_req, IpcRequest::SetProxyMode { mode });
+        let follow = c.update(&screen.ui, Update::Reply(mode_req, IpcResponse::Ok));
+        assert_eq!(follow, vec![IpcRequest::ListProxyGroups]);
+        assert_eq!(screen.ui.get_proxy(), idx);
+        assert_eq!(screen.ui.get_proxy_info(), label);
+    }
+
+    // 4. Receive Mihomo groups with Emoji names & mixed protocols/delays
+    let raw_group_select = "🚀 节点选择";
+    let raw_group_auto = "⚡ 自动测速";
+    let raw_group_fallback = "🛡️ 故障转移";
+    let raw_node_sg = "🇸🇬 新加坡 AWS · IX";
+    let raw_node_hk = "🇭🇰 香港 BGP 01";
+    let raw_node_jp = "🇯🇵 日本 东京 02";
+    let raw_node_us = "🇺🇸 美国 硅谷 03";
+
+    let sample_groups = vec![
+        ProxyGroupInfo {
+            name: raw_group_select.into(),
+            kind: "Selector".into(),
+            selectable: true,
+            now: Some(raw_node_hk.into()),
+            nodes: vec![
+                ProxyNodeItem {
+                    name: raw_node_hk.into(),
+                    kind: "VLESS".into(),
+                    delay_ms: Some(64),
+                },
+                ProxyNodeItem {
+                    name: raw_node_sg.into(),
+                    kind: "Trojan".into(),
+                    delay_ms: Some(182),
+                },
+                ProxyNodeItem {
+                    name: raw_node_jp.into(),
+                    kind: "Shadowsocks".into(),
+                    delay_ms: Some(465),
+                },
+                ProxyNodeItem {
+                    name: raw_node_us.into(),
+                    kind: "Hysteria2".into(),
+                    delay_ms: None,
+                },
+                ProxyNodeItem {
+                    name: "DIRECT".into(),
+                    kind: "Direct".into(),
+                    delay_ms: None,
+                },
+            ],
+        },
+        ProxyGroupInfo {
+            name: raw_group_auto.into(),
+            kind: "URLTest".into(),
+            selectable: false,
+            now: Some(raw_node_hk.into()),
+            nodes: vec![
+                ProxyNodeItem {
+                    name: raw_node_hk.into(),
+                    kind: "VLESS".into(),
+                    delay_ms: Some(58),
+                },
+                ProxyNodeItem {
+                    name: raw_node_sg.into(),
+                    kind: "Trojan".into(),
+                    delay_ms: Some(128),
+                },
+            ],
+        },
+        ProxyGroupInfo {
+            name: raw_group_fallback.into(),
+            kind: "Fallback".into(),
+            selectable: false,
+            now: Some(raw_node_hk.into()),
+            nodes: vec![ProxyNodeItem {
+                name: raw_node_hk.into(),
+                kind: "VLESS".into(),
+                delay_ms: Some(64),
+            }],
+        },
+    ];
+
+    c.update(
+        &screen.ui,
+        Update::Reply(
+            IpcRequest::ListProxyGroups,
+            IpcResponse::ProxyGroups {
+                groups: sample_groups,
+            },
+        ),
+    );
+    assert!(!screen.ui.get_proxy_loading());
+    assert_eq!(screen.ui.get_proxy_groups().row_count(), 3);
+    assert_eq!(screen.ui.get_proxy_groups().row_data(0).unwrap().label, "节点选择");
+    assert_eq!(screen.ui.get_proxy_groups().row_data(1).unwrap().label, "自动测速");
+    assert_eq!(screen.ui.get_proxy_groups().row_data(2).unwrap().label, "故障转移");
+    assert_eq!(screen.ui.get_proxy_group_meta(), "手动选择 · 5 节点");
+    assert_eq!(screen.ui.get_proxy_group_now(), "香港 BGP 01");
+    assert_eq!(screen.ui.get_proxy_current_node(), "香港 BGP 01");
+    assert_eq!(screen.ui.get_proxy_nodes().row_count(), 5);
+    assert_eq!(
+        screen.ui.get_proxy_nodes().row_data(1).unwrap().label,
+        "新加坡 AWS · IX"
+    );
+    assert_eq!(screen.ui.get_proxy_nodes().row_data(4).unwrap().badge, "直连");
+
+    // 5. Clicking node 1 sends ORIGINAL UTF-8 Emoji names over IPC, while UI renders readable names
+    let select_req = c.action(&screen.ui, Action::ProxySelectNode, 1).unwrap();
+    assert_eq!(
+        select_req,
+        IpcRequest::SelectProxyNode {
+            group: raw_group_select.into(),
+            node: raw_node_sg.into(),
+        }
+    );
+    c.update(&screen.ui, Update::Reply(select_req, IpcResponse::Ok));
+    assert_eq!(screen.ui.get_toast(), "已切换节点");
+    assert!(screen.ui.get_proxy_nodes().row_data(1).unwrap().selected);
+    assert!(!screen.ui.get_proxy_nodes().row_data(0).unwrap().selected);
+    assert_eq!(screen.ui.get_proxy_group_now(), "新加坡 AWS · IX");
+    assert_eq!(screen.ui.get_proxy_current_node(), "新加坡 AWS · IX");
+
+    // 6. Measure delay: sends raw group name, blocks duplicate taps, updates green/amber/red/timeout tones
+    let delay_req = c.action(&screen.ui, Action::ProxyMeasureDelay, 0).unwrap();
+    assert_eq!(
+        delay_req,
+        IpcRequest::MeasureProxyGroupDelay {
+            group: raw_group_select.into(),
+        }
+    );
+    assert!(screen.ui.get_proxy_testing());
+    assert_eq!(c.action(&screen.ui, Action::ProxyMeasureDelay, 0), None);
+
+    c.update(
+        &screen.ui,
+        Update::Reply(
+            delay_req,
+            IpcResponse::ProxyGroupDelays {
+                group: raw_group_select.into(),
+                delays: vec![
+                    (raw_node_hk.into(), 64),
+                    (raw_node_sg.into(), 218),
+                    (raw_node_jp.into(), 520),
+                ],
+            },
+        ),
+    );
+    assert!(!screen.ui.get_proxy_testing());
+    assert_eq!(screen.ui.get_toast(), "测速完成");
+    let n0 = screen.ui.get_proxy_nodes().row_data(0).unwrap();
+    let n1 = screen.ui.get_proxy_nodes().row_data(1).unwrap();
+    let n2 = screen.ui.get_proxy_nodes().row_data(2).unwrap();
+    let n3 = screen.ui.get_proxy_nodes().row_data(3).unwrap();
+    let n4 = screen.ui.get_proxy_nodes().row_data(4).unwrap();
+    assert_eq!((n0.badge.as_str(), n0.badge_tone), ("64ms", 1));
+    assert_eq!((n1.badge.as_str(), n1.badge_tone), ("218ms", 2));
+    assert_eq!((n2.badge.as_str(), n2.badge_tone), ("520ms", 3));
+    assert_eq!((n3.badge.as_str(), n3.badge_tone), ("超时", 3));
+    assert_eq!((n4.badge.as_str(), n4.badge_tone), ("直连", 0));
+
+    // Render running preview frame (clear toast first so header & cards are completely unobstructed)
+    screen.ui.set_toast("".into());
+    screen.draw(true);
+    export_frame_if_requested(&screen.frame, "sub13_proxy_running");
+    assert!(ink(&screen.frame, (24, 300, 272, 160)) > 100);
+
+    // 7. Switching to non-Selector group (URLTest) is local and tapping a node only shows a hint
+    assert_eq!(c.action(&screen.ui, Action::ProxySelectGroup, 1), None);
+    assert_eq!(screen.ui.get_proxy_group_selected(), 1);
+    assert_eq!(screen.ui.get_proxy_group_meta(), "自动测速 · 2 节点");
+    assert!(!screen.ui.get_proxy_group_selectable());
+    assert_eq!(c.action(&screen.ui, Action::ProxySelectNode, 0), None);
+    assert_eq!(screen.ui.get_toast(), "该策略组为自动托管");
+
+    // 8. Monitor (stock) mode blocks write actions (toggle, mode, node select)
+    screen.ui.set_stock_mode(true);
+    assert_eq!(c.action(&screen.ui, Action::ProxyToggle, 0), None);
+    assert_eq!(c.action(&screen.ui, Action::Proxy, 0), None);
+    assert_eq!(c.action(&screen.ui, Action::ProxySelectGroup, 0), None);
+    assert_eq!(c.action(&screen.ui, Action::ProxySelectNode, 0), None);
+    screen.ui.set_stock_mode(false);
+
+    // 9. Entering subpage 13 while running auto-requests ListProxyGroups
+    assert_eq!(
+        c.action(&screen.ui, Action::OpenSubpage, 13),
+        Some(IpcRequest::ListProxyGroups)
+    );
+    assert!(screen.ui.get_proxy_loading());
+
+    // Disconnect clears loading/testing flags cleanly
+    screen.ui.set_proxy_testing(true);
+    c.update(&screen.ui, Update::Connected(false));
+    assert!(!screen.ui.get_proxy_loading());
+    assert!(!screen.ui.get_proxy_testing());
+
+    // 10. Stopping proxy clears cached groups & resets status
+    c.update(&screen.ui, Update::Connected(true));
+    snap.proxy.running = true;
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(snap.clone()),
+        }),
+    );
+    c.update(
+        &screen.ui,
+        Update::Reply(
+            IpcRequest::ListProxyGroups,
+            IpcResponse::ProxyGroups {
+                groups: vec![ProxyGroupInfo {
+                    name: raw_group_select.into(),
+                    kind: "Selector".into(),
+                    selectable: true,
+                    now: Some(raw_node_sg.into()),
+                    nodes: vec![ProxyNodeItem {
+                        name: raw_node_sg.into(),
+                        kind: "Trojan".into(),
+                        delay_ms: Some(88),
+                    }],
+                }],
+            },
+        ),
+    );
+    assert_eq!(screen.ui.get_proxy_groups().row_count(), 1);
+
+    let stop_req = c.action(&screen.ui, Action::ProxyToggle, 0).unwrap();
+    assert_eq!(stop_req, IpcRequest::StopProxy);
+    c.update(&screen.ui, Update::Reply(stop_req, IpcResponse::Ok));
+    assert!(!screen.ui.get_proxy_running());
+    assert_eq!(screen.ui.get_proxy_info(), "已停止");
+    assert_eq!(screen.ui.get_proxy_groups().row_count(), 0);
+    assert_eq!(screen.ui.get_proxy_nodes().row_count(), 0);
+
+    // Back gesture from subpage 13 returns to subpage 0 while preserving tab == 1
+    screen.ui.set_tab(1);
+    screen.ui.set_subpage(13);
+    screen.ui.set_subpage_prev(0);
+    screen.draw(true);
+    drag(&mut screen, (14, 240), (110, 244), 6);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert_eq!(screen.ui.get_tab(), 1);
 }

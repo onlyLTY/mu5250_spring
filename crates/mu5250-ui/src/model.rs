@@ -1,6 +1,10 @@
+#[cfg(any(test, target_os = "linux"))]
+use crate::{ProxyGroupRow, ProxyNodeRow};
 use crate::{graphics, wallpaper, ClientRow, MainWindow, ProfileRow, SmsRow};
+#[cfg(any(test, target_os = "linux"))]
+use mu5250_proto::ipc::{ProxyGroupInfo, ProxyNodeItem};
 use mu5250_proto::{
-    config::{ChargePolicy, ProxyMode, UsbMode, WifiBand, WifiBandwidth},
+    config::{ChargePolicy, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth},
     esim::{EsimProfile, ProfileState, SimSlot},
     sms::{SmsDirection, SmsMessage},
     telemetry::{
@@ -1099,17 +1103,30 @@ pub fn telemetry_with_history_flag(
     wifi_clients(ui, &s.wifi.clients, &s.wifi.blacklist);
 
     // Proxy
-    let has_proxy = s.proxy.running || s.proxy.engine.is_some() || s.proxy.mode.is_some();
+    let has_proxy = s.proxy.running
+        || s.proxy.configured
+        || s.proxy.engine.is_some()
+        || s.proxy.mode.is_some();
     ui.set_has_proxy(has_proxy);
+    ui.set_proxy_running(s.proxy.running);
+    ui.set_proxy_engine_label(proxy_engine_label(s.proxy.engine.unwrap_or_default()).into());
     ui.set_proxy(s.proxy.mode.map_or(-1, |m| m as i32));
     let proxy_info = match (s.proxy.running, s.proxy.mode) {
-        (false, _) => "代理已关",
-        (true, Some(ProxyMode::Direct)) => "直连",
-        (true, Some(ProxyMode::Rule)) => "规则",
-        (true, Some(ProxyMode::Global)) => "全局",
-        (true, None) => "代理已开",
+        (false, _) => "已停止",
+        (true, Some(mode)) => proxy_mode_label(mode),
+        (true, None) => "运行中",
     };
     ui.set_proxy_info(proxy_info.into());
+    let current_node = if s.proxy.running {
+        s.proxy
+            .current_node
+            .as_deref()
+            .map(|n| readable(n, ""))
+            .unwrap_or_default()
+    } else {
+        SharedString::new()
+    };
+    ui.set_proxy_current_node(current_node);
 
     // SIM / eSIM / Boot mode
     let esim_name = s.modem.active_esim_profile.as_deref().unwrap_or_default();
@@ -1154,6 +1171,156 @@ pub fn telemetry_with_history_flag(
     };
     ui.set_status_subtitle(subtitle.into());
     sync_status_title(ui);
+}
+
+pub fn proxy_engine_label(engine: ProxyEngine) -> &'static str {
+    match engine {
+        ProxyEngine::Mihomo => "Mihomo",
+        ProxyEngine::SingBox => "sing-box",
+    }
+}
+
+pub fn proxy_mode_label(mode: ProxyMode) -> &'static str {
+    match mode {
+        ProxyMode::Direct => "直连",
+        ProxyMode::Rule => "规则",
+        ProxyMode::Global => "全局",
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub fn proxy_group_kind_label(kind: &str) -> &'static str {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "selector" => "手动选择",
+        "urltest" | "url-test" => "自动测速",
+        "fallback" => "故障转移",
+        "loadbalance" | "load-balance" => "负载均衡",
+        "relay" => "链式代理",
+        _ => "策略组",
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub fn is_proxy_node_testable(node: &ProxyNodeItem) -> bool {
+    let kind = node.kind.trim().to_ascii_lowercase();
+    let name = node.name.trim();
+    !matches!(
+        kind.as_str(),
+        "direct" | "reject" | "rejectdrop" | "pass" | "compatible"
+    ) && !name.eq_ignore_ascii_case("DIRECT")
+        && !name.eq_ignore_ascii_case("REJECT")
+        && !name.eq_ignore_ascii_case("PASS")
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub fn proxy_node_kind_badge(kind: &str) -> SharedString {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "" => SharedString::new(),
+        "direct" => "直连".into(),
+        "reject" | "rejectdrop" => "拒绝".into(),
+        "pass" => "放行".into(),
+        "compatible" => "兼容".into(),
+        "selector" => "策略组".into(),
+        "urltest" | "url-test" => "自动".into(),
+        "fallback" => "回退".into(),
+        "loadbalance" | "load-balance" => "均衡".into(),
+        "shadowsocks" | "ss" => "SS".into(),
+        "shadowsocksr" | "ssr" => "SSR".into(),
+        "vmess" => "VMess".into(),
+        "vless" => "VLESS".into(),
+        "trojan" => "Trojan".into(),
+        "hysteria" => "Hy".into(),
+        "hysteria2" => "Hy2".into(),
+        "tuic" => "TUIC".into(),
+        "wireguard" => "WG".into(),
+        "anytls" => "AnyTLS".into(),
+        "socks5" => "SOCKS".into(),
+        "http" => "HTTP".into(),
+        "relay" => "中继".into(),
+        other => {
+            let clean = readable(other, "");
+            let short: String = clean.chars().take(6).collect();
+            short.into()
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub fn proxy_groups(
+    ui: &MainWindow,
+    groups: &[ProxyGroupInfo],
+    selected: usize,
+    timeouts: &HashSet<(String, String)>,
+) {
+    if groups.is_empty() {
+        ui.set_proxy_groups(Rc::new(VecModel::<ProxyGroupRow>::default()).into());
+        ui.set_proxy_group_selected(0);
+        ui.set_proxy_group_meta(SharedString::new());
+        ui.set_proxy_group_now(SharedString::new());
+        ui.set_proxy_group_selectable(false);
+        ui.set_proxy_nodes(Rc::new(VecModel::<ProxyNodeRow>::default()).into());
+        return;
+    }
+
+    let sel = selected.min(groups.len() - 1);
+    let group_rows: Vec<ProxyGroupRow> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let fallback = format!("策略组 {}", i + 1);
+            ProxyGroupRow {
+                label: readable(&g.name, &fallback),
+                selected: i == sel,
+            }
+        })
+        .collect();
+
+    let current = &groups[sel];
+    let kind_label = proxy_group_kind_label(&current.kind);
+    let meta = format!("{kind_label} · {} 节点", current.nodes.len());
+    let now_label = current
+        .now
+        .as_deref()
+        .map(|n| readable(n, ""))
+        .unwrap_or_default();
+
+    let node_rows: Vec<ProxyNodeRow> = current
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let fallback = format!("节点 {}", i + 1);
+            let is_selected = current.now.as_deref() == Some(node.name.as_str());
+            let is_timeout = timeouts.contains(&(current.name.clone(), node.name.clone()));
+            let (badge, badge_tone) = match node.delay_ms {
+                Some(ms) if ms > 0 => {
+                    let tone = if ms < 150 {
+                        1
+                    } else if ms <= 400 {
+                        2
+                    } else {
+                        3
+                    };
+                    (SharedString::from(format!("{ms}ms")), tone)
+                }
+                _ if is_timeout => (SharedString::from("超时"), 3),
+                _ => (proxy_node_kind_badge(&node.kind), 0),
+            };
+            ProxyNodeRow {
+                label: readable(&node.name, &fallback),
+                selected: is_selected,
+                badge,
+                badge_tone,
+            }
+        })
+        .collect();
+
+    ui.set_proxy_groups(Rc::new(VecModel::from(group_rows)).into());
+    ui.set_proxy_group_selected(sel as i32);
+    ui.set_proxy_group_meta(meta.into());
+    ui.set_proxy_group_now(now_label);
+    ui.set_proxy_group_selectable(current.selectable);
+    ui.set_proxy_nodes(Rc::new(VecModel::from(node_rows)).into());
 }
 
 pub fn profiles(ui: &MainWindow, items: &[EsimProfile]) {

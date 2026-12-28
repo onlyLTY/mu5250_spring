@@ -5,11 +5,13 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use mu5250_proto::{
     config::{ProxyConfig, ProxyEngine, ProxyMode},
+    ipc::{ProxyGroupInfo, ProxyNodeItem},
     telemetry::ProxyTelemetry,
 };
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr},
     path::Path,
     time::Duration,
@@ -270,11 +272,145 @@ impl Controller {
         let current_node = current(&proxies["proxies"], mode);
         Ok(ProxyTelemetry {
             running: true,
+            configured: true,
             engine: Some(engine),
             mode: Some(mode),
             current_node,
         })
     }
+}
+
+fn is_policy_group_type(kind: &str) -> bool {
+    matches!(kind, "Selector" | "URLTest" | "Fallback" | "LoadBalance")
+}
+
+fn is_builtin_proxy_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    )
+}
+
+fn is_primary_selector_name(name: &str) -> bool {
+    let stripped = name
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(
+        stripped.as_str(),
+        "proxy"
+            | "select"
+            | "main"
+            | "节点选择"
+            | "手动选择"
+            | "手动切换"
+            | "选择节点"
+            | "代理选择"
+            | "默认代理"
+            | "默认节点"
+    )
+}
+
+fn latest_history_delay(obj: &Value) -> Option<u32> {
+    let history = obj.get("history")?.as_array()?;
+    let last_delay = history
+        .iter()
+        .rev()
+        .find_map(|entry| entry.get("delay").filter(|v| v.is_number()))?;
+    delay_ms(last_delay).filter(|&d| d > 0)
+}
+
+pub fn parse_groups(raw: &Value) -> Vec<ProxyGroupInfo> {
+    let Some(map) = raw.get("proxies").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut global_order = HashMap::new();
+    if let Some(all) = map
+        .get("GLOBAL")
+        .and_then(|g| g.get("all"))
+        .and_then(Value::as_array)
+    {
+        for (idx, item) in all.iter().enumerate() {
+            if let Some(name) = item.as_str() {
+                global_order.entry(name).or_insert(idx);
+            }
+        }
+    }
+
+    let mut groups = Vec::new();
+    for (name, obj) in map {
+        let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_policy_group_type(kind) || is_builtin_proxy_name(name) {
+            continue;
+        }
+        let now = obj
+            .get("now")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let nodes = obj
+            .get("all")
+            .and_then(Value::as_array)
+            .map(|all| {
+                all.iter()
+                    .filter_map(Value::as_str)
+                    .map(|node_name| {
+                        let node_obj = map.get(node_name);
+                        ProxyNodeItem {
+                            name: node_name.to_owned(),
+                            kind: node_obj
+                                .and_then(|v| v.get("type"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            delay_ms: node_obj.and_then(latest_history_delay),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        groups.push(ProxyGroupInfo {
+            name: name.clone(),
+            kind: kind.to_owned(),
+            selectable: kind == "Selector",
+            now,
+            nodes,
+        });
+    }
+
+    groups.sort_by(|a, b| {
+        let a_global = a.name == "GLOBAL";
+        let b_global = b.name == "GLOBAL";
+        a_global.cmp(&b_global).then_with(|| {
+            match (
+                global_order.get(a.name.as_str()),
+                global_order.get(b.name.as_str()),
+            ) {
+                (Some(ai), Some(bi)) => ai.cmp(bi),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.name.cmp(&b.name),
+            }
+        })
+    });
+
+    let primary_idx = groups
+        .iter()
+        .position(|g| g.selectable && g.name != "GLOBAL" && is_primary_selector_name(&g.name))
+        .or_else(|| {
+            groups
+                .iter()
+                .position(|g| g.selectable && g.name != "GLOBAL")
+        });
+    if let Some(idx) = primary_idx {
+        if idx > 0 {
+            let primary = groups.remove(idx);
+            groups.insert(0, primary);
+        }
+    }
+
+    groups
 }
 fn current(nodes: &Value, mode: ProxyMode) -> Option<String> {
     if mode == ProxyMode::Direct {
@@ -909,5 +1045,136 @@ mod tests {
             .unwrap(),
             "node"
         );
+    }
+
+    #[test]
+    fn parse_groups_orders_filters_and_preserves_utf8_and_history_delays() {
+        let raw = json!({
+            "proxies": {
+                "DIRECT": {"type": "Direct"},
+                "REJECT": {"type": "Reject"},
+                "PASS": {"type": "Pass"},
+                "COMPATIBLE": {"type": "Compatible"},
+                "REJECT-DROP": {"type": "RejectDrop"},
+                "🇭🇰 香港 01": {
+                    "type": "Shadowsocks",
+                    "history": [
+                        {"time": "2026-01-01T00:00:00Z", "delay": 120},
+                        {"time": "2026-01-01T00:01:00Z", "delay": 45}
+                    ]
+                },
+                "🇺🇸 美国 / 02": {
+                    "type": "VMess",
+                    "history": [
+                        {"time": "2026-01-01T00:00:00Z", "delay": 95},
+                        {"time": "2026-01-01T00:01:00Z", "delay": 0}
+                    ]
+                },
+                "🇯🇵 日本": {
+                    "type": "Trojan",
+                    "history": []
+                },
+                "♻️ 自动选择": {
+                    "type": "URLTest",
+                    "now": "🇭🇰 香港 01",
+                    "all": ["🇭🇰 香港 01", "🇺🇸 美国 / 02"]
+                },
+                "🚀 节点选择": {
+                    "type": "Selector",
+                    "now": "♻️ 自动选择",
+                    "all": ["♻️ 自动选择", "🇭🇰 香港 01", "🇺🇸 美国 / 02", "🇯🇵 日本", "MissingNode"]
+                },
+                "📺 流媒体": {
+                    "type": "Selector",
+                    "now": "🇭🇰 香港 01",
+                    "all": ["🇭🇰 香港 01", "DIRECT"]
+                },
+                "Z-Extra": {
+                    "type": "LoadBalance",
+                    "now": "",
+                    "all": ["🇭🇰 香港 01"]
+                },
+                "A-Fallback": {
+                    "type": "Fallback",
+                    "now": "🇯🇵 日本",
+                    "all": ["🇯🇵 日本"]
+                },
+                "GLOBAL": {
+                    "type": "Selector",
+                    "now": "🚀 节点选择",
+                    "all": ["♻️ 自动选择", "📺 流媒体", "🚀 节点选择", "DIRECT"]
+                }
+            }
+        });
+
+        let groups = parse_groups(&raw);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "🚀 节点选择",
+                "♻️ 自动选择",
+                "📺 流媒体",
+                "A-Fallback",
+                "Z-Extra",
+                "GLOBAL",
+            ]
+        );
+
+        let primary = &groups[0];
+        assert_eq!(primary.kind, "Selector");
+        assert!(primary.selectable);
+        assert_eq!(primary.now.as_deref(), Some("♻️ 自动选择"));
+        assert_eq!(
+            primary.nodes,
+            vec![
+                ProxyNodeItem {
+                    name: "♻️ 自动选择".into(),
+                    kind: "URLTest".into(),
+                    delay_ms: None,
+                },
+                ProxyNodeItem {
+                    name: "🇭🇰 香港 01".into(),
+                    kind: "Shadowsocks".into(),
+                    delay_ms: Some(45),
+                },
+                ProxyNodeItem {
+                    name: "🇺🇸 美国 / 02".into(),
+                    kind: "VMess".into(),
+                    delay_ms: None,
+                },
+                ProxyNodeItem {
+                    name: "🇯🇵 日本".into(),
+                    kind: "Trojan".into(),
+                    delay_ms: None,
+                },
+                ProxyNodeItem {
+                    name: "MissingNode".into(),
+                    kind: String::new(),
+                    delay_ms: None,
+                },
+            ]
+        );
+
+        assert!(!groups[1].selectable);
+        assert_eq!(groups[1].kind, "URLTest");
+        assert_eq!(groups[4].now, None);
+        assert_eq!(groups[5].name, "GLOBAL");
+        assert!(groups[5].selectable);
+    }
+
+    #[test]
+    fn parse_groups_promotes_first_non_global_selector_when_no_common_name_matches() {
+        let raw = json!({
+            "proxies": {
+                "Auto": {"type": "URLTest", "now": "N1", "all": ["N1"]},
+                "Custom Select 🚀": {"type": "Selector", "now": "N1", "all": ["N1"]},
+                "GLOBAL": {"type": "Selector", "now": "Auto", "all": ["Auto", "Custom Select 🚀"]}
+            }
+        });
+        let groups = parse_groups(&raw);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["Custom Select 🚀", "Auto", "GLOBAL"]);
+        assert!(parse_groups(&json!({})).is_empty());
     }
 }

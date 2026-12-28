@@ -6,18 +6,18 @@ use crate::{
 };
 use mu5250_proto::{
     config::{
-        BandSelection, ChargePolicy, NetworkMode, ProxyMode, UsbMode, WifiBand, WifiBandwidth,
-        WifiConfig,
+        BandSelection, ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, UsbMode, WifiBand,
+        WifiBandwidth, WifiConfig,
     },
     esim::{EsimProfile, SimKind, SimSlot, SimSlotInfo},
-    ipc::ErrorCode,
+    ipc::{ErrorCode, ProxyGroupInfo},
     sms::{SmsDirection, SmsMessage},
     telemetry::{DeviceIdentity, TrafficHistory, WifiClient},
     IpcEvent, IpcRequest, IpcResponse,
 };
 use slint::Model;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -40,6 +40,14 @@ pub struct Controller {
     traffic_history: Option<TrafficHistory>,
     last_traffic_bytes: Option<(u64, u64)>,
     device_identity: Option<DeviceIdentity>,
+    proxy_running: bool,
+    proxy_engine: ProxyEngine,
+    proxy_groups: Vec<ProxyGroupInfo>,
+    proxy_group_selected: usize,
+    proxy_timeouts: HashSet<(String, String)>,
+    proxy_loading: bool,
+    proxy_testing: bool,
+    proxy_refresh_manual: bool,
     refresh_pending: bool,
     sms_refresh_pending: bool,
     traffic_refresh_pending: bool,
@@ -73,6 +81,14 @@ impl Default for Controller {
             traffic_history: None,
             last_traffic_bytes: None,
             device_identity: None,
+            proxy_running: false,
+            proxy_engine: ProxyEngine::Mihomo,
+            proxy_groups: Vec::new(),
+            proxy_group_selected: 0,
+            proxy_timeouts: HashSet::new(),
+            proxy_loading: false,
+            proxy_testing: false,
+            proxy_refresh_manual: false,
             refresh_pending: false,
             sms_refresh_pending: false,
             traffic_refresh_pending: false,
@@ -233,8 +249,25 @@ impl Controller {
                     1 => Some(GetWifiCredentials),
                     4 => Some(GetTrafficHistory),
                     9..=11 => Some(GetDeviceIdentity),
+                    13 if self.proxy_running || ui.get_proxy_running() => {
+                        self.proxy_loading = true;
+                        ui.set_proxy_loading(true);
+                        Some(ListProxyGroups)
+                    }
                     _ => None,
                 };
+            }
+            Action::ProxySelectGroup => {
+                if index < self.proxy_groups.len() {
+                    self.proxy_group_selected = index;
+                    model::proxy_groups(
+                        ui,
+                        &self.proxy_groups,
+                        self.proxy_group_selected,
+                        &self.proxy_timeouts,
+                    );
+                }
+                return None;
             }
             Action::ReadSms => {
                 return self.mark_sms_index_read(ui, index);
@@ -374,9 +407,64 @@ impl Controller {
                 let mac = self.wifi_blacklist.get(index)?.clone();
                 UnblockWifiClient { mac }
             }
-            Action::Proxy => SetProxyMode {
-                mode: *PROXIES.get(index)?,
-            },
+            Action::Proxy => {
+                if ui.get_stock_mode() {
+                    return None;
+                }
+                SetProxyMode {
+                    mode: *PROXIES.get(index)?,
+                }
+            }
+            Action::ProxyToggle => {
+                if ui.get_stock_mode() {
+                    return None;
+                }
+                if value != 0 {
+                    self.toast(ui, "正在启动代理...", false);
+                    return Some(StartProxy {
+                        engine: self.proxy_engine,
+                    });
+                } else {
+                    self.toast(ui, "正在停止代理...", false);
+                    return Some(StopProxy);
+                }
+            }
+            Action::ProxyRefresh => {
+                if !self.proxy_running && !ui.get_proxy_running() {
+                    return None;
+                }
+                self.proxy_loading = true;
+                self.proxy_refresh_manual = true;
+                ui.set_proxy_loading(true);
+                ListProxyGroups
+            }
+            Action::ProxySelectNode => {
+                if ui.get_stock_mode() {
+                    return None;
+                }
+                let group = self.proxy_groups.get(self.proxy_group_selected)?;
+                if !group.selectable {
+                    self.toast(ui, "该策略组为自动托管", false);
+                    return None;
+                }
+                let group_name = group.name.clone();
+                let node_name = group.nodes.get(index)?.name.clone();
+                self.toast(ui, "正在切换节点...", false);
+                return Some(SelectProxyNode {
+                    group: group_name,
+                    node: node_name,
+                });
+            }
+            Action::ProxyMeasureDelay => {
+                if self.proxy_testing || (!self.proxy_running && !ui.get_proxy_running()) {
+                    return None;
+                }
+                let group_name = self.proxy_groups.get(self.proxy_group_selected)?.name.clone();
+                self.proxy_testing = true;
+                ui.set_proxy_testing(true);
+                self.toast(ui, "正在测速...", false);
+                return Some(MeasureProxyGroupDelay { group: group_name });
+            }
             Action::Charge => SetChargePolicy {
                 policy: *CHARGES.get(index)?,
             },
@@ -424,7 +512,8 @@ impl Controller {
             | Action::Back
             | Action::ReadSms
             | Action::ToggleQrPass
-            | Action::ToggleIdentity => unreachable!(),
+            | Action::ToggleIdentity
+            | Action::ProxySelectGroup => unreachable!(),
         };
         self.toast(ui, "正在发送请求...", false);
         Some(req)
@@ -474,6 +563,18 @@ impl Controller {
         self.profiles.clear();
         model::profiles(ui, &[]);
         self.sync_sim_state(ui);
+    }
+
+    fn clear_proxy_groups(&mut self, ui: &MainWindow) {
+        self.proxy_groups.clear();
+        self.proxy_group_selected = 0;
+        self.proxy_timeouts.clear();
+        self.proxy_loading = false;
+        self.proxy_testing = false;
+        self.proxy_refresh_manual = false;
+        ui.set_proxy_loading(false);
+        ui.set_proxy_testing(false);
+        model::proxy_groups(ui, &[], 0, &self.proxy_timeouts);
     }
 
     fn mark_unread_sms_read(&mut self, ui: &MainWindow) -> Option<IpcRequest> {
@@ -606,6 +707,11 @@ impl Controller {
                 ui.set_online(online);
                 if !online {
                     self.last_traffic_bytes = None;
+                    self.proxy_loading = false;
+                    self.proxy_testing = false;
+                    self.proxy_refresh_manual = false;
+                    ui.set_proxy_loading(false);
+                    ui.set_proxy_testing(false);
                     ui.set_confirm(-1);
                     ui.set_powerbank_confirm(false);
                     ui.set_apn_picker(false);
@@ -622,6 +728,9 @@ impl Controller {
                     self.wifi_blacklist.clear();
                     self.traffic_history = None;
                     self.last_traffic_bytes = None;
+                    self.proxy_running = false;
+                    self.proxy_engine = ProxyEngine::Mihomo;
+                    self.clear_proxy_groups(ui);
                     self.waveform.clear();
                     let accent = wallpaper::theme(self.wallpaper_id).accent;
                     ui.set_waveform(self.waveform.render(accent));
@@ -630,6 +739,8 @@ impl Controller {
                     ui.set_bands(-1);
                     ui.set_network(-1);
                     ui.set_has_proxy(false);
+                    ui.set_proxy_running(false);
+                    ui.set_proxy_current_node("".into());
                     model::sync_status_title(ui);
                     if self.sleeping {
                         return vec![Unsubscribe];
@@ -664,12 +775,29 @@ impl Controller {
                 }
                 self.wifi_clients = snapshot.wifi.clients.clone();
                 self.wifi_blacklist = snapshot.wifi.blacklist.clone();
+                self.proxy_running = snapshot.proxy.running;
+                if let Some(engine) = snapshot.proxy.engine {
+                    self.proxy_engine = engine;
+                }
 
                 self.waveform
                     .push((snapshot.traffic.downlink_bps as f64 / 1e6) as f32);
                 let accent = wallpaper::theme(self.wallpaper_id).accent;
                 ui.set_waveform(self.waveform.render(accent));
                 model::telemetry_with_history_flag(ui, &snapshot, self.traffic_history.is_some());
+                if !snapshot.proxy.running {
+                    self.clear_proxy_groups(ui);
+                } else if snapshot.proxy.current_node.is_none() {
+                    if let Some(now) = self
+                        .proxy_groups
+                        .iter()
+                        .find(|g| g.selectable && g.now.is_some())
+                        .or_else(|| self.proxy_groups.first())
+                        .and_then(|g| g.now.as_deref())
+                    {
+                        ui.set_proxy_current_node(model::readable(now, ""));
+                    }
+                }
                 let cur = (
                     snapshot.traffic.downlink_bytes,
                     snapshot.traffic.uplink_bytes,
@@ -734,6 +862,72 @@ impl Controller {
             Reply(_, IpcResponse::DeviceIdentity { identity }) => {
                 model::device_identity(ui, &identity, ui.get_identity_revealed());
                 self.device_identity = Some(identity);
+            }
+            Reply(_, IpcResponse::ProxyGroups { groups }) => {
+                self.proxy_loading = false;
+                ui.set_proxy_loading(false);
+                let prev_name = self
+                    .proxy_groups
+                    .get(self.proxy_group_selected)
+                    .map(|g| g.name.clone());
+                self.proxy_groups = groups;
+                self.proxy_group_selected = prev_name
+                    .and_then(|name| self.proxy_groups.iter().position(|g| g.name == name))
+                    .unwrap_or(0);
+                self.proxy_timeouts.retain(|(gname, nname)| {
+                    self.proxy_groups.iter().any(|g| {
+                        g.name == *gname
+                            && g.nodes
+                                .iter()
+                                .any(|n| n.name == *nname && n.delay_ms.is_none_or(|ms| ms == 0))
+                    })
+                });
+                model::proxy_groups(
+                    ui,
+                    &self.proxy_groups,
+                    self.proxy_group_selected,
+                    &self.proxy_timeouts,
+                );
+                if ui.get_proxy_current_node().is_empty() {
+                    if let Some(now) = self
+                        .proxy_groups
+                        .iter()
+                        .find(|g| g.selectable && g.now.is_some())
+                        .or_else(|| self.proxy_groups.first())
+                        .and_then(|g| g.now.as_deref())
+                    {
+                        ui.set_proxy_current_node(model::readable(now, ""));
+                    }
+                }
+                if std::mem::take(&mut self.proxy_refresh_manual) {
+                    self.toast(ui, "策略组已刷新", false);
+                }
+            }
+            Reply(_, IpcResponse::ProxyGroupDelays { group, delays }) => {
+                self.proxy_testing = false;
+                ui.set_proxy_testing(false);
+                let delay_map: HashMap<String, u32> =
+                    delays.into_iter().filter(|(_, ms)| *ms > 0).collect();
+                if let Some(g) = self.proxy_groups.iter_mut().find(|g| g.name == group) {
+                    for node in &mut g.nodes {
+                        if let Some(&ms) = delay_map.get(&node.name) {
+                            node.delay_ms = Some(ms);
+                            self.proxy_timeouts
+                                .remove(&(group.clone(), node.name.clone()));
+                        } else if model::is_proxy_node_testable(node) {
+                            node.delay_ms = None;
+                            self.proxy_timeouts
+                                .insert((group.clone(), node.name.clone()));
+                        }
+                    }
+                }
+                model::proxy_groups(
+                    ui,
+                    &self.proxy_groups,
+                    self.proxy_group_selected,
+                    &self.proxy_timeouts,
+                );
+                self.toast(ui, "测速完成", false);
             }
             Event(IpcEvent::SimSlotsChanged { slots })
             | Reply(_, IpcResponse::SimSlots { slots }) => return self.slots(ui, &slots),
@@ -875,9 +1069,67 @@ impl Controller {
                         self.toast(ui, "已解除黑名单", false);
                         return vec![GetStatus];
                     }
+                    StartProxy { engine } => {
+                        self.proxy_running = true;
+                        self.proxy_engine = engine;
+                        ui.set_has_proxy(true);
+                        ui.set_proxy_running(true);
+                        ui.set_proxy_engine_label(model::proxy_engine_label(engine).into());
+                        let mode_idx = ui.get_proxy();
+                        let info = match usize::try_from(mode_idx).ok().and_then(|i| PROXIES.get(i))
+                        {
+                            Some(&mode) => model::proxy_mode_label(mode),
+                            None => "运行中",
+                        };
+                        ui.set_proxy_info(info.into());
+                        self.toast(ui, "代理已启动", false);
+                        if ui.get_subpage() == 13 {
+                            self.proxy_loading = true;
+                            ui.set_proxy_loading(true);
+                            return vec![ListProxyGroups];
+                        }
+                    }
+                    StopProxy => {
+                        self.proxy_running = false;
+                        ui.set_proxy_running(false);
+                        ui.set_proxy_info("已停止".into());
+                        ui.set_proxy_current_node("".into());
+                        self.clear_proxy_groups(ui);
+                        self.toast(ui, "代理已停止", false);
+                    }
                     SetProxyMode { mode } => {
                         ui.set_has_proxy(true);
                         ui.set_proxy(mode as i32);
+                        if self.proxy_running || ui.get_proxy_running() {
+                            ui.set_proxy_info(model::proxy_mode_label(mode).into());
+                            if ui.get_subpage() == 13 {
+                                self.proxy_loading = true;
+                                ui.set_proxy_loading(true);
+                                return vec![ListProxyGroups];
+                            }
+                        }
+                    }
+                    SelectProxyNode { group, node } => {
+                        let primary_name = self
+                            .proxy_groups
+                            .iter()
+                            .find(|g| g.selectable)
+                            .map(|g| g.name.clone());
+                        if let Some(g) = self.proxy_groups.iter_mut().find(|g| g.name == group) {
+                            g.now = Some(node.clone());
+                        }
+                        if primary_name.as_deref() == Some(group.as_str())
+                            || ui.get_proxy_current_node().is_empty()
+                        {
+                            ui.set_proxy_current_node(model::readable(&node, ""));
+                        }
+                        model::proxy_groups(
+                            ui,
+                            &self.proxy_groups,
+                            self.proxy_group_selected,
+                            &self.proxy_timeouts,
+                        );
+                        self.toast(ui, "已切换节点", false);
                     }
                     SwitchSimSlot { slot } => {
                         let mut requests = self.select(ui, slot);
@@ -917,6 +1169,15 @@ impl Controller {
                     if !manual && code == ErrorCode::Unsupported {
                         return vec![];
                     }
+                }
+                if matches!(req, ListProxyGroups) {
+                    self.proxy_loading = false;
+                    self.proxy_refresh_manual = false;
+                    ui.set_proxy_loading(false);
+                }
+                if matches!(req, MeasureProxyGroupDelay { .. }) {
+                    self.proxy_testing = false;
+                    ui.set_proxy_testing(false);
                 }
                 self.toast(
                     ui,

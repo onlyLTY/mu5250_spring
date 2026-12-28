@@ -187,6 +187,8 @@ pub struct ThermalTelemetry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyTelemetry {
     pub running: bool,
+    #[serde(default)]
+    pub configured: bool,
     pub engine: Option<ProxyEngine>,
     pub mode: Option<ProxyMode>,
     pub current_node: Option<String>,
