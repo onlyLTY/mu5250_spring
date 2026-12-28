@@ -102,7 +102,7 @@ pub(super) fn detect(d: &dyn Device, online: bool) -> (bool, Option<UsbMode>) {
         return (false, Some(UsbMode::Charging));
     }
     let attached = online
-        || d.read("/sys/class/udc/a600000.dwc3/state")
+        || d.read(&format!("/sys/class/udc/{}/state", controller.trim()))
             .is_some_and(|s| !s.trim().is_empty() && s.trim() != "not attached");
     let mut mode = None;
     for name in d.list(CONFIG) {
@@ -119,11 +119,25 @@ pub(super) fn detect(d: &dyn Device, online: bool) -> (bool, Option<UsbMode>) {
     (attached, mode)
 }
 
+fn ifname(d: &dyn Device, root: &str) -> Option<String> {
+    let name = d.read(&format!("{root}/ifname"))?;
+    let name = name.trim();
+    (!name.is_empty() && !name.contains(['(', ')', '/']) && !name.contains(char::is_whitespace))
+        .then(|| name.to_owned())
+}
+
 fn unbind(d: &dyn Device) -> Result<()> {
-    for iface in ["usb0", "ncm0", "rndis0"] {
-        if d.exists(&format!("/sys/class/net/{iface}")) {
-            d.run("ip", &["link", "set", iface, "down"])?;
-            d.run("ip", &["link", "set", iface, "nomaster"])?;
+    let linked = d
+        .list(CONFIG)
+        .into_iter()
+        .filter(|name| name.starts_with('f'))
+        .filter_map(|name| ifname(d, &format!("{CONFIG}/{name}")));
+    let mut seen = std::collections::HashSet::new();
+    for iface in linked.chain(["usb0", "usb1", "ncm0", "ecm0", "rndis0"].map(String::from)) {
+        if seen.insert(iface.clone()) && d.exists(&format!("/sys/class/net/{iface}")) {
+            // 驱动可能已注销网口，未入桥时 nomaster 也可能失败。
+            let _ = d.run("ip", &["link", "set", &iface, "down"]);
+            let _ = d.run("ip", &["link", "set", &iface, "nomaster"]);
         }
     }
     // ConfigFS 对已经解绑的 UDC 再次写空值会返回 ENODEV。
@@ -133,9 +147,15 @@ fn unbind(d: &dyn Device) -> Result<()> {
     Ok(())
 }
 
-fn bridge(d: &dyn Device, preferred: &str) -> Result<()> {
+fn bridge(d: &dyn Device, function: &str, preferred: &str) -> Result<()> {
+    let root = format!("{GADGET}/functions/{function}");
     for attempt in 0..=20 {
-        for iface in [preferred, "usb0"] {
+        let actual = ifname(d, &root);
+        for iface in actual
+            .as_deref()
+            .into_iter()
+            .chain([preferred, "usb0", "usb1", "rndis0", "ncm0"])
+        {
             if d.exists(&format!("/sys/class/net/{iface}")) {
                 d.run("ip", &["link", "set", iface, "up"])?;
                 d.run("ip", &["link", "set", iface, "master", "br-lan"])?;
@@ -146,26 +166,96 @@ fn bridge(d: &dyn Device, preferred: &str) -> Result<()> {
             d.delay(Duration::from_millis(50));
         }
     }
-    anyhow::bail!("未找到 USB 网卡 {preferred} 或 usb0")
+    anyhow::bail!("未找到 {function} 对应的 USB 网卡")
 }
 
-fn ethernet(d: &dyn Device, function: &str, interface: &str, qmult: &str, id: &str) -> Result<()> {
-    let root = format!("{GADGET}/functions/{function}");
-    d.mkdir(&root)?;
-    d.set(&format!("{root}/qmult"), qmult)?;
-    d.set(
-        &format!("{root}/os_desc/interface.{interface}/compatible_id"),
-        id,
-    )?;
-    let desc = format!("{GADGET}/os_desc");
-    d.set(&format!("{desc}/b_vendor_code"), "0x01")?;
-    d.set(&format!("{desc}/qw_sign"), "MSFT100")?;
-    d.set(&format!("{desc}/use"), "1")?;
-    let link = format!("{desc}/c.1");
-    if !d.exists(&link) {
-        d.symlink(CONFIG, &link)?;
+fn reset_os_desc(d: &dyn Device) -> Result<()> {
+    let link = format!("{GADGET}/os_desc/c.1");
+    if d.read_link(&link).is_some() {
+        d.unlink(&link)?;
+    }
+    let use_desc = format!("{GADGET}/os_desc/use");
+    if d.exists(&use_desc) {
+        d.set(&use_desc, "0")?;
     }
     Ok(())
+}
+
+fn ethernet(d: &dyn Device, function: &str) -> Result<()> {
+    let (interface, qmult, id, sub_id, vendor_code) = if function == "ncm.0" {
+        ("ncm", "32", "WINNCM", "", "0xbc")
+    } else {
+        ("rndis", "20", "RNDIS", "5162001", "0xcd")
+    };
+    let root = format!("{GADGET}/functions/{function}");
+    d.mkdir(&root)?;
+    let queue = format!("{root}/qmult");
+    if d.set(&queue, qmult).is_err() {
+        d.rmdir(&root)?;
+        d.mkdir(&root)?;
+        d.set(&queue, qmult)?;
+    }
+    if interface == "rndis" {
+        for (key, value) in [("class", "ef"), ("subclass", "04"), ("protocol", "01")] {
+            let path = format!("{root}/{key}");
+            if d.exists(&path) {
+                d.set(&path, value)?;
+            }
+        }
+    }
+    let iface = format!("{root}/os_desc/interface.{interface}");
+    d.set(&format!("{iface}/compatible_id"), id)?;
+    let sub = format!("{iface}/sub_compatible_id");
+    if d.exists(&sub) {
+        d.set(&sub, sub_id)?;
+    }
+    let desc = format!("{GADGET}/os_desc");
+    d.set(&format!("{desc}/b_vendor_code"), vendor_code)?;
+    d.set(&format!("{desc}/qw_sign"), "MSFT100")?;
+    d.set(&format!("{desc}/use"), "1")?;
+    d.symlink(CONFIG, &format!("{desc}/c.1"))
+}
+
+fn adbd_ready(d: &dyn Device) -> bool {
+    d.exists("/dev/usb-ffs/adb/ep0")
+        && d.list("/proc").into_iter().any(|pid| {
+            !pid.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
+                && d.read(&format!("/proc/{pid}/comm"))
+                    .is_some_and(|name| name.trim() == "adbd")
+        })
+}
+
+fn adbd_command(d: &dyn Device) -> Option<&'static str> {
+    // adbd 常驻后台，必须断开它继承的 Command::output 管道。
+    if d.exists("/etc/launch_adbd") {
+        Some(
+            "pkill adbd >/dev/null 2>&1 || true; /etc/launch_adbd start </dev/null >/dev/null 2>&1",
+        )
+    } else if d.exists("/etc/init.d/adbd.init") {
+        Some("/etc/init.d/adbd.init restart </dev/null >/dev/null 2>&1")
+    } else {
+        None
+    }
+}
+
+fn ensure_adbd(d: &dyn Device, force_restart: bool) {
+    let Some(command) = adbd_command(d) else {
+        return;
+    };
+    if !force_restart && adbd_ready(d) {
+        return;
+    }
+    if let Err(e) = d.run("sh", &["-c", command]) {
+        tracing::warn!("启动 adbd 失败，{e:#}");
+    }
+    for _ in 0..15 {
+        d.delay(Duration::from_millis(100));
+        if adbd_ready(d) {
+            return;
+        }
+    }
+    tracing::warn!("等待 adbd 和 FunctionFS ep0 超时，继续尝试绑定 UDC");
 }
 
 pub fn apply_usb_mode(d: &dyn Device, mode: UsbMode) -> Result<()> {
@@ -176,19 +266,16 @@ pub fn apply_usb_mode(d: &dyn Device, mode: UsbMode) -> Result<()> {
     unbind(d)?;
     // 主机 xHCI 需要完整的 SuperSpeed 断开窗口。
     d.delay(Duration::from_millis(650));
-    let (product, function, net) = match mode {
+    let (product, mut function, net) = match mode {
         UsbMode::Charging => return Ok(()),
         UsbMode::Auto => ("0x1408", "ncm.0", "ncm0"),
         UsbMode::Rndis => ("0x1403", "rndis.rndis", "rndis0"),
         UsbMode::Debug => {
             // usb_op=0 会触发原厂 Flash Protect。
-            d.set(USB_OP, "1")?;
-            let function = if d.exists(&format!("{GADGET}/functions/gsi.rndis")) {
-                "gsi.rndis"
-            } else {
-                "rndis.rndis"
-            };
-            ("0x1404", function, "rndis0")
+            if d.exists(USB_OP) && d.read(USB_OP).is_none_or(|value| value.trim() != "1") {
+                d.set(USB_OP, "1")?;
+            }
+            ("0x1404", "rndis.rndis", "rndis0")
         }
     };
     for name in d.list(CONFIG) {
@@ -197,32 +284,74 @@ pub fn apply_usb_mode(d: &dyn Device, mode: UsbMode) -> Result<()> {
             d.unlink(&path)?;
         }
     }
+    reset_os_desc(d)?;
+    // 旧软件网卡即使已经解绑也会占用 usb0。
+    for old in ["ncm.0", "ecm.ecm", "rndis.rndis"] {
+        if old != function {
+            let _ = d.rmdir(&format!("{GADGET}/functions/{old}"));
+        }
+    }
+    let (class, subclass, protocol) = if mode == UsbMode::Auto {
+        ("0x00", "0x00", "0x00")
+    } else {
+        ("0xef", "0x02", "0x01")
+    };
     for (key, value) in [
         ("max_speed", "super-speed-plus"),
         ("bcdUSB", "0x0210"),
         ("idVendor", "0x19d2"),
         ("idProduct", product),
         ("bcdDevice", "0x0519"),
+        ("bDeviceClass", class),
+        ("bDeviceSubClass", subclass),
+        ("bDeviceProtocol", protocol),
     ] {
         d.set(&format!("{GADGET}/{key}"), value)?;
     }
-    match function {
-        "ncm.0" => ethernet(d, function, "ncm", "32", "WINNCM")?,
-        "rndis.rndis" => ethernet(d, function, "rndis", "20", "RNDIS")?,
-        _ => {}
+    if let Err(e) = ethernet(d, function) {
+        if mode != UsbMode::Debug || !d.exists(&format!("{GADGET}/functions/gsi.rndis")) {
+            return Err(e);
+        }
+        tracing::warn!("软件 RNDIS 初始化失败，改用 gsi.rndis，{e:#}");
+        reset_os_desc(d)?;
+        let _ = d.rmdir(&format!("{GADGET}/functions/{function}"));
+        function = "gsi.rndis";
     }
     d.symlink(
         &format!("{GADGET}/functions/{function}"),
         &format!("{CONFIG}/f1"),
     )?;
     if mode == UsbMode::Debug {
-        d.symlink(
-            &format!("{GADGET}/functions/ffs.adb"),
-            &format!("{CONFIG}/f2"),
-        )?;
+        let adb = format!("{GADGET}/functions/ffs.adb");
+        if !d.exists(&adb) {
+            let _ = d.mkdir(&adb);
+            ensure!(d.exists(&adb), "未找到 ADB 功能节点 ffs.adb");
+        }
+        ensure_adbd(d, false);
+        d.symlink(&adb, &format!("{CONFIG}/f2"))?;
     }
-    d.set(UDC, "a600000.dwc3")?;
-    bridge(d, net)
+    let controller = d
+        .list("/sys/class/udc")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "a600000.dwc3".into());
+    if let Err(e) = d.set(UDC, &controller) {
+        if mode != UsbMode::Debug || adbd_command(d).is_none() {
+            return Err(e);
+        }
+        // 即使 ep0 文件存在，adbd 也可能尚未写入 FunctionFS 描述符。
+        tracing::warn!("绑定 UDC 失败，重启 adbd 后重试，{e:#}");
+        ensure_adbd(d, true);
+        d.set(UDC, &controller)?;
+    }
+    if let Err(e) = bridge(d, function, net) {
+        if mode != UsbMode::Debug {
+            return Err(e);
+        }
+        // 未插主机时 GSI 网卡可能尚未出现，保留已绑定的 ADB。
+        tracing::warn!("ADB 已绑定，USB 网卡桥接失败，{e:#}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -368,6 +497,8 @@ mod tests {
     fn switch_all_modes_with_xhci_disconnect_descriptors_and_bridge() {
         let d = Fake::default();
         d.put(UDC, "a600000.dwc3");
+        d.put(USB_OP, "0");
+        d.put(&format!("{GADGET}/functions/gsi.rndis"), "");
         d.put(&format!("{CONFIG}/f9"), "../../functions/ffs.adb");
         d.put(&format!("{CONFIG}/MaxPower"), "250");
         for iface in ["ncm0", "usb0", "rndis0"] {
@@ -377,11 +508,7 @@ mod tests {
             (Auto, "0x1408", "ncm.0", "ncm0"),
             (Rndis, "0x1403", "rndis.rndis", "rndis0"),
             (Debug, "0x1404", "rndis.rndis", "rndis0"),
-            (Debug, "0x1404", "gsi.rndis", "rndis0"),
         ] {
-            if function == "gsi.rndis" {
-                d.put(&format!("{GADGET}/functions/gsi.rndis"), "");
-            }
             apply_usb_mode(&d, mode).unwrap();
             assert_eq!(detect_usb_mode(&d).1, Some(mode));
             let log = d.take();
@@ -433,5 +560,208 @@ mod tests {
         apply_usb_mode(&d, Charging).unwrap();
         assert_eq!(detect_usb_mode(&d), (false, Some(Charging)));
         assert!(d.take().ends_with(&["UDC=".into(), "delay 650ms".into()]));
+    }
+
+    #[test]
+    fn auto_to_debug_replaces_os_descriptors_and_uses_the_actual_interface() {
+        let d = Fake::default();
+        let ncm = format!("{GADGET}/functions/ncm.0");
+        let rndis = format!("{GADGET}/functions/rndis.rndis");
+        let os_link = format!("{GADGET}/os_desc/c.1");
+        d.put("/sys/class/net/usb0", "");
+        d.put("/sys/class/udc/test.dwc3/state", "configured");
+        d.put(
+            &format!("{ncm}/os_desc/interface.ncm/sub_compatible_id"),
+            "old",
+        );
+        apply_usb_mode(&d, Auto).unwrap();
+        let log = d.take();
+        for value in [
+            "bDeviceClass=0x00",
+            "bDeviceSubClass=0x00",
+            "bDeviceProtocol=0x00",
+            "sub_compatible_id=",
+            "b_vendor_code=0xbc",
+        ] {
+            assert!(log.contains(&value.into()));
+        }
+        d.put("/sys/class/net/usb1", "");
+        d.put("/sys/class/net/rndis0", "");
+        d.put(&format!("{rndis}/ifname"), "usb1\n");
+        for attr in [
+            "class",
+            "subclass",
+            "protocol",
+            "os_desc/interface.rndis/sub_compatible_id",
+        ] {
+            d.put(&format!("{rndis}/{attr}"), "");
+        }
+        apply_usb_mode(&d, Debug).unwrap();
+        let log = d.take();
+        let unlink = log
+            .iter()
+            .position(|l| l == &format!("unlink {os_link}"))
+            .unwrap();
+        assert_eq!(log[unlink - 1], format!("unlink {CONFIG}/f1"));
+        assert_eq!(log[unlink + 1], "use=0");
+        assert_eq!(log[unlink + 2], format!("rmdir {ncm}"));
+        assert!(!d.exists(&ncm));
+        assert!(!d.exists(&format!("{ncm}/qmult")));
+        assert_eq!(d.read_link(&os_link).as_deref(), Some(CONFIG));
+        assert_eq!(d.number(&format!("{GADGET}/os_desc/use")), Some(1));
+        for value in [
+            "bDeviceClass=0xef",
+            "bDeviceSubClass=0x02",
+            "bDeviceProtocol=0x01",
+            "class=ef",
+            "subclass=04",
+            "protocol=01",
+            "qmult=20",
+            "compatible_id=RNDIS",
+            "sub_compatible_id=5162001",
+            "b_vendor_code=0xcd",
+        ] {
+            assert!(log.contains(&value.into()), "{value}");
+        }
+        assert_eq!(d.read_link(&format!("{CONFIG}/f1")), Some(rndis));
+        assert_eq!(
+            d.read_link(&format!("{CONFIG}/f2")),
+            Some(format!("{GADGET}/functions/ffs.adb"))
+        );
+        assert!(d.exists(&format!("{GADGET}/functions/ffs.adb")));
+        assert_eq!(detect_usb_mode(&d), (true, Some(Debug)));
+        assert!(log.ends_with(&[
+            "UDC=test.dwc3".into(),
+            "ip link set usb1 up".into(),
+            "ip link set usb1 master br-lan".into()
+        ]));
+    }
+
+    #[test]
+    fn debug_only_restarts_a_running_adbd_after_a_failed_bind() {
+        let d = Fake::default();
+        d.put(UDC, "");
+        d.put("/etc/launch_adbd", "");
+        d.put("/etc/init.d/adbd.init", "");
+        d.put("/proc/123/comm", "adbd\n");
+        d.put("/dev/usb-ffs/adb/ep0", "");
+        d.put("/sys/class/net/usb0", "");
+        d.fail_next_write(UDC, libc::ENODEV);
+        apply_usb_mode(&d, Debug).unwrap();
+        let log = d.take();
+        let events: Vec<_> = log
+            .iter()
+            .filter(|s| s.starts_with("UDC=") || s.starts_with("sh "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(events, [
+            "UDC=a600000.dwc3",
+            "sh -c pkill adbd >/dev/null 2>&1 || true; /etc/launch_adbd start </dev/null >/dev/null 2>&1",
+            "UDC=a600000.dwc3",
+        ]);
+        assert_eq!(detect_usb_mode(&d).1, Some(Debug));
+        apply_usb_mode(&d, Debug).unwrap();
+        assert!(!d.take().iter().any(|line| line.starts_with("sh ")));
+    }
+
+    #[test]
+    fn debug_starts_adbd_when_process_or_ep0_is_missing() {
+        let d = Fake::default();
+        d.put("/etc/launch_adbd", "");
+        d.put("/proc/self/comm", "adbd");
+        d.put("/proc/123/comm", "other");
+        d.put("/dev/usb-ffs/adb/ep0", "");
+        apply_usb_mode(&d, Debug).unwrap();
+        let log = d.take();
+        let launch = log
+            .iter()
+            .position(|l| l.contains("/etc/launch_adbd start </dev/null >/dev/null 2>&1"))
+            .unwrap();
+        assert!(launch < log.iter().position(|l| l == "UDC=a600000.dwc3").unwrap());
+        assert_eq!(log.iter().filter(|l| *l == "delay 100ms").count(), 15);
+
+        d.remove("/etc/launch_adbd");
+        d.put("/etc/init.d/adbd.init", "");
+        d.put("/proc/123/comm", "adbd");
+        d.remove("/dev/usb-ffs/adb/ep0");
+        d.put("create:sh", "/dev/usb-ffs/adb/ep0");
+        apply_usb_mode(&d, Debug).unwrap();
+        let log = d.take();
+        assert!(
+            log.contains(&"sh -c /etc/init.d/adbd.init restart </dev/null >/dev/null 2>&1".into())
+        );
+        assert_eq!(log.iter().filter(|l| *l == "delay 100ms").count(), 1);
+    }
+
+    #[test]
+    fn debug_requires_ffs_and_propagates_bind_failure_without_a_launcher() {
+        let d = Fake::default();
+        d.put(UDC, "");
+        let fail = format!("fail:mkdir {GADGET}/functions/ffs.adb");
+        d.put(&fail, "");
+        assert_eq!(
+            apply_usb_mode(&d, Debug).unwrap_err().to_string(),
+            "未找到 ADB 功能节点 ffs.adb"
+        );
+        d.remove(&fail);
+        d.fail_next_write(UDC, libc::ENODEV);
+        assert!(apply_usb_mode(&d, Debug).is_err());
+        assert_eq!(d.take().iter().filter(|l| l.starts_with("UDC=")).count(), 1);
+    }
+
+    #[test]
+    fn debug_falls_back_to_gsi_and_keeps_adb_bound_without_network() {
+        let d = Fake::default();
+        let gsi = format!("{GADGET}/functions/gsi.rndis");
+        let rndis = format!("{GADGET}/functions/rndis.rndis");
+        d.put(&gsi, "");
+        d.put(&format!("fail:mkdir {rndis}"), "");
+        apply_usb_mode(&d, Debug).unwrap();
+        assert_eq!(d.read_link(&format!("{CONFIG}/f1")), Some(gsi));
+        assert_eq!(detect_usb_mode(&d).1, Some(Debug));
+        d.remove(&format!("fail:mkdir {rndis}"));
+        for mode in [Auto, Rndis] {
+            assert!(apply_usb_mode(&d, mode)
+                .unwrap_err()
+                .to_string()
+                .contains("未找到"));
+        }
+    }
+
+    #[test]
+    fn debug_skips_missing_or_enabled_usb_op_and_recreates_stale_rndis() {
+        let d = Fake::default();
+        let rndis = format!("{GADGET}/functions/rndis.rndis");
+        d.put("/sys/class/net/usb1", "");
+        d.fail_next_write(&format!("{rndis}/qmult"), libc::EBUSY);
+        apply_usb_mode(&d, Debug).unwrap();
+        assert!(!d.exists(USB_OP));
+        d.put(USB_OP, "1\n");
+        d.put(&format!("{rndis}/ifname"), "(unnamed)");
+        d.put("/sys/class/net/(unnamed)", "");
+        apply_usb_mode(&d, Debug).unwrap();
+        let log = d.take();
+        assert!(!log.iter().any(|l| l.starts_with("usb_op=")));
+        assert!(log.contains(&format!("rmdir {rndis}")));
+        assert_eq!(log.last().unwrap(), "ip link set usb1 master br-lan");
+    }
+
+    #[test]
+    fn unbind_deduplicates_linked_interfaces_and_ignores_detach_errors() {
+        let d = Fake::default();
+        d.put(UDC, "test.dwc3");
+        for (link, iface) in [("f1", "usb7"), ("f2", "usb1")] {
+            d.put(&format!("{CONFIG}/{link}/ifname"), iface);
+            d.put(&format!("/sys/class/net/{iface}"), "");
+            d.put(&format!("fail:ip link set {iface} down"), "");
+            d.put(&format!("fail:ip link set {iface} nomaster"), "");
+        }
+        apply_usb_mode(&d, Charging).unwrap();
+        let log = d.take();
+        for iface in ["usb7", "usb1"] {
+            let cmd = format!("ip link set {iface} nomaster");
+            assert_eq!(log.iter().filter(|line| *line == &cmd).count(), 1);
+        }
+        assert!(log.ends_with(&["UDC=".into(), "delay 650ms".into()]));
     }
 }

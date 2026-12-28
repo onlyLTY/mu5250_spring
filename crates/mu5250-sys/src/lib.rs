@@ -45,6 +45,9 @@ pub trait Device: Send + Sync {
     fn mkdir(&self, path: &str) -> Result<()> {
         bail!("无法创建 {path}")
     }
+    fn rmdir(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
     fn save(&self, path: &str, _data: &[u8]) -> Result<()> {
         bail!("无法保存 {path}")
     }
@@ -235,6 +238,9 @@ mod linux {
                 .create(path)?;
             Ok(())
         }
+        fn rmdir(&self, path: &str) -> Result<()> {
+            fs::remove_dir(path).with_context(|| path.to_owned())
+        }
         fn save(&self, path: &str, data: &[u8]) -> Result<()> {
             let dir = Path::new(path).parent().context("缺少配置目录")?;
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -364,6 +370,7 @@ pub(crate) mod mock {
     pub struct Fake {
         pub files: Mutex<HashMap<String, String>>,
         pub log: Mutex<Vec<String>>,
+        write_errors: Mutex<HashMap<String, i32>>,
     }
     impl Fake {
         pub fn put(&self, path: &str, value: &str) {
@@ -371,6 +378,9 @@ pub(crate) mod mock {
         }
         pub fn take(&self) -> Vec<String> {
             std::mem::take(&mut self.log.lock().unwrap())
+        }
+        pub fn fail_next_write(&self, path: &str, errno: i32) {
+            self.write_errors.lock().unwrap().insert(path.into(), errno);
         }
     }
     #[test]
@@ -418,7 +428,20 @@ pub(crate) mod mock {
             self.log.lock().unwrap().push(format!("unlink {path}"));
             Ok(())
         }
-        fn mkdir(&self, _: &str) -> Result<()> {
+        fn mkdir(&self, path: &str) -> Result<()> {
+            if self.exists(&format!("fail:mkdir {path}")) {
+                bail!("simulated mkdir failure")
+            }
+            self.put(path, "");
+            Ok(())
+        }
+        fn rmdir(&self, path: &str) -> Result<()> {
+            let prefix = format!("{path}/");
+            self.files
+                .lock()
+                .unwrap()
+                .retain(|key, _| key != path && !key.starts_with(&prefix));
+            self.log.lock().unwrap().push(format!("rmdir {path}"));
             Ok(())
         }
         fn save(&self, path: &str, data: &[u8]) -> Result<()> {
@@ -449,6 +472,9 @@ pub(crate) mod mock {
                 path.rsplit('/').next().unwrap(),
                 value.trim()
             ));
+            if let Some(errno) = self.write_errors.lock().unwrap().remove(path) {
+                return Err(std::io::Error::from_raw_os_error(errno).into());
+            }
             self.put(path, value);
             Ok(())
         }

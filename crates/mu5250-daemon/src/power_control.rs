@@ -214,8 +214,8 @@ pub(crate) mod tests {
                 .insert(path.into(), value.trim().into());
             Ok(())
         }
-        fn mkdir(&self, _: &str) -> Result<()> {
-            Ok(())
+        fn mkdir(&self, path: &str) -> Result<()> {
+            self.write(path, "")
         }
         fn symlink(&self, target: &str, path: &str) -> Result<()> {
             self.write(path, target)
