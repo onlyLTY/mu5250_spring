@@ -5,6 +5,11 @@ use mu5250_proto::{config::UsbMode, telemetry::TypecPowerRole};
 use std::time::Duration;
 
 const ROLE: &str = "/sys/class/typec/port0/power_role";
+const PARTNER: &str = "/sys/class/typec/port0/port0-partner";
+const DATA_ROLE: &str = "/sys/class/typec/port0/data_role";
+const USB_ROLE: &str = "/sys/class/usb_role/a600000.ssusb-role-switch/role";
+const SSUSB_MODE: &str = "/sys/devices/platform/soc/a600000.ssusb/mode";
+const UDC_CLASS: &str = "/sys/class/udc";
 const POWERBANK: [&str; 2] = [
     "/sys/class/power_supply/powerbank_zte/online_mbb",
     "/sys/class/power/zte_power/powerbank_zte/online_mbb",
@@ -20,7 +25,7 @@ pub(super) fn role(d: &dyn Device, online: bool) -> TypecPowerRole {
         return TypecPowerRole::Source;
     }
     let attached = online
-        || d.exists("/sys/class/typec/port0/port0-partner")
+        || d.exists(PARTNER)
         || d.number("/sys/class/power_supply/type-c_zte/typec_cc_orientation_mbb")
             .or_else(|| d.number("/sys/class/power/zte_power/type-c_zte/typec_cc_orientation_mbb"))
             .is_some_and(|v| v > 0);
@@ -102,7 +107,7 @@ pub(super) fn detect(d: &dyn Device, online: bool) -> (bool, Option<UsbMode>) {
         return (false, Some(UsbMode::Charging));
     }
     let attached = online
-        || d.read(&format!("/sys/class/udc/{}/state", controller.trim()))
+        || d.read(&format!("{UDC_CLASS}/{}/state", controller.trim()))
             .is_some_and(|s| !s.trim().is_empty() && s.trim() != "not attached");
     let mut mode = None;
     for name in d.list(CONFIG) {
@@ -258,6 +263,35 @@ fn ensure_adbd(d: &dyn Device, force_restart: bool) {
     tracing::warn!("等待 adbd 和 FunctionFS ep0 超时，继续尝试绑定 UDC");
 }
 
+fn resolve_udc(d: &dyn Device) -> Result<String> {
+    let in_host = d.read(USB_ROLE).as_deref().map(str::trim) == Some("host")
+        || d.read(SSUSB_MODE).as_deref().map(str::trim) == Some("host");
+    if !in_host {
+        if let Some(controller) = d.list(UDC_CLASS).into_iter().next() {
+            return Ok(controller);
+        }
+        if !d.exists(UDC_CLASS) {
+            // 精简测试设备可能未模拟 UDC 类目录。
+            return Ok("a600000.dwc3".into());
+        }
+    }
+
+    // Host 模式会注销 UDC，切换数据角色后等待内核重新注册。
+    if d.exists(PARTNER) && d.exists(DATA_ROLE) {
+        let _ = d.set(DATA_ROLE, "device");
+    }
+    if d.exists(USB_ROLE) {
+        let _ = d.set(USB_ROLE, "device");
+    }
+    for _ in 0..20 {
+        d.delay(Duration::from_millis(100));
+        if let Some(controller) = d.list(UDC_CLASS).into_iter().next() {
+            return Ok(controller);
+        }
+    }
+    anyhow::bail!("当前 USB 处于主机 (OTG) 模式，未检测到可用设备控制器，请先断开 OTG 外设后重试")
+}
+
 pub fn apply_usb_mode(d: &dyn Device, mode: UsbMode) -> Result<()> {
     ensure!(
         mode == UsbMode::Charging || !powerbank_online(d),
@@ -330,11 +364,7 @@ pub fn apply_usb_mode(d: &dyn Device, mode: UsbMode) -> Result<()> {
         ensure_adbd(d, false);
         d.symlink(&adb, &format!("{CONFIG}/f2"))?;
     }
-    let controller = d
-        .list("/sys/class/udc")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "a600000.dwc3".into());
+    let controller = resolve_udc(d)?;
     if let Err(e) = d.set(UDC, &controller) {
         if mode != UsbMode::Debug || adbd_command(d).is_none() {
             return Err(e);
@@ -401,7 +431,7 @@ mod tests {
         d.put(ROLE, "[source] sink");
         assert_eq!(battery(&d, None).typec_power_role, TypecPowerRole::Source);
         swap_typec_power_role(&d, false, Some(0), Some(55555)).unwrap();
-        d.put("/sys/class/typec/port0/port0-partner", "");
+        d.put(PARTNER, "");
         d.put(ROLE, "unknown");
         assert_eq!(battery(&d, None).typec_power_role, TypecPowerRole::Unknown);
         swap_typec_power_role(&d, true, Some(16), Some(52999)).unwrap();
@@ -635,6 +665,87 @@ mod tests {
             "ip link set usb1 up".into(),
             "ip link set usb1 master br-lan".into()
         ]));
+    }
+
+    #[test]
+    fn debug_switches_host_to_device_and_waits_for_udc_registration() {
+        struct SwitchingDevice<'a>(&'a Fake);
+        impl Device for SwitchingDevice<'_> {
+            fn read(&self, path: &str) -> Option<String> {
+                self.0.read(path)
+            }
+            fn list(&self, path: &str) -> Vec<String> {
+                self.0.list(path)
+            }
+            fn write(&self, path: &str, value: &str) -> Result<()> {
+                self.0.write(path, value)
+            }
+            fn mkdir(&self, path: &str) -> Result<()> {
+                self.0.mkdir(path)
+            }
+            fn symlink(&self, target: &str, path: &str) -> Result<()> {
+                self.0.symlink(target, path)
+            }
+            fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+                self.0.run(program, args)
+            }
+            fn delay(&self, duration: Duration) {
+                self.0.delay(duration);
+                if self.read(USB_ROLE).as_deref().map(str::trim) == Some("device") {
+                    self.0.put("/sys/class/udc/a600000.dwc3", "");
+                }
+            }
+        }
+
+        let d = Fake::default();
+        d.put(UDC, "");
+        d.put(UDC_CLASS, "");
+        d.put(USB_ROLE, "host\n");
+        d.put(PARTNER, "");
+        d.put(DATA_ROLE, "[host] device");
+        d.put("/sys/class/net/usb0", "");
+        apply_usb_mode(&SwitchingDevice(&d), Debug).unwrap();
+        assert!(d.take().windows(4).any(|events| events
+            == [
+                "data_role=device",
+                "role=device",
+                "delay 100ms",
+                "UDC=a600000.dwc3"
+            ]));
+        assert_eq!(detect_usb_mode(&d).1, Some(Debug));
+    }
+
+    #[test]
+    fn debug_times_out_without_binding_when_udc_stays_empty() {
+        for role in ["host", "none"] {
+            let d = Fake::default();
+            d.put(UDC, "");
+            d.put(UDC_CLASS, "");
+            d.put(USB_ROLE, role);
+            d.put(DATA_ROLE, "[host] device");
+            assert_eq!(
+                apply_usb_mode(&d, Debug).unwrap_err().to_string(),
+                "当前 USB 处于主机 (OTG) 模式，未检测到可用设备控制器，请先断开 OTG 外设后重试"
+            );
+            let log = d.take();
+            assert!(log.iter().any(|l| l == "role=device"));
+            assert!(!log.iter().any(|l| l.starts_with("data_role=")));
+            assert_eq!(log.iter().filter(|l| *l == "delay 100ms").count(), 20);
+            assert!(!log.iter().any(|l| l.starts_with("UDC=")));
+        }
+    }
+
+    #[test]
+    fn ssusb_host_mode_forces_a_role_switch_even_with_a_listed_udc() {
+        let d = Fake::default();
+        d.put(USB_ROLE, "none");
+        d.put(SSUSB_MODE, "host\n");
+        d.put(PARTNER, "");
+        d.put(DATA_ROLE, "[host] device");
+        d.fail_next_write(DATA_ROLE, libc::EBUSY);
+        d.put("/sys/class/udc/test.dwc3", "");
+        assert_eq!(resolve_udc(&d).unwrap(), "test.dwc3");
+        assert_eq!(d.take(), ["data_role=device", "role=device", "delay 100ms"]);
     }
 
     #[test]
