@@ -58,12 +58,12 @@ pub fn dnsmasq_with_proxy(c: &LanConfig, proxy_dns: bool) -> Result<String> {
         )?;
     }
     // SLAAC 独立于 IPv4 地址池，拨号后从 br-lan 动态获取委派前缀。
-    conf.push_str("enable-ra\ndhcp-range=::,constructor:br-lan,ra-only,64,12h\n");
-    conf.push_str(if proxy_dns {
-        "dhcp-option=option6:dns-server,[::]\n"
-    } else {
-        "dhcp-option=option6:dns-server,[2400:3200::1],[2402:4e00::]\n"
-    });
+    // IPv6 RA 统一通告本机路由器作为 DNS（与 IPv4 dhcp-option=6 一致），
+    // 切换透明代理时由本机 dnsmasq 无缝切到 Fake-IP，避免客户端缓存旧上游 RDNSS 绕过 Mihomo。
+    conf.push_str(
+        "enable-ra\ndhcp-range=::,constructor:br-lan,ra-only,64,12h\n\
+         dhcp-option=option6:dns-server,[::]\n",
+    );
     Ok(conf)
 }
 pub fn ipacm_xml() -> String {
@@ -403,6 +403,7 @@ mod tests {
             "min-cache-ttl=120",
             "use-stale-cache=3600",
             "all-servers",
+            "server=2400:3200::1",
             "server=2402:4e00::",
             "/tmp/mu5250/dnsmasq.leases",
         ] {
@@ -415,10 +416,11 @@ mod tests {
             for line in [
                 "enable-ra",
                 "dhcp-range=::,constructor:br-lan,ra-only,64,12h",
-                "dhcp-option=option6:dns-server,[2400:3200::1],[2402:4e00::]",
+                "dhcp-option=option6:dns-server,[::]",
             ] {
                 assert!(conf.lines().any(|v| v == line));
             }
+            assert!(!conf.contains("dns-server,[2400:3200::1]"));
         }
     }
     #[test]

@@ -74,13 +74,23 @@ pub fn start(d: &dyn Device, s: &mut Services, c: &ProxyConfig) -> Result<()> {
     let path = config_path(c)?;
     ensure!(d.exists(&path), "请先导入代理配置");
     match c.engine {
-        ProxyEngine::Mihomo => s.start(
-            d,
-            "proxy",
-            MIHOMO,
-            &["-d", DIR, "-f", &path, "-ext-ctl", "127.0.0.1:9090"],
-            &[],
-        ),
+        ProxyEngine::Mihomo => {
+            if let Some(raw) = d.read(&path) {
+                ensure!(!raw.trim().is_empty(), "代理配置为空");
+                let normalized =
+                    normalize(c, raw.as_bytes(), d.exists(&format!("{DIR}/geosite.dat")))?;
+                if normalized != raw.as_bytes() {
+                    d.save(&path, &normalized)?;
+                }
+            }
+            s.start(
+                d,
+                "proxy",
+                MIHOMO,
+                &["-d", DIR, "-f", &path, "-ext-ctl", "127.0.0.1:9090"],
+                &[],
+            )
+        }
         ProxyEngine::SingBox => s.start(d, "proxy", SING, &["run", "-D", DIR, "-c", &path], &[]),
     }
 }
@@ -95,6 +105,14 @@ fn mode_name(m: ProxyMode) -> &'static str {
 // sing-box 的现有配置只托管 TPROXY，不要求提供 Mihomo 的 DNS 监听。
 pub fn uses_proxy_dns(c: &ProxyConfig) -> bool {
     c.engine == ProxyEngine::Mihomo && firewall::active(c)
+}
+
+pub fn valid_controller_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+}
+
+fn delay_ms(value: &Value) -> Option<u32> {
+    value.as_u64()?.try_into().ok()
 }
 
 pub struct Controller {
@@ -173,40 +191,76 @@ impl Controller {
     pub async fn proxies(&self) -> Result<Value> {
         self.get("proxies").await
     }
-    fn proxy_url(&self, name: &str) -> Result<Url> {
-        ensure!(!matches!(name, "" | "." | ".."), "代理名称无效");
+    fn item_url(&self, resource: &str, name: &str) -> Result<Url> {
+        ensure!(valid_controller_name(name), "控制器资源名称无效");
         let mut url = Url::parse(&self.base)?;
-        url.path_segments_mut().unwrap().extend(["proxies", name]);
+        url.path_segments_mut().unwrap().extend([resource, name]);
         Ok(url)
     }
     pub async fn select_proxy(&self, group: &str, name: &str) -> Result<()> {
         self.client
-            .put(self.proxy_url(group)?)
+            .put(self.item_url("proxies", group)?)
             .json(&json!({"name": name}))
             .send()
             .await?
             .error_for_status()?;
         Ok(())
     }
-    pub async fn delay(&self, name: &str) -> Result<u32> {
-        let mut url = self.proxy_url(name)?;
+    async fn measure(
+        &self,
+        resource: &str,
+        name: &str,
+        target: &str,
+        timeout: u32,
+    ) -> Result<Value> {
+        let mut url = self.item_url(resource, name)?;
         url.path_segments_mut().unwrap().push("delay");
         url.query_pairs_mut()
-            .append_pair("url", "https://www.gstatic.com/generate_204")
-            .append_pair("timeout", "5000");
-        let result = self
+            .append_pair("url", target)
+            .append_pair("timeout", &timeout.to_string());
+        Ok(self
             .client
             .get(url)
-            .timeout(Duration::from_secs(7))
+            .timeout(Duration::from_secs(12))
             .send()
             .await?
             .error_for_status()?
-            .json::<Value>()
-            .await?;
-        result["delay"]
-            .as_u64()
-            .and_then(|ms| ms.try_into().ok())
-            .context("节点测速结果无效")
+            .json()
+            .await?)
+    }
+    pub async fn delay(&self, name: &str, target: &str, timeout: u32) -> Result<u32> {
+        let result = self.measure("proxies", name, target, timeout).await?;
+        delay_ms(&result["delay"]).context("节点测速结果无效")
+    }
+    pub async fn group_delay(&self, name: &str, target: &str, timeout: u32) -> Result<Value> {
+        let mut result = self.measure("group", name, target, timeout).await?;
+        result
+            .as_object_mut()
+            .context("策略组测速结果无效")?
+            .retain(|name, ms| valid_controller_name(name) && delay_ms(ms).is_some());
+        Ok(result)
+    }
+    pub async fn connections(&self) -> Result<Value> {
+        self.get("connections").await
+    }
+    pub async fn close_connections(&self, id: Option<&str>) -> Result<()> {
+        let url = match id {
+            Some(id) => self.item_url("connections", id)?,
+            None => Url::parse(&format!("{}/connections", self.base))?,
+        };
+        self.client.delete(url).send().await?.error_for_status()?;
+        Ok(())
+    }
+    pub async fn rules(&self) -> Result<Value> {
+        self.get("rules").await
+    }
+    pub async fn flush_fakeip(&self) -> Result<()> {
+        self.client
+            .post(format!("{}/cache/fakeip/flush", self.base))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
     pub async fn status(&self, engine: ProxyEngine) -> Result<ProxyTelemetry> {
         let (cfg, proxies) = tokio::try_join!(self.get("configs"), self.proxies())?;
@@ -346,6 +400,48 @@ fn normalize_dns(dns: &mut Value, geosite: bool) -> Result<()> {
     Ok(())
 }
 
+fn normalize_sniffer(sniffer: &mut Value) -> Result<()> {
+    ensure!(sniffer.is_null() || sniffer.is_object(), "sniffer 配置无效");
+    if sniffer.is_null() {
+        *sniffer = json!({});
+    }
+    sniffer["enable"] = json!(true);
+    sniffer["parse-pure-ip"] = json!(true);
+    sniffer["override-destination"] = json!(true);
+    if sniffer["sniff"].is_null() {
+        sniffer["sniff"] = json!({});
+    }
+    let sniff = sniffer["sniff"]
+        .as_object_mut()
+        .context("sniffer.sniff 配置无效")?;
+    for (proto, defaults) in [
+        (
+            "HTTP",
+            [
+                ("ports", json!([80, "8080-8880"])),
+                ("override-destination", json!(true)),
+            ]
+            .as_slice(),
+        ),
+        ("TLS", [("ports", json!([443, 8443]))].as_slice()),
+        ("QUIC", [("ports", json!([443, 8443]))].as_slice()),
+    ] {
+        let entry = sniff.entry(proto).or_insert_with(|| json!({}));
+        if entry.is_null() {
+            *entry = json!({});
+        }
+        let map = entry
+            .as_object_mut()
+            .with_context(|| format!("sniffer.sniff.{proto} 配置无效"))?;
+        for (key, value) in defaults {
+            if map.get(*key).is_none_or(Value::is_null) {
+                map.insert((*key).to_owned(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn normalize(c: &ProxyConfig, data: &[u8], geosite: bool) -> Result<Vec<u8>> {
     let mut cfg: Value = match c.engine {
         ProxyEngine::Mihomo => serde_yaml_ng::from_slice(data)
@@ -368,6 +464,7 @@ fn normalize(c: &ProxyConfig, data: &[u8], geosite: bool) -> Result<Vec<u8>> {
             cfg["unified-delay"] = json!(true);
             cfg["geo-auto-update"] = json!(false);
             normalize_dns(&mut cfg["dns"], geosite)?;
+            normalize_sniffer(&mut cfg["sniffer"])?;
             if let Some(obj) = cfg.as_object_mut() {
                 for key in [
                     "external-controller-tls",
@@ -576,6 +673,60 @@ mod tests {
     }
 
     #[test]
+    fn mihomo_sniffer_defaults_and_preserves_custom_fields() {
+        let c = ProxyConfig::default();
+        let bytes = normalize(&c, b"proxies: []", false).unwrap();
+        let cfg: Value = serde_yaml_ng::from_slice(&bytes).unwrap();
+        let sniffer = &cfg["sniffer"];
+        assert_eq!(sniffer["enable"], true);
+        assert_eq!(sniffer["parse-pure-ip"], true);
+        assert_eq!(sniffer["override-destination"], true);
+        assert_eq!(sniffer["sniff"]["HTTP"]["ports"], json!([80, "8080-8880"]));
+        assert_eq!(sniffer["sniff"]["HTTP"]["override-destination"], true);
+        assert_eq!(sniffer["sniff"]["TLS"]["ports"], json!([443, 8443]));
+        assert_eq!(sniffer["sniff"]["QUIC"]["ports"], json!([443, 8443]));
+        assert_eq!(normalize(&c, &bytes, false).unwrap(), bytes);
+
+        let custom = br#"{
+            "proxies": [],
+            "sniffer": {
+                "enable": false,
+                "parse-pure-ip": false,
+                "override-destination": false,
+                "skip-domain": ["Mijia Cloud", "+.push.apple.com"],
+                "sniff": {
+                    "HTTP": {"ports": [80, 8080], "custom-flag": true},
+                    "TLS": {"custom-tls": "keep"}
+                }
+            }
+        }"#;
+        let cfg: Value = serde_yaml_ng::from_slice(&normalize(&c, custom, false).unwrap()).unwrap();
+        let sniffer = &cfg["sniffer"];
+        assert_eq!(sniffer["enable"], true);
+        assert_eq!(sniffer["parse-pure-ip"], true);
+        assert_eq!(sniffer["override-destination"], true);
+        assert_eq!(
+            sniffer["skip-domain"],
+            json!(["Mijia Cloud", "+.push.apple.com"])
+        );
+        assert_eq!(sniffer["sniff"]["HTTP"]["ports"], json!([80, 8080]));
+        assert_eq!(sniffer["sniff"]["HTTP"]["override-destination"], true);
+        assert_eq!(sniffer["sniff"]["HTTP"]["custom-flag"], true);
+        assert_eq!(sniffer["sniff"]["TLS"]["ports"], json!([443, 8443]));
+        assert_eq!(sniffer["sniff"]["TLS"]["custom-tls"], "keep");
+        assert_eq!(sniffer["sniff"]["QUIC"]["ports"], json!([443, 8443]));
+
+        for value in ["false", "{sniff: []}", "{sniff: {HTTP: 1}}"] {
+            assert!(normalize(
+                &c,
+                format!("proxies: []\nsniffer: {value}").as_bytes(),
+                false
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn import_validates_before_publishing_and_cleans_staging() {
         let d = Fake::default();
         let c = ProxyConfig::default();
@@ -625,10 +776,12 @@ mod tests {
     fn proxy_path_uses_one_encoded_segment() {
         let ctl = Controller::new().unwrap();
         assert_eq!(
-            ctl.proxy_url("中 🚀/%?#").unwrap().path(),
+            ctl.item_url("proxies", "中 🚀/%?#").unwrap().path(),
             "/proxies/%E4%B8%AD%20%F0%9F%9A%80%2F%25%3F%23"
         );
-        assert!(ctl.proxy_url("..").is_err());
+        for invalid in ["", ".", ".."] {
+            assert!(ctl.item_url("connections", invalid).is_err());
+        }
     }
 
     #[test]
@@ -660,6 +813,78 @@ mod tests {
         assert_eq!(v["inbounds"][0]["type"], "socks");
         assert_eq!(v["inbounds"][1]["type"], "tproxy");
     }
+    #[test]
+    fn start_normalizes_legacy_mihomo_config_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpyDevice {
+            inner: Fake,
+            saves: AtomicUsize,
+        }
+        impl Device for SpyDevice {
+            fn read(&self, path: &str) -> Option<String> {
+                self.inner.read(path)
+            }
+            fn exists(&self, path: &str) -> bool {
+                self.inner.exists(path)
+            }
+            fn save(&self, path: &str, data: &[u8]) -> Result<()> {
+                self.saves.fetch_add(1, Ordering::SeqCst);
+                self.inner.save(path, data)
+            }
+            fn spawn(
+                &self,
+                program: &str,
+                args: &[&str],
+                env: &[(&str, &str)],
+            ) -> Result<Box<dyn crate::Process>> {
+                self.inner.spawn(program, args, env)
+            }
+        }
+
+        let d = SpyDevice {
+            inner: Fake::default(),
+            saves: AtomicUsize::new(0),
+        };
+        let mut services = Services::default();
+        let c = ProxyConfig::default();
+        let path = config_path(&c).unwrap();
+        d.inner.put(
+            &path,
+            "proxies: []\ndns:\n  enable: false\n  listen: 0.0.0.0:53\n",
+        );
+
+        start(&d, &mut services, &c).unwrap();
+        assert_eq!(d.saves.load(Ordering::SeqCst), 1);
+        let saved = d.read(&path).unwrap();
+        let cfg: Value = serde_yaml_ng::from_str(&saved).unwrap();
+        assert_eq!(cfg["dns"]["enable"], true);
+        assert_eq!(cfg["dns"]["listen"], "127.0.0.1:1053");
+        assert_eq!(cfg["dns"]["enhanced-mode"], "fake-ip");
+        assert_eq!(cfg["sniffer"]["enable"], true);
+        assert_eq!(cfg["sniffer"]["parse-pure-ip"], true);
+        assert_eq!(cfg["sniffer"]["override-destination"], true);
+        assert_eq!(cfg["sniffer"]["sniff"]["TLS"]["ports"], json!([443, 8443]));
+        assert!(services.running("proxy"));
+        assert_eq!(
+            d.inner.take(),
+            [format!(
+                "spawn {MIHOMO} [\"-d\", \"{DIR}\", \"-f\", \"{path}\", \"-ext-ctl\", \"127.0.0.1:9090\"] []"
+            )]
+        );
+
+        start(&d, &mut services, &c).unwrap();
+        assert_eq!(d.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(d.read(&path).unwrap(), saved);
+        assert!(services.running("proxy"));
+        assert_eq!(
+            d.inner.take(),
+            [format!(
+                "spawn {MIHOMO} [\"-d\", \"{DIR}\", \"-f\", \"{path}\", \"-ext-ctl\", \"127.0.0.1:9090\"] []"
+            )]
+        );
+    }
+
     #[test]
     fn subscription_and_route_inputs() {
         let mut c = ProxyConfig::default();

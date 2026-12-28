@@ -764,6 +764,7 @@ fn wifi_client_blocking_unblocking_and_wifi_config_preserves_passphrase() {
         mac: "02:aa:bb:01:23:45".into(),
         hostname: Some("TestPhone".into()),
         ipv4: Some("192.168.0.50".parse().unwrap()),
+        ipv6: Vec::new(),
         rssi_dbm: Some(-52),
         connected_secs: Some(3660),
     }];

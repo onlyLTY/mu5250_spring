@@ -123,6 +123,8 @@ pub struct WifiClient {
     pub mac: String,
     pub hostname: Option<String>,
     pub ipv4: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub ipv6: Vec<String>,
     pub rssi_dbm: Option<i16>,
     pub connected_secs: Option<u64>,
 }

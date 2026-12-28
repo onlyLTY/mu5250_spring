@@ -572,7 +572,10 @@ fn watchdog_timeout_snapshots_then_cleans_and_replays() {
     assert!(text(mounts).is_empty());
     assert!(
         events.ends_with(
-            "nft delete table inet mu5250\nS34lan boot 1 1000000\nS89wifi boot 1 1000000\nssh"
+            "nft delete table inet mu5250\n\
+             nft delete table ip mu5250\n\
+             nft delete table ip6 mu5250\n\
+             S34lan boot 1 1000000\nS89wifi boot 1 1000000\nssh"
         ),
         "{events}"
     );

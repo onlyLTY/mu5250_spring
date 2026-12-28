@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use mu5250_proto::{config::BootMode, AppConfig};
 use mu5250_qmi::dms::{Dms, OperatingMode};
-use mu5250_sys::{mount_present, net, power, Device, RAM_TARGETS};
+use mu5250_sys::{firewall, mount_present, net, power, Device, RAM_TARGETS};
 use std::{
     collections::VecDeque,
     fs, io,
@@ -545,7 +545,7 @@ impl Supervisor {
             }
         }
         if wan_down {
-            let _ = p.run("nft", &["delete", "table", "inet", "mu5250"]);
+            firewall::clear_tables(p);
         } else {
             eprintln!("WAN 未关闭，保留防火墙");
         }

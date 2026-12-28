@@ -4,6 +4,7 @@ use mu5250_proto::{
     config::*,
     ipc::{ErrorCode, IpcEvent, IpcMessage, IpcRequest, IpcResponse},
     telemetry::{ProxyTelemetry, RunningMode, TelemetrySnapshot, WifiTelemetry},
+    SecretString,
 };
 use mu5250_qmi::{codec::QmiError, euicc::apdu::NotEuicc, nas::Nas};
 use mu5250_sys::{firewall::Firewall, lan, net, power, proxy, time, wifi, Device, Linux, Services};
@@ -56,6 +57,8 @@ pub struct Inner {
     sms_forward: sms_forward::ServerChanForwarder,
     device: Box<dyn Device>,
     controller: proxy::Controller,
+    #[cfg(test)]
+    subscription_source: Option<fn(&str) -> &'static [u8]>,
     // 长时间拨号或下载 Profile 时仍需响应拔电、温度变化和限充阈值。
     tuning: Mutex<power::Tuning>,
     charging: Mutex<power::Charging>,
@@ -133,6 +136,8 @@ impl App {
             sms_forward: sms_forward::ServerChanForwarder::new()?,
             device,
             controller: proxy::Controller::new()?,
+            #[cfg(test)]
+            subscription_source: None,
             path,
             config: watch::channel(config).0,
             snapshot: watch::channel(snapshot).0,
@@ -405,27 +410,65 @@ impl App {
         tokio::spawn(async move {
             let mut rt = app.state.lock().await;
             ensure!(!app.stopping(), "守护进程正在退出");
+            let current = app.config();
             if keep_forward {
-                c.sms_forward = app.config.borrow().sms_forward.clone();
+                c.sms_forward = current.sms_forward;
             } else if c.sms_forward.key().is_none() {
-                c.sms_forward.sendkey = app.config.borrow().sms_forward.sendkey.clone();
+                c.sms_forward.sendkey = current.sms_forward.sendkey;
             }
-            let ports = PortChange::between(&app.config.borrow().power, &c.power);
+            // 普通配置表单来自脱敏快照，不能覆盖其后更新的订阅或导入时间。
+            c.proxy.subscription_url = current.proxy.subscription_url;
+            c.proxy.config_updated_at = current.proxy.config_updated_at;
+            let ports = PortChange::between(&current.power, &c.power);
             rt.update(&app, c, false, ports).await
         })
         .await?
     }
     pub async fn subscribe_proxy(&self, url: &str) -> Result<()> {
         let app = self.clone();
-        let url = url.to_owned();
+        let url = url.trim().to_owned();
         tokio::spawn(async move {
             let mut rt = app.state.lock().await;
-            ensure!(app.takeover() && !app.stopping(), "订阅更新需要接管模式");
             let mut cfg = app.config().proxy;
+            let url = if url.is_empty() {
+                cfg.subscription_url
+                    .as_ref()
+                    .map(SecretString::expose)
+                    .unwrap_or_default()
+                    .trim()
+            } else {
+                &url
+            };
+            ensure!(!url.is_empty(), "请先填写订阅链接");
+            ensure!(app.takeover() && !app.stopping(), "订阅更新需要接管模式");
             cfg.enabled = rt.services.running("proxy");
-            proxy::subscription(&*app.device, &cfg, &url).await
+            app.apply_subscription(&cfg, url).await?;
+            app.record_proxy_update(Some(url.into())).await
         })
         .await?
+    }
+    async fn apply_subscription(&self, cfg: &ProxyConfig, url: &str) -> Result<()> {
+        #[cfg(test)]
+        if let Some(source) = self.subscription_source {
+            return proxy::import_config(&*self.device, cfg, source(url));
+        }
+        proxy::subscription(&*self.device, cfg, url).await
+    }
+    async fn record_proxy_update(&self, url: Option<SecretString>) -> Result<()> {
+        let _charging = self.charging.lock().await;
+        let mut next = self.config();
+        next.proxy.subscription_url = url;
+        next.proxy.config_updated_at =
+            Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+        self.commit_settings(&next, Default::default()).await
+    }
+    async fn clear_proxy_subscription(&self) -> Result<()> {
+        let _state = self.state.lock().await;
+        ensure!(!self.stopping(), "守护进程正在退出");
+        let _charging = self.charging.lock().await;
+        let mut next = self.config();
+        next.proxy.subscription_url = None;
+        self.commit_settings(&next, Default::default()).await
     }
     async fn import_proxy(&self, raw: axum::body::Bytes) -> Result<()> {
         let app = self.clone();
@@ -453,7 +496,7 @@ impl App {
             if running {
                 proxy::reload_or_restore(&*app.device, &cfg, &app.controller, old).await?;
             }
-            Ok(())
+            app.record_proxy_update(cfg.subscription_url).await
         })
         .await?
     }
@@ -1354,6 +1397,9 @@ mod boot_tests {
                     ("ip", ["addr", "show", "dev", "rmnet_data0"]) => self.0,
                     ("iw", ["dev", "wlan2", "info"]) => "type AP\nssid B31 5G",
                     ("iw", ["dev", "wlan2", "station", "dump"]) => "Station 02:00:00:00:00:01",
+                    ("ip", ["-6", "neigh", "show", "dev", "br-lan"]) => {
+                        "2408::2 lladdr 02:00:00:00:00:01 REACHABLE"
+                    }
                     _ => panic!("unexpected command {cmd} {args:?}"),
                 }
                 .to_owned())
@@ -1378,6 +1424,7 @@ mod boot_tests {
         assert_eq!(s.modem.ipv4.unwrap().to_string(), "10.1.2.3");
         assert_eq!(s.wifi.ssid.as_deref(), Some("B31 5G"));
         assert_eq!(s.wifi.clients[0].hostname.as_deref(), Some("phone"));
+        assert_eq!(s.wifi.clients[0].ipv6, ["2408::2"]);
 
         app.sample_stock_network(&Stock("inet6 2408::1/64 scope global", "down"));
         let s = app.status();

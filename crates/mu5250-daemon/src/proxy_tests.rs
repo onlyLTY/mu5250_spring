@@ -28,6 +28,7 @@ struct Engine {
     reloads: usize,
     fail_reload: bool,
     offline: bool,
+    requests: Vec<(Method, String)>,
 }
 
 struct Running;
@@ -90,6 +91,7 @@ async fn clash(
     body: Bytes,
 ) -> Response {
     let mut engine = mock.0.lock().unwrap();
+    engine.requests.push((method.clone(), uri.to_string()));
     if engine.offline {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -125,6 +127,27 @@ async fn clash(
             );
             Json(json!({"delay":123})).into_response()
         }
+        (Method::GET, "/proxies/NodeA/delay") => Json(json!({"delay":88})).into_response(),
+        (Method::GET, "/group/Auto%20%2F%20HK/delay") => Json(json!({
+            "NodeA": 88, "香港": 0, "": 1, "negative": -3, "float": 1.5,
+            "overflow": 4294967296_u64, "string": "52", "missing": null
+        }))
+        .into_response(),
+        (Method::GET, "/group/empty/delay") => Json(json!({})).into_response(),
+        (Method::GET, "/group/invalid/delay") => Json(json!([])).into_response(),
+        (Method::GET, "/group/timeout/delay") => StatusCode::GATEWAY_TIMEOUT.into_response(),
+        (Method::GET, "/group/rejected/delay") => StatusCode::BAD_REQUEST.into_response(),
+        (Method::GET, "/connections") => Json(json!({
+            "downloadTotal": 4321, "uploadTotal": 1234, "memory": 4567,
+            "connections": [{"id": "a/b", "metadata": {"host": "example.com"}}]
+        }))
+        .into_response(),
+        (Method::DELETE, "/connections" | "/connections/a%2Fb")
+        | (Method::POST, "/cache/fakeip/flush") => StatusCode::NO_CONTENT.into_response(),
+        (Method::GET, "/rules") => Json(json!({
+            "rules": [{"type": "Domain", "payload": "example.com", "proxy": "DIRECT"}]
+        }))
+        .into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -218,42 +241,319 @@ async fn dns_tracks_ready_proxy_stop_crash_and_controller_failure() {
     assert!(!rt.services.running("proxy"));
     assert!(!app.status().proxy.running);
     assert!(!mock.read(NFT).unwrap().contains("tproxy"));
-    assert!(mock
-        .read(DNS)
-        .unwrap()
-        .contains("dns-server,[2400:3200::1]"));
+    let dns_conf = mock.read(DNS).unwrap();
+    assert!(dns_conf.contains("server=2400:3200::1"));
+    assert!(dns_conf.contains("cache-size=4000"));
+    assert!(dns_conf.contains("dhcp-option=option6:dns-server,[::]"));
     assert_eq!(
         mock.0.lock().unwrap().dns_starts,
         [false, true, false, true, false, true, false, true, false]
     );
 }
 
-#[tokio::test]
-async fn proxy_routes_guard_upload_reload_select_and_measure() {
-    let (_dir, app, mock, _dns) = fixture().await;
+async fn client(app: &App) -> impl AsyncFn(&str, &str, String, bool) -> (u16, Value) {
     let token = app.auth.login("mu5250".into()).await.unwrap();
     let router = http::router(app.clone());
-    let call = |method: &str, path: &str, body: String, auth: bool| {
+    async move |method, path, body, auth| {
         let mut request = Request::builder()
             .method(method)
-            .uri(format!("/api/proxy/{path}"))
+            .uri(path)
             .header("host", "localhost")
             .header("content-type", "application/json");
         if auth {
             request = request.header("authorization", format!("Bearer {token}"));
         }
-        let response = router
+        let res = router
             .clone()
-            .oneshot(request.body(Body::from(body)).unwrap());
-        async move {
-            let res = response.await.unwrap();
-            let status = res.status().as_u16();
-            let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+        )
+    }
+}
+
+async fn start_proxy(app: &App, mock: &Mock) {
+    mock.save(CONFIG, b"proxies: []").unwrap();
+    let mut c = app.config();
+    c.proxy.enabled = true;
+    app.configure(c).await.unwrap();
+    mock.0.lock().unwrap().requests.clear();
+}
+
+#[tokio::test]
+async fn controller_routes_require_login_and_running_proxy() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    let call = client(&app).await;
+    let routes = [
+        ("GET", "/api/proxy/delay/NodeA"),
+        ("GET", "/api/proxy/group/empty/delay"),
+        ("GET", "/api/proxy/connections"),
+        ("DELETE", "/api/proxy/connections"),
+        ("DELETE", "/api/proxy/connections/a%2Fb"),
+        ("GET", "/api/proxy/rules"),
+        ("POST", "/api/proxy/flush-fakeip"),
+    ];
+    for (method, path) in routes {
+        assert_eq!(call(method, path, String::new(), false).await.0, 401);
+        let (status, err) = call(method, path, String::new(), true).await;
+        assert_eq!(status, 409);
+        assert_eq!(err["message"], "代理尚未运行，请先启动代理");
+    }
+    assert!(mock.0.lock().unwrap().requests.is_empty());
+    start_proxy(&app, &mock).await;
+    mock.0.lock().unwrap().offline = true;
+    for (method, path) in routes {
+        assert_eq!(call(method, path, String::new(), true).await.0, 502);
+    }
+}
+
+#[tokio::test]
+async fn delay_routes_forward_query_and_filter_group_results() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    start_proxy(&app, &mock).await;
+    let call = client(&app).await;
+    let get = async |path: &str| call("GET", path, String::new(), true).await;
+    const CUSTOM: &str = "http%3A%2F%2Fexample.com%2Fping%3Fa%3D1%26b%3D2";
+    const DEFAULT: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
+    assert_eq!(
+        get(&format!("/api/proxy/delay/NodeA?url={CUSTOM}&timeout=2345")).await,
+        (200, json!({"ok":true,"delay":88}))
+    );
+    assert_eq!(
+        get(&format!(
+            "/api/proxy/group/Auto%20%2F%20HK/delay?url={CUSTOM}&timeout=12000"
+        ))
+        .await,
+        (200, json!({"ok":true,"delays":{"NodeA":88,"香港":0}}))
+    );
+    assert_eq!(get("/api/proxy/delay/NodeA?url=&timeout=1").await.0, 200);
+    assert_eq!(
+        get("/api/proxy/group/empty/delay").await,
+        (200, json!({"ok":true,"delays":{}}))
+    );
+    assert_eq!(
+        mock.0.lock().unwrap().requests,
+        [
             (
-                status,
-                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
-            )
+                Method::GET,
+                format!("/proxies/NodeA/delay?url={CUSTOM}&timeout=2345")
+            ),
+            (
+                Method::GET,
+                format!("/group/Auto%20%2F%20HK/delay?url={CUSTOM}&timeout=10000")
+            ),
+            (
+                Method::GET,
+                format!("/proxies/NodeA/delay?url={DEFAULT}&timeout=500")
+            ),
+            (
+                Method::GET,
+                format!("/group/empty/delay?url={DEFAULT}&timeout=5000")
+            ),
+        ]
+    );
+    for (group, message) in [
+        ("timeout", "策略组测速超时"),
+        ("rejected", "策略组测速请求被拒绝"),
+        ("invalid", "策略组测速失败"),
+    ] {
+        let (status, err) = get(&format!("/api/proxy/group/{group}/delay")).await;
+        assert_eq!(status, 502);
+        assert!(err["message"].as_str().unwrap().contains(message));
+    }
+}
+
+#[tokio::test]
+async fn invalid_controller_parameters_do_not_reach_mihomo() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    start_proxy(&app, &mock).await;
+    let call = client(&app).await;
+    for route in ["delay/NodeA", "group/empty/delay"] {
+        for query in [
+            "url=ftp://example.com",
+            "url=https://",
+            "url=http:example.com",
+            "url=http:example.com/path://something",
+            "url=https:///example.com",
+            "url=http://bad%20host",
+            &format!("url=https://example.com/{}", "x".repeat(237)),
+            "timeout=abc",
+            "timeout=-1",
+        ] {
+            let path = format!("/api/proxy/{route}?{query}");
+            assert_eq!(
+                call("GET", &path, String::new(), true).await.0,
+                400,
+                "{path}"
+            );
         }
+    }
+    for (method, path) in [
+        ("GET", "/api/proxy/group/./delay"),
+        ("GET", "/api/proxy/group/%2E%2E/delay"),
+        ("GET", "/api/proxy/delay/.."),
+        ("DELETE", "/api/proxy/connections/%2E"),
+        ("DELETE", "/api/proxy/connections/.."),
+    ] {
+        assert_eq!(call(method, path, String::new(), true).await.0, 400);
+    }
+    assert!(mock.0.lock().unwrap().requests.is_empty());
+    let boundary = format!(
+        "/api/proxy/delay/NodeA?url=https://example.com/{}",
+        "x".repeat(236)
+    );
+    assert_eq!(call("GET", &boundary, String::new(), true).await.0, 200);
+}
+
+#[tokio::test]
+async fn controller_lists_connections_and_rules_and_forwards_actions() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    start_proxy(&app, &mock).await;
+    let call = client(&app).await;
+    let send = async |method: &str, path: &str| call(method, path, String::new(), true).await;
+    assert_eq!(
+        send("GET", "/api/proxy/connections").await,
+        (
+            200,
+            json!({
+                "downloadTotal": 4321, "uploadTotal": 1234, "memory": 4567,
+                "connections": [{"id": "a/b", "metadata": {"host": "example.com"}}]
+            })
+        )
+    );
+    assert_eq!(
+        send("GET", "/api/proxy/rules").await,
+        (
+            200,
+            json!({"rules":[{"type":"Domain","payload":"example.com","proxy":"DIRECT"}]})
+        )
+    );
+    for (method, path) in [
+        ("DELETE", "/api/proxy/connections/a%2Fb"),
+        ("DELETE", "/api/proxy/connections"),
+        ("POST", "/api/proxy/flush-fakeip"),
+    ] {
+        assert_eq!(send(method, path).await, (200, json!({"ok":true})));
+    }
+    assert_eq!(
+        mock.0.lock().unwrap().requests,
+        [
+            (Method::GET, "/connections".into()),
+            (Method::GET, "/rules".into()),
+            (Method::DELETE, "/connections/a%2Fb".into()),
+            (Method::DELETE, "/connections".into()),
+            (Method::POST, "/cache/fakeip/flush".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn subscription_refresh_preserves_private_settings_and_current_config() {
+    const URL: &str = "https://example.com/sub?token=private";
+    const SUB: &str = "/api/proxy/subscription";
+    const FILE: &str = "/api/proxy/config";
+    const INFO: &str = "/api/proxy/info";
+    let (_dir, mut app, mock, _dns) = fixture().await;
+    Arc::get_mut(&mut app.0).unwrap().subscription_source = Some(|url| {
+        if url == URL {
+            "proxies: []\nname: 香港".as_bytes()
+        } else {
+            b"invalid"
+        }
+    });
+    let call = client(&app).await;
+    let get = async |path: &str| call("GET", path, String::new(), true).await;
+    let post = async |body: String| call("POST", SUB, body, true).await;
+    let disk = || AppConfig::load(&app.path).unwrap();
+    for (method, path) in [("GET", FILE), ("POST", SUB), ("DELETE", SUB)] {
+        assert_eq!(call(method, path, String::new(), false).await.0, 401);
+    }
+    let (status, err) = get(FILE).await;
+    assert_eq!(status, 404);
+    assert_eq!(err["message"], "尚未导入代理配置");
+    let (status, err) = post(String::new()).await;
+    assert_eq!(status, 400);
+    assert_eq!(err["message"], "请先填写订阅链接");
+
+    assert_eq!(
+        post(json!({"url":format!(" {URL} ")}).to_string()).await.0,
+        200
+    );
+    let saved = disk().proxy;
+    assert_eq!(saved.subscription_url, Some(URL.into()));
+    assert!(saved.config_updated_at.is_some_and(|t| t > 0));
+    let content = mock.read(CONFIG).unwrap();
+    let info = get(INFO).await.1;
+    assert_eq!(info["has_config"], true);
+    assert_eq!(info["config_path"], CONFIG);
+    assert_eq!(info["config_bytes"], content.len());
+    assert_eq!(info["config_updated_at"], json!(saved.config_updated_at));
+    assert_eq!(info["subscription_url"], URL);
+    assert_eq!(
+        info["subscription_url_masked"],
+        "https://example.com/sub?***"
+    );
+    assert_eq!(
+        get(FILE).await,
+        (
+            200,
+            json!({"path":CONFIG,"bytes":content.len(),"content":content})
+        )
+    );
+
+    let mut form = get("/api/config").await.1;
+    assert!(form["proxy"].get("subscription_url").is_none());
+    form["proxy"]["config_updated_at"] = json!(1);
+    form["screen"]["timeout_secs"] = json!(90);
+    assert_eq!(
+        call("PUT", "/api/config", form.to_string(), true).await.0,
+        200
+    );
+    assert_eq!(disk().screen.timeout_secs, 90);
+    assert_eq!(disk().proxy, saved);
+    assert_eq!(
+        post(json!({"url":"https://example.com/invalid"}).to_string())
+            .await
+            .0,
+        400
+    );
+    assert_eq!(disk().proxy, saved);
+    assert_eq!(mock.read(CONFIG).unwrap(), content);
+
+    for body in ["", "{}", r#"{"url":"  "}"#] {
+        mock.remove(CONFIG);
+        assert_eq!(post(body.into()).await.0, 200);
+        assert_eq!(mock.read(CONFIG).unwrap(), content);
+    }
+    assert_eq!(call("PUT", FILE, "proxies: []".into(), true).await.0, 200);
+    let imported = mock.read(CONFIG).unwrap();
+    assert_ne!(imported, content);
+    let updated = disk().proxy;
+    assert_eq!(updated.subscription_url, saved.subscription_url);
+    assert_eq!(
+        call("DELETE", SUB, String::new(), true).await,
+        (200, json!({"ok":true}))
+    );
+    assert_eq!(disk().proxy.subscription_url, None);
+    assert_eq!(disk().proxy.config_updated_at, updated.config_updated_at);
+    let info = get(INFO).await.1;
+    assert_eq!(info.get("subscription_url"), Some(&Value::Null));
+    assert_eq!(info.get("subscription_url_masked"), Some(&Value::Null));
+    assert_eq!(post("{}".into()).await.0, 400);
+    assert_eq!(get(FILE).await.1["content"], imported);
+}
+
+#[tokio::test]
+async fn proxy_routes_guard_upload_reload_select_and_measure() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    let request = client(&app).await;
+    let call = async |method: &str, path: &str, body: String, auth: bool| {
+        request(method, &format!("/api/proxy/{path}"), body, auth).await
     };
     const GROUP: &str = "proxies/%E4%B8%AD%20%F0%9F%9A%80";
     const NODE: &str = "delay/%E6%B8%AF%20%2F%201";
@@ -282,6 +582,11 @@ async fn proxy_routes_guard_upload_reload_select_and_measure() {
     large.push_str(&"x".repeat(4 * 1024 * 1024 - large.len()));
     assert_eq!(upload(large).await, (200, json!({"ok":true})));
     assert_eq!(get("info").await.1["has_config"], true);
+    assert!(AppConfig::load(&app.path)
+        .unwrap()
+        .proxy
+        .config_updated_at
+        .is_some());
     assert_eq!(mock.0.lock().unwrap().reloads, 0);
     let mut c = app.config();
     c.proxy.enabled = true;

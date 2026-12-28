@@ -431,6 +431,7 @@ mod tests {
             mac: format!("02:00:00:00:00:{n:02x}"),
             hostname: None,
             ipv4: Some(LOCAL),
+            ipv6: Vec::new(),
             rssi_dbm: None,
             connected_secs: None,
         }

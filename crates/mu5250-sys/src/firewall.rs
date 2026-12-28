@@ -1,10 +1,11 @@
-//! 独立 inet 表，每次切换通过一个 nft 批次替换，不清空其他服务的表。
+//! 在同一 nft 批次中替换 inet 基础防火墙与 ip、ip6 透明代理表。
 use crate::Device;
 use anyhow::{ensure, Result};
-use mu5250_proto::config::{ProxyConfig, ProxyMode};
+use mu5250_proto::config::{ProxyConfig, ProxyEngine, ProxyMode};
 use std::{fmt::Write, net::IpAddr};
 
 const FILE: &str = "/tmp/mu5250/mu5250.nft";
+const TABLE_FAMILIES: [&str; 3] = ["inet", "ip", "ip6"];
 pub const CN4: &str = "/data/mu5250_spring/proxy/chnroute.txt";
 pub const CN6: &str = "/data/mu5250_spring/proxy/chnroute6.txt";
 
@@ -33,10 +34,13 @@ pub fn active(c: &ProxyConfig) -> bool {
     c.enabled && c.mode != ProxyMode::Direct
 }
 pub fn rules(c: &ProxyConfig, china4: &str, china6: &str) -> Result<String> {
-    let mut text = String::from(
-        r#"add table inet mu5250
-delete table inet mu5250
-table inet mu5250 {
+    let mut text = String::new();
+    for family in TABLE_FAMILIES {
+        writeln!(text, "add table {family} mu5250")?;
+        writeln!(text, "delete table {family} mu5250")?;
+    }
+    text.push_str(
+        r#"table inet mu5250 {
  chain input {
   type filter hook input priority filter; policy drop;
   iifname { "lo", "br-lan" } accept
@@ -67,60 +71,83 @@ table inet mu5250 {
         }
         text.push_str(" }\n");
     }
-    if active(c) {
-        let mut skip4 = String::new();
-        let mut skip6 = String::new();
+    text.push_str("}\n");
+    if !active(c) {
+        return Ok(text);
+    }
+
+    // 原厂内核仅在 ip 和 ip6 表支持 fib，按地址族排除本机动态地址。
+    let local4 = "ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return";
+    let local6 = "ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } return";
+    for (family, ty, raw, local) in [
+        ("ip", "ipv4_addr", china4, local4),
+        ("ip6", "ipv6_addr", china6, local6),
+    ] {
+        writeln!(text, "table {family} mu5250 {{")?;
+        let mut skip = String::new();
         if c.mode == ProxyMode::Rule {
-            for (family, raw, skip) in [("ip", china4, &mut skip4), ("ip6", china6, &mut skip6)] {
-                let entries = cidrs(raw, family == "ip6")?;
-                let ty = if family == "ip" {
-                    "ipv4_addr"
-                } else {
-                    "ipv6_addr"
-                };
-                let set = format!("china_{family}_route");
-                writeln!(text, " set {set} {{ type {ty}; flags interval; auto-merge;")?;
-                if !entries.is_empty() {
-                    writeln!(text, "  elements = {{ {entries} }}")?;
-                }
-                text.push_str(" }\n");
-                writeln!(skip, "  {family} daddr @{set} return")?;
+            let entries = cidrs(raw, family == "ip6")?;
+            let set = format!("china_{family}_route");
+            writeln!(text, " set {set} {{ type {ty}; flags interval; auto-merge;")?;
+            if !entries.is_empty() {
+                writeln!(text, "  elements = {{ {entries} }}")?;
             }
+            text.push_str(" }\n");
+            writeln!(skip, "  {family} daddr @{set} return")?;
         }
-        let skip6_local = "ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } return";
-        writeln!(
-            text,
-            r#" chain raw_prerouting {{
+        if family == "ip6" {
+            writeln!(
+                text,
+                r#" chain raw_prerouting {{
   type filter hook prerouting priority -300; policy accept;
   iifname != "br-lan" return
-  meta nfproto != ipv6 return
   fib daddr type local return
-  {skip6_local}
+  {local}
   meta l4proto {{ tcp, udp }} th dport 53 return
   meta l4proto {{ tcp, udp }} socket transparent 1 notrack accept
   ip6 daddr 2001:2::/48 meta l4proto {{ tcp, udp }} notrack accept
-{skip6}  meta l4proto {{ tcp, udp }} notrack
+{skip}  meta l4proto {{ tcp, udp }} notrack
  }}
  chain raw_output {{
   type filter hook output priority -300; policy accept;
-  oifname "br-lan" meta nfproto ipv6 meta l4proto {{ tcp, udp }} socket transparent 1 notrack
- }}
- chain mangle_prerouting {{
+  oifname "br-lan" meta l4proto {{ tcp, udp }} socket transparent 1 notrack
+ }}"#
+            )?;
+        }
+        writeln!(
+            text,
+            r#" chain mangle_prerouting {{
   type filter hook prerouting priority mangle; policy accept;
   iifname != "br-lan" return
   fib daddr type local return
-  ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} return
-  {skip6_local}
+  {local}
   ct direction reply return
   meta l4proto {{ tcp, udp }} th dport 53 return
   meta l4proto {{ tcp, udp }} socket transparent 1 meta mark set 0x162 accept
-{skip4}{skip6}  meta l4proto tcp tproxy to :7895 meta mark set 0x162 accept
+{skip}  meta l4proto tcp tproxy to :7895 meta mark set 0x162 accept
   meta l4proto udp tproxy to :7895 meta mark set 0x162 accept
  }}"#
         )?;
+        if c.engine == ProxyEngine::Mihomo {
+            writeln!(
+                text,
+                r#" chain nat_prerouting {{
+  type nat hook prerouting priority dstnat; policy accept;
+  iifname != "br-lan" return
+  fib daddr type local return
+  meta l4proto {{ tcp, udp }} th dport 53 redirect to :53
+ }}"#
+            )?;
+        }
+        text.push_str("}\n");
     }
-    text.push_str("}\n");
     Ok(text)
+}
+
+pub fn clear_tables(d: &dyn Device) {
+    for family in TABLE_FAMILIES {
+        let _ = d.run("nft", &["delete", "table", family, "mu5250"]);
+    }
 }
 
 fn unroute(d: &dyn Device) {
@@ -198,7 +225,7 @@ impl Firewall {
             unroute(d)
         }
         self.routed = false;
-        let _ = d.run("nft", &["delete", "table", "inet", "mu5250"]);
+        clear_tables(d);
     }
 }
 #[cfg(test)]
@@ -233,37 +260,103 @@ mod tests {
         assert!(!f.routed);
     }
     #[test]
+    fn clear_removes_all_tables() {
+        let d = crate::mock::Fake::default();
+        Firewall::default().clear(&d);
+        assert_eq!(
+            d.take(),
+            [
+                "nft delete table inet mu5250",
+                "nft delete table ip mu5250",
+                "nft delete table ip6 mu5250",
+            ]
+        );
+    }
+    #[test]
     fn atomic_and_mode_scoped() {
-        for mode in [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct] {
-            for enabled in [true, false] {
-                let c = ProxyConfig {
-                    enabled,
-                    mode,
-                    ..Default::default()
-                };
-                let r = rules(&c, "223.5.5.0/24", "2400:3200::/32").unwrap();
-                assert!(r.starts_with(
-                    "add table inet mu5250\ndelete table inet mu5250\ntable inet mu5250 {"
-                ));
-                assert!(!r.contains("flush ruleset"));
-                assert!(r.contains("masquerade"));
-                assert_eq!(r.matches("maxseg size set rt mtu").count(), 2);
-                assert!(r.contains("1361-65535 tcp option maxseg size set 1360"));
-                assert!(r.contains("1341-65535 tcp option maxseg size set 1340"));
-                for fragment in [
-                    "socket transparent 1",
-                    "tproxy to :7895",
-                    "priority -300",
-                    "notrack",
-                    "0x162",
-                    "iifname != \"br-lan\" return",
-                ] {
-                    assert_eq!(r.contains(fragment), active(&c))
+        let reset = "add table inet mu5250\ndelete table inet mu5250\n\
+                     add table ip mu5250\ndelete table ip mu5250\n\
+                     add table ip6 mu5250\ndelete table ip6 mu5250\n";
+        for engine in [ProxyEngine::Mihomo, ProxyEngine::SingBox] {
+            for mode in [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct] {
+                for enabled in [true, false] {
+                    let c = ProxyConfig {
+                        enabled,
+                        engine,
+                        mode,
+                        ..Default::default()
+                    };
+                    let r = rules(&c, "223.5.5.0/24", "2400:3200::/32").unwrap();
+                    assert!(!r.contains("flush ruleset"));
+                    let mut tables = r.strip_prefix(reset).unwrap().split_terminator("\n}\n");
+                    let inet = tables.next().unwrap();
+                    assert!(inet.starts_with("table inet mu5250 {"));
+                    assert!(!inet.contains("fib"));
+                    assert!(!inet.contains("tproxy"));
+                    assert!(inet.contains("masquerade"));
+                    assert_eq!(inet.matches("maxseg size set rt mtu").count(), 2);
+                    assert!(inet.contains("1361-65535 tcp option maxseg size set 1360"));
+                    assert!(inet.contains("1341-65535 tcp option maxseg size set 1340"));
+                    if !active(&c) {
+                        assert!(tables.next().is_none());
+                        assert!(!r.contains("table ip mu5250 {"));
+                        assert!(!r.contains("table ip6 mu5250 {"));
+                        assert!(!r.contains("tproxy"));
+                        assert!(!r.contains("nat_prerouting"));
+                        assert!(!r.contains("redirect to :53"));
+                        continue;
+                    }
+
+                    let ip = tables.next().unwrap();
+                    let ip6 = tables.next().unwrap();
+                    assert!(tables.next().is_none());
+                    assert!(ip.starts_with("table ip mu5250 {"));
+                    assert!(ip6.starts_with("table ip6 mu5250 {"));
+                    assert!(!ip.contains("ip6 daddr"));
+                    assert!(!ip6.contains("ip daddr"));
+                    assert!(!ip.contains("notrack"));
+                    assert!(ip6.contains("chain raw_prerouting"));
+                    assert!(ip6.contains("chain raw_output"));
+                    assert_eq!(ip6.matches("priority -300").count(), 2);
+                    assert!(ip6.contains("socket transparent 1 notrack"));
+                    let dns_redirect = engine == ProxyEngine::Mihomo;
+                    for (table, family, cidr, chains) in [
+                        (ip, "ip", "223.5.5.0/24", 1),
+                        (ip6, "ip6", "2400:3200::/32", 2),
+                    ] {
+                        let guard = "iifname != \"br-lan\" return\n  fib daddr type local return";
+                        let guard_count = chains + usize::from(dns_redirect);
+                        assert_eq!(table.matches(guard).count(), guard_count);
+                        assert_eq!(
+                            table.matches("fib daddr type local return").count(),
+                            guard_count
+                        );
+                        assert!(table.contains("chain mangle_prerouting"));
+                        assert!(table.contains("socket transparent 1 meta mark set 0x162 accept"));
+                        assert_eq!(table.contains("chain nat_prerouting"), dns_redirect);
+                        assert_eq!(
+                            table.contains(
+                                "type nat hook prerouting priority dstnat; policy accept;"
+                            ),
+                            dns_redirect
+                        );
+                        assert_eq!(
+                            table.contains("meta l4proto { tcp, udp } th dport 53 redirect to :53"),
+                            dns_redirect
+                        );
+                        assert_eq!(table.contains("redirect to :53"), dns_redirect);
+                        for proto in ["tcp", "udp"] {
+                            assert!(
+                                table.contains(&format!("meta l4proto {proto} tproxy to :7895"))
+                            );
+                        }
+                        let rule = mode == ProxyMode::Rule;
+                        assert_eq!(table.contains(&format!("set china_{family}_route")), rule);
+                        assert_eq!(table.contains(cidr), rule);
+                        let skip = format!("{family} daddr @china_{family}_route return");
+                        assert_eq!(table.matches(&skip).count(), if rule { chains } else { 0 });
+                    }
                 }
-                assert_eq!(
-                    r.contains("@china_ip6_route"),
-                    enabled && mode == ProxyMode::Rule
-                );
             }
         }
         assert!(cidrs("1.2.3.4/24; drop", false).is_err());

@@ -5,7 +5,7 @@ use mu5250_proto::{
     telemetry::{WifiClient, WifiTelemetry},
     SecretString,
 };
-use std::{fmt::Write, time::Duration};
+use std::{collections::HashMap, fmt::Write, net::Ipv6Addr, time::Duration};
 
 mod probe;
 pub use probe::HostnameResolver;
@@ -128,6 +128,9 @@ pub fn stock_status(d: &dyn Device) -> WifiTelemetry {
         let stations = d
             .run("iw", &["dev", iface, "station", "dump"])
             .unwrap_or_default();
+        let neigh6 = d
+            .run("ip", &["-6", "neigh", "show", "dev", "br-lan"])
+            .unwrap_or_default();
         return WifiTelemetry {
             enabled: true,
             ssid,
@@ -135,10 +138,11 @@ pub fn stock_status(d: &dyn Device) -> WifiTelemetry {
             channel,
             bandwidth,
             blacklist,
-            clients: clients(
+            clients: clients_with_ipv6(
                 &stations,
                 &d.read("/tmp/dhcp.leases").unwrap_or_default(),
                 &d.read("/proc/net/arp").unwrap_or_default(),
+                &neigh6,
             ),
         };
     }
@@ -473,7 +477,62 @@ pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
     };
     s.start(d, "hostapd", exe, &[CONF], &[])
 }
+fn ipv6_sort_key(ip: Ipv6Addr) -> (u8, String) {
+    let seg0 = ip.segments()[0];
+    let rank = if (seg0 & 0xe000) == 0x2000 {
+        0
+    } else if (seg0 & 0xffc0) == 0xfe80 {
+        2
+    } else {
+        1
+    };
+    (rank, ip.to_string())
+}
+
+fn parse_ipv6_neighbors(neigh6: &str) -> HashMap<String, Vec<String>> {
+    let mut grouped: HashMap<String, Vec<Ipv6Addr>> = HashMap::new();
+    for line in neigh6.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.is_empty()
+            || tokens
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("FAILED") || t.eq_ignore_ascii_case("INCOMPLETE"))
+        {
+            continue;
+        }
+        let Ok(ip6) = tokens[0].parse::<Ipv6Addr>() else {
+            continue;
+        };
+        let Some(lladdr_pos) = tokens.iter().position(|t| *t == "lladdr") else {
+            continue;
+        };
+        let Some(mac) = tokens.get(lladdr_pos + 1).copied() else {
+            continue;
+        };
+        if !valid_mac(mac) {
+            continue;
+        }
+        grouped
+            .entry(mac.to_ascii_lowercase())
+            .or_default()
+            .push(ip6);
+    }
+    grouped
+        .into_iter()
+        .map(|(mac, mut addrs)| {
+            addrs.sort_by_key(|ip| ipv6_sort_key(*ip));
+            addrs.dedup();
+            (mac, addrs.into_iter().map(|ip| ip.to_string()).collect())
+        })
+        .collect()
+}
+
 pub fn clients(stations: &str, leases: &str, arp: &str) -> Vec<WifiClient> {
+    clients_with_ipv6(stations, leases, arp, "")
+}
+
+pub fn clients_with_ipv6(stations: &str, leases: &str, arp: &str, neigh6: &str) -> Vec<WifiClient> {
+    let ipv6_by_mac = parse_ipv6_neighbors(neigh6);
     let mut result: Vec<WifiClient> = vec![];
     for line in stations.lines().map(str::trim) {
         // hostapd_cli all_sta 直接输出 MAC，iw station dump 输出 Station <MAC> (on <iface>)。
@@ -507,10 +566,12 @@ pub fn clients(stations: &str, leases: &str, arp: &str) -> Vec<WifiClient> {
                     }
                 })
                 .or_else(|| lease.as_ref()?.get(2)?.parse().ok());
+            let ipv6 = ipv6_by_mac.get(&mac).cloned().unwrap_or_default();
             result.push(WifiClient {
                 mac,
                 hostname,
                 ipv4,
+                ipv6,
                 rssi_dbm: None,
                 connected_secs: None,
             });
@@ -580,10 +641,14 @@ impl AccessPoint {
             .and_then(|_| cli("all_sta").ok())
             .or_else(|| d.run("iw", &["dev", iface, "station", "dump"]).ok())
             .unwrap_or_default();
-        let clients = clients(
+        let neigh6 = d
+            .run("ip", &["-6", "neigh", "show", "dev", "br-lan"])
+            .unwrap_or_default();
+        let clients = clients_with_ipv6(
             &stations,
             &d.read("/tmp/mu5250/dnsmasq.leases").unwrap_or_default(),
             &d.read("/proc/net/arp").unwrap_or_default(),
+            &neigh6,
         );
         WifiTelemetry {
             enabled,
@@ -622,7 +687,14 @@ mod tests {
         assert_eq!(wifi.clients.len(), 1);
         assert_eq!(wifi.clients[0].connected_secs, Some(123));
         assert_eq!(wifi.clients[0].rssi_dbm, Some(-58));
-        assert_eq!(d.take(), ["iw dev wlan2 info", "iw dev wlan2 station dump"]);
+        assert_eq!(
+            d.take(),
+            [
+                "iw dev wlan2 info",
+                "iw dev wlan2 station dump",
+                "ip -6 neigh show dev br-lan",
+            ]
+        );
     }
     #[test]
     fn stock_wifi_skips_managed_interfaces_and_clears_inactive_ap() {
@@ -950,6 +1022,33 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].rssi_dbm, Some(-49));
         assert_eq!(list[0].hostname.as_deref(), Some("test"));
-        assert_eq!(list[0].ipv4.unwrap().to_string(), "10.0.0.2")
+        assert_eq!(list[0].ipv4.unwrap().to_string(), "10.0.0.2");
+        assert!(list[0].ipv6.is_empty());
+    }
+    #[test]
+    fn clients_with_ipv6_parses_dedups_sorts_and_ignores_incomplete_or_failed() {
+        let neigh6 = "\
+fe80::2 lladdr 00:11:22:AA:BB:CC STALE
+2409:8a1e:0000::000b lladdr 00:11:22:aa:bb:cc REACHABLE
+FE80::1 lladdr 00:11:22:aa:bb:cc DELAY
+2409:8a1e::a lladdr 00:11:22:aa:bb:cc REACHABLE
+2409:8a1e::b lladdr 00:11:22:AA:BB:CC PROBE
+2409:8a1e::dead lladdr 00:11:22:aa:bb:cc FAILED
+2409:8a1e::beef lladdr 00:11:22:aa:bb:cc INCOMPLETE
+fe80::99 FAILED
+not-an-ip lladdr 00:11:22:aa:bb:cc REACHABLE
+2409:8a1e::other lladdr 66:77:88:99:aa:bb REACHABLE
+";
+        let list = clients_with_ipv6(
+            "00:11:22:aa:bb:cc\nsignal=-51\nconnected_time=30",
+            "2 00:11:22:AA:BB:CC 192.168.0.100 MacBook *",
+            "",
+            neigh6,
+        );
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].ipv6,
+            vec!["2409:8a1e::a", "2409:8a1e::b", "fe80::1", "fe80::2",]
+        );
     }
 }

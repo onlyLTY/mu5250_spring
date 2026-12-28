@@ -217,6 +217,7 @@ fn snapshot() -> Box<TelemetrySnapshot> {
                 mac: "02:00:00:00:00:01".into(),
                 hostname: None,
                 ipv4: Some("192.168.0.25".parse().unwrap()),
+                ipv6: Vec::new(),
                 rssi_dbm: Some(-57),
                 connected_secs: Some(600),
             }],

@@ -4,9 +4,9 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, OriginalUri, Path, Query, State,
+        DefaultBodyLimit, FromRequestParts, OriginalUri, Path, Query, State,
     },
-    http::{HeaderMap, Method, StatusCode},
+    http::{request::Parts, HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
     Extension, Json, Router,
@@ -157,15 +157,28 @@ pub fn router(app: App) -> Router {
             "/api/proxy/status",
             get(async |State(a): State<App>| Json(a.status().proxy)),
         )
-        .route("/api/proxy/subscription", post(subscription))
+        .route(
+            "/api/proxy/subscription",
+            post(subscription).delete(clear_subscription),
+        )
         .route("/api/proxy/info", get(proxy_info))
         .route(
             "/api/proxy/config",
-            put(import_proxy).layer(DefaultBodyLimit::max(PROXY_CONFIG_LIMIT)),
+            get(proxy_config)
+                .put(import_proxy)
+                .layer(DefaultBodyLimit::max(PROXY_CONFIG_LIMIT)),
         )
         .route("/api/proxy/proxies", get(proxies))
         .route("/api/proxy/proxies/{group}", put(select_proxy))
         .route("/api/proxy/delay/{name}", get(delay))
+        .route("/api/proxy/group/{name}/delay", get(group_delay))
+        .route(
+            "/api/proxy/connections",
+            get(connections).delete(close_connections),
+        )
+        .route("/api/proxy/connections/{id}", delete(close_connection))
+        .route("/api/proxy/rules", get(rules))
+        .route("/api/proxy/flush-fakeip", post(flush_fakeip))
         .route("/api/sms/forward", get(get_forward).put(set_forward))
         .route("/api/sms/forward/test", post(test_forward))
         .route("/api/sms/{slot}/{id}", delete(remove_sms))
@@ -271,10 +284,23 @@ async fn checked(
         .await
 }
 
-async fn auth_status(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
-    Json(
-        json!({"authenticated":app.auth.identify(&headers).is_some(),"default_password":app.auth.is_default()}),
+fn session_cookie(token: &str) -> String {
+    format!(
+        "mu5250_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        auth::SESSION_MAX_AGE_SECS
     )
+}
+async fn auth_status(State(app): State<App>, headers: HeaderMap) -> Response {
+    let cookie = app.auth.identify_cookie(&headers);
+    let authenticated = cookie.is_some() || app.auth.identify(&headers).is_some();
+    let body = Json(json!({
+        "authenticated": authenticated,
+        "default_password": app.auth.is_default()
+    }));
+    match cookie {
+        Some(token) => ([("set-cookie", session_cookie(&token.encode()))], body).into_response(),
+        None => body.into_response(),
+    }
 }
 #[derive(Deserialize)]
 struct Login {
@@ -301,10 +327,7 @@ async fn login(State(app): State<App>, Json(input): Json<Login>) -> Response {
         .unwrap_or(Err(Failure::Internal));
     match result {
         Ok(token) => (
-            [(
-                "set-cookie",
-                format!("mu5250_session={token}; HttpOnly; SameSite=Strict; Path=/"),
-            )],
+            [("set-cookie", session_cookie(&token))],
             Json(json!({"token":token,"authenticated":true})),
         )
             .into_response(),
@@ -411,21 +434,55 @@ async fn save(State(app): State<App>, Json(value): Json<Value>) -> Response {
 }
 #[derive(Deserialize)]
 struct Subscription {
-    url: String,
+    #[serde(default)]
+    url: Option<String>,
 }
-async fn subscription(State(app): State<App>, Json(s): Json<Subscription>) -> Response {
-    done(app.subscribe_proxy(&s.url).await)
+async fn subscription(State(app): State<App>, body: Bytes) -> Response {
+    let url = if body.is_empty() {
+        None
+    } else {
+        let Ok(s) = serde_json::from_slice::<Subscription>(&body) else {
+            return reply(error(ErrorCode::InvalidRequest, "订阅参数无效"));
+        };
+        s.url
+    };
+    done(
+        app.subscribe_proxy(url.as_deref().unwrap_or_default())
+            .await,
+    )
+}
+async fn clear_subscription(State(app): State<App>) -> Response {
+    match app.clear_proxy_subscription().await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => reply(error(ErrorCode::Device, e)),
+    }
 }
 
 async fn proxy_info(State(app): State<App>) -> Response {
     match tokio::task::spawn_blocking(move || {
         let c = app.config().proxy;
         let (installed, version) = proxy::binary_info(&*app.device, c.engine);
-        let has_config = proxy::config_path(&c).is_ok_and(|p| app.device.exists(&p));
+        let path = proxy::config_path(&c).ok();
+        let bytes = path
+            .as_deref()
+            .and_then(|p| app.device.read(p))
+            .map(|s| s.len());
+        let has_config = bytes.is_some() || path.as_deref().is_some_and(|p| app.device.exists(p));
+        let updated_at = c.config_updated_at.or_else(|| {
+            let path = path.as_ref().filter(|_| has_config)?;
+            let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+            Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs())
+        });
+        let url = c.subscription_url.as_ref().map(SecretString::expose);
         Json(json!({
             "installed": installed,
             "version": version,
             "has_config": has_config,
+            "config_path": path,
+            "config_bytes": bytes,
+            "config_updated_at": updated_at,
+            "subscription_url": url,
+            "subscription_url_masked": url.map(mask_subscription_url),
             "status": app.snapshot.borrow().proxy,
         }))
     })
@@ -433,6 +490,42 @@ async fn proxy_info(State(app): State<App>) -> Response {
     {
         Ok(info) => info.into_response(),
         Err(_) => reply(error(ErrorCode::Device, "读取代理信息失败")),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ProxyDocument {
+    path: String,
+    bytes: usize,
+    content: String,
+}
+async fn proxy_config(State(app): State<App>) -> Response {
+    let path = match proxy::config_path(&app.config().proxy) {
+        Ok(path) => path,
+        Err(e) => return reply(error(ErrorCode::InvalidRequest, e)),
+    };
+    match tokio::task::spawn_blocking(move || {
+        if let Some(content) = app.device.read(&path) {
+            Json(ProxyDocument {
+                path,
+                bytes: content.len(),
+                content,
+            })
+            .into_response()
+        } else if app.device.exists(&path) {
+            reply(error(ErrorCode::Device, "读取代理配置失败"))
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                Json(error(ErrorCode::InvalidRequest, "尚未导入代理配置")),
+            )
+                .into_response()
+        }
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => reply(error(ErrorCode::Device, "读取代理配置失败")),
     }
 }
 
@@ -455,17 +548,28 @@ async fn import_proxy(State(app): State<App>, body: Bytes) -> Response {
 fn proxy_stopped() -> Response {
     reply(error(ErrorCode::Busy, "代理尚未运行，请先启动代理"))
 }
-async fn proxies(State(app): State<App>) -> Response {
-    if !app.snapshot.borrow().proxy.running {
-        return proxy_stopped();
+struct RunningProxy(App);
+impl FromRequestParts<App> for RunningProxy {
+    type Rejection = Response;
+
+    async fn from_request_parts(_: &mut Parts, app: &App) -> Result<Self, Response> {
+        if !app.snapshot.borrow().proxy.running {
+            return Err(proxy_stopped());
+        }
+        Ok(Self(app.clone()))
     }
-    match app.controller.proxies().await {
-        Ok(nodes) => Json(nodes).into_response(),
-        Err(_) => reply(error(
-            ErrorCode::Device,
-            "读取代理节点失败，请检查代理控制器",
-        )),
+}
+fn controller_reply(result: Result<Value>, message: &str) -> Response {
+    match result {
+        Ok(data) => Json(data).into_response(),
+        Err(_) => reply(error(ErrorCode::Device, message)),
     }
+}
+async fn proxies(RunningProxy(app): RunningProxy) -> Response {
+    controller_reply(
+        app.controller.proxies().await,
+        "读取代理节点失败，请检查代理控制器",
+    )
 }
 #[derive(Deserialize)]
 struct Selection {
@@ -499,14 +603,126 @@ async fn select_proxy(
         Err(_) => reply(error(ErrorCode::Device, "已切换节点，但刷新代理状态失败")),
     }
 }
-async fn delay(State(app): State<App>, Path(name): Path<String>) -> Response {
-    if !app.snapshot.borrow().proxy.running {
-        return proxy_stopped();
+#[derive(Deserialize)]
+struct DelayQuery {
+    url: Option<String>,
+    timeout: Option<u32>,
+}
+struct DelayRequest {
+    name: String,
+    url: String,
+    timeout: u32,
+}
+fn valid_delay_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !rest.starts_with('/')
+        && url.chars().count() <= 256
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        && reqwest::Url::parse(url).is_ok_and(|u| u.has_host())
+}
+impl FromRequestParts<App> for DelayRequest {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Response> {
+        let Path(name) = Path::<String>::from_request_parts(parts, app)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if !proxy::valid_controller_name(&name) {
+            return Err(reply(error(
+                ErrorCode::InvalidRequest,
+                "节点或策略组名称无效",
+            )));
+        }
+        let Query(query) = Query::<DelayQuery>::try_from_uri(&parts.uri).map_err(|_| {
+            reply(error(
+                ErrorCode::InvalidRequest,
+                "测速参数无效，超时应为非负整数毫秒",
+            ))
+        })?;
+        let url = query
+            .url
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
+        if !valid_delay_url(&url) {
+            return Err(reply(error(
+                ErrorCode::InvalidRequest,
+                "测速地址须为不超过 256 个字符的有效 HTTP 或 HTTPS URL",
+            )));
+        }
+        Ok(Self {
+            name,
+            url,
+            timeout: query.timeout.unwrap_or(5000).clamp(500, 10000),
+        })
     }
-    match app.controller.delay(&name).await {
+}
+async fn delay(RunningProxy(app): RunningProxy, req: DelayRequest) -> Response {
+    match app.controller.delay(&req.name, &req.url, req.timeout).await {
         Ok(ms) => Json(json!({"ok":true,"delay":ms})).into_response(),
         Err(_) => reply(error(ErrorCode::Device, "节点测速失败，请检查节点是否可用")),
     }
+}
+async fn group_delay(RunningProxy(app): RunningProxy, req: DelayRequest) -> Response {
+    match app
+        .controller
+        .group_delay(&req.name, &req.url, req.timeout)
+        .await
+    {
+        Ok(delays) => Json(json!({"ok":true,"delays":delays})).into_response(),
+        Err(e) => {
+            let message = match e.downcast_ref::<reqwest::Error>() {
+                Some(err)
+                    if err.is_timeout() || err.status() == Some(StatusCode::GATEWAY_TIMEOUT) =>
+                {
+                    "策略组测速超时，请检查节点或调整超时时间"
+                }
+                Some(err) if err.status() == Some(StatusCode::BAD_REQUEST) => {
+                    "策略组测速请求被拒绝，请检查策略组和测速地址"
+                }
+                _ => "策略组测速失败，请检查代理控制器和策略组名称",
+            };
+            reply(error(ErrorCode::Device, message))
+        }
+    }
+}
+async fn connections(RunningProxy(app): RunningProxy) -> Response {
+    controller_reply(
+        app.controller.connections().await,
+        "读取代理连接失败，请检查代理控制器",
+    )
+}
+fn controller_done(result: Result<()>, message: &str) -> Response {
+    controller_reply(result.map(|()| json!({"ok":true})), message)
+}
+async fn close_connections(RunningProxy(app): RunningProxy) -> Response {
+    controller_done(
+        app.controller.close_connections(None).await,
+        "关闭全部代理连接失败",
+    )
+}
+async fn close_connection(RunningProxy(app): RunningProxy, Path(id): Path<String>) -> Response {
+    if !proxy::valid_controller_name(&id) {
+        return reply(error(ErrorCode::InvalidRequest, "连接 ID 无效"));
+    }
+    controller_done(
+        app.controller.close_connections(Some(&id)).await,
+        "关闭代理连接失败，请检查连接 ID",
+    )
+}
+async fn rules(RunningProxy(app): RunningProxy) -> Response {
+    controller_reply(
+        app.controller.rules().await,
+        "读取分流规则失败，请检查代理控制器",
+    )
+}
+async fn flush_fakeip(RunningProxy(app): RunningProxy) -> Response {
+    controller_done(
+        app.controller.flush_fakeip().await,
+        "清理 Fake-IP 缓存失败，请检查代理控制器",
+    )
 }
 async fn dispatch(app: &App, req: IpcRequest) -> Response {
     if matches!(req, IpcRequest::GetWifiCredentials) {
@@ -1144,14 +1360,9 @@ mod tests {
         let server = tokio::spawn(serve(tcp, app));
         let c = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = |p: &str| format!("http://{addr}/api/{p}");
-        let state = c
-            .get(url("auth/status"))
-            .send()
-            .await
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap();
+        let state_res = c.get(url("auth/status")).send().await.unwrap();
+        assert!(state_res.headers().get("set-cookie").is_none());
+        let state = state_res.json::<Value>().await.unwrap();
         assert_eq!(
             state,
             json!({"authenticated":false,"default_password":true})
@@ -1166,13 +1377,38 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(260)).await;
         let r = login("mu5250").await.unwrap();
         let cookie = r.headers()["set-cookie"].to_str().unwrap().to_owned();
-        assert!(cookie.ends_with("; HttpOnly; SameSite=Strict; Path=/"));
+        assert!(cookie.ends_with("; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"));
         let cookie = cookie.split(';').next().unwrap();
         let token = r.json::<Value>().await.unwrap()["token"]
             .as_str()
             .unwrap()
             .to_owned();
         assert_eq!(cookie, format!("mu5250_session={token}"));
+        let status_with_cookie = c
+            .get(url("auth/status"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            status_with_cookie.headers()["set-cookie"].to_str().unwrap(),
+            format!("mu5250_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000")
+        );
+        assert_eq!(
+            status_with_cookie.json::<Value>().await.unwrap(),
+            json!({"authenticated":true,"default_password":true})
+        );
+        let status_with_bearer = c
+            .get(url("auth/status"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert!(status_with_bearer.headers().get("set-cookie").is_none());
+        assert_eq!(
+            status_with_bearer.json::<Value>().await.unwrap(),
+            json!({"authenticated":true,"default_password":true})
+        );
         let status = || c.get(url("status")).bearer_auth(&token).send();
         assert_eq!(status().await.unwrap().status(), 200);
         assert_eq!(
@@ -1184,14 +1420,16 @@ mod tests {
                 .status(),
             200
         );
+        let logout_res = c
+            .post(url("auth/logout"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), 200);
         assert_eq!(
-            c.post(url("auth/logout"))
-                .header("cookie", cookie)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            200
+            logout_res.headers()["set-cookie"].to_str().unwrap(),
+            "mu5250_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
         );
         assert_eq!(status().await.unwrap().status(), 401);
         let token = login("mu5250")
@@ -1235,8 +1473,15 @@ mod tests {
         assert!(!saved.contains("changed-secret"));
         let reloaded = test_app(&dir);
         assert!(!reloaded.auth.is_default());
-        reloaded.auth.login("changed-secret".into()).await.unwrap();
-        assert!(reloaded.auth.login("mu5250".into()).await.is_err());
+        let mut old_headers = HeaderMap::new();
+        old_headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        assert!(reloaded.auth.identify(&old_headers).is_none());
+        let fresh = reloaded.auth.login("changed-secret".into()).await.unwrap();
+        let reloaded_again = test_app(&dir);
+        let mut fresh_headers = HeaderMap::new();
+        fresh_headers.insert("cookie", format!("mu5250_session={fresh}").parse().unwrap());
+        assert!(reloaded_again.auth.identify(&fresh_headers).is_some());
+        assert!(reloaded_again.auth.login("mu5250".into()).await.is_err());
         server.abort();
     }
 

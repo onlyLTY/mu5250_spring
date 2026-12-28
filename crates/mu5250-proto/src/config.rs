@@ -252,6 +252,39 @@ pub struct ProxyConfig {
     pub engine: ProxyEngine,
     pub mode: ProxyMode,
     pub config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_url: Option<SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_updated_at: Option<u64>,
+}
+
+pub fn mask_subscription_url(url: &str) -> String {
+    let url = url.split('#').next().unwrap_or_default();
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url, ""), |(base, _)| (base, "?***"));
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return "***".into();
+    };
+    let mut segments = rest.split('/');
+    let host = segments
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    let mut masked = format!("{scheme}://{host}");
+    for segment in segments {
+        masked.push('/');
+        if segment.chars().nth(16).is_some() {
+            masked.extend(segment.chars().take(8));
+            masked.push_str("***");
+        } else {
+            masked.push_str(segment);
+        }
+    }
+    masked.push_str(query);
+    masked
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +394,7 @@ impl AppConfig {
         let mut config = self.clone();
         config.wifi.passphrase = None;
         config.sms_forward.sendkey = None;
+        config.proxy.subscription_url = None;
         config
     }
 
@@ -398,7 +432,10 @@ impl AppConfig {
     pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
         // TOML 错误及其 Debug 表示可包含源文本，带密钥的配置只报告行号。
         let config: Self = toml::from_str(input).map_err(|error: toml::de::Error| {
-            if input.contains("sendkey") || input.contains("scx-") {
+            if input.contains("sendkey")
+                || input.contains("scx-")
+                || input.contains("subscription_url")
+            {
                 let start = error.span().map_or(0, |s| s.start);
                 ConfigError::DecodePrivate(
                     input.bytes().take(start).filter(|&b| b == b'\n').count() + 1,
@@ -466,6 +503,51 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn subscription_url_masks_credentials_and_long_path_segments() {
+        for (url, expected) in [
+            (
+                "https://example.com/sub?token=abc&v=1",
+                "https://example.com/sub?***",
+            ),
+            (
+                "https://user:key@example.com:443/a#secret",
+                "https://example.com:443/a",
+            ),
+            (
+                "https://example.com/api/12345678901234567/sub",
+                "https://example.com/api/12345678***/sub",
+            ),
+            (
+                "https://example.com/一二三四五六七八九01234567",
+                "https://example.com/一二三四五六七八***",
+            ),
+            (
+                "https://example.com/1234567890123456",
+                "https://example.com/1234567890123456",
+            ),
+            ("https://example.com/sub", "https://example.com/sub"),
+        ] {
+            assert_eq!(mask_subscription_url(url), expected);
+        }
+    }
+
+    #[test]
+    fn subscription_url_is_private_and_roundtrips() {
+        let mut c = AppConfig::default();
+        let url = "https://example.com/sub?token=private";
+        c.proxy.subscription_url = Some(url.into());
+        c.proxy.config_updated_at = Some(123);
+        let text = c.to_toml().unwrap();
+        assert_eq!(AppConfig::from_toml(&text).unwrap(), c);
+        assert!(!format!("{c:?}").contains(url));
+        assert!(!serde_json::to_string(&c.redacted())
+            .unwrap()
+            .contains("subscription_url"));
+        let err = AppConfig::from_toml(&format!("{text}\ntypo='{url}'")).unwrap_err();
+        assert!(!format!("{err:?} {err}").contains(url));
+    }
 
     #[test]
     fn serverchan_keys_are_strict_and_private() {
