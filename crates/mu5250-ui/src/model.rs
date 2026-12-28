@@ -214,7 +214,31 @@ pub fn set_apn(ui: &MainWindow, apn: Option<&str>) {
     ui.set_apn_label(label);
 }
 
-pub fn sim_summary(slot: SimSlot, carrier: Option<&str>, iccid: Option<&str>) -> SharedString {
+pub fn format_msisdn(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let has_plus = trimmed.starts_with('+');
+    let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    if let Some(rest) = digits.strip_prefix("86") {
+        if rest.len() == 11 && rest.starts_with('1') {
+            return Some(rest.to_owned());
+        }
+    }
+    if has_plus {
+        Some(format!("+{digits}"))
+    } else {
+        Some(digits)
+    }
+}
+
+pub fn sim_summary(
+    slot: SimSlot,
+    carrier: Option<&str>,
+    msisdn: Option<&str>,
+    iccid: Option<&str>,
+) -> SharedString {
     let mut parts = vec![format!("卡{}", slot as u8)];
     if let Some(c) = carrier {
         let c = readable(c, "");
@@ -222,7 +246,13 @@ pub fn sim_summary(slot: SimSlot, carrier: Option<&str>, iccid: Option<&str>) ->
             parts.push(c.to_string());
         }
     }
-    if let Some(id) = iccid {
+    let number = msisdn
+        .and_then(format_msisdn)
+        .map(|n| readable(&n, ""))
+        .filter(|n| !n.is_empty());
+    if let Some(n) = number {
+        parts.push(n.to_string());
+    } else if let Some(id) = iccid {
         let tail: String = id
             .chars()
             .skip(id.chars().count().saturating_sub(5))
@@ -1137,6 +1167,7 @@ pub fn telemetry_with_history_flag(
     ui.set_sim_summary(sim_summary(
         s.modem.sim_slot.unwrap_or_default(),
         s.modem.carrier.as_deref(),
+        None,
         None,
     ));
     ui.set_stock_mode(s.system.boot_mode == RunningMode::Stock);

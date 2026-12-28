@@ -551,10 +551,12 @@ impl Controller {
             ui.set_sim_subtab(0);
         }
 
+        let msisdn = active_slot.and_then(|s| s.msisdn.as_deref());
         let iccid = active_slot.and_then(|s| s.iccid.as_deref());
         ui.set_sim_summary(model::sim_summary(
             self.slot,
             self.carrier.as_deref(),
+            msisdn,
             iccid,
         ));
     }

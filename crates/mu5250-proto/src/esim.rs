@@ -31,6 +31,8 @@ pub struct SimSlotInfo {
     pub active: bool,
     pub iccid: Option<String>,
     pub eid: Option<String>,
+    #[serde(default)]
+    pub msisdn: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

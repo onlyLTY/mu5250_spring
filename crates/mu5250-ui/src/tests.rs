@@ -1150,6 +1150,7 @@ fn dynamic_visibility_hides_unconfigured_proxy_esim_and_slot2() {
                         active: true,
                         iccid: Some("89860123456789080001".into()),
                         eid: None,
+                        msisdn: None,
                     },
                     SimSlotInfo {
                         slot: SimSlot::Slot2,
@@ -1157,6 +1158,7 @@ fn dynamic_visibility_hides_unconfigured_proxy_esim_and_slot2() {
                         active: false,
                         iccid: None,
                         eid: None,
+                        msisdn: None,
                     },
                 ],
             },
@@ -1190,6 +1192,7 @@ fn dynamic_visibility_hides_unconfigured_proxy_esim_and_slot2() {
                     active: false,
                     iccid: Some("89860123456789080001".into()),
                     eid: None,
+                    msisdn: None,
                 },
                 SimSlotInfo {
                     slot: SimSlot::Slot2,
@@ -1197,6 +1200,7 @@ fn dynamic_visibility_hides_unconfigured_proxy_esim_and_slot2() {
                     active: true,
                     iccid: None,
                     eid: Some("89049032001001234567890123456789".into()),
+                    msisdn: None,
                 },
             ],
         }),
@@ -1705,6 +1709,7 @@ fn manual_refresh_on_standard_sim_shows_a_hint_even_after_a_late_reply() {
                     active: true,
                     iccid: None,
                     eid: None,
+                    msisdn: None,
                 }],
             },
         ),
@@ -1751,6 +1756,7 @@ fn events_and_commands_follow_active_slot_and_response_ids() {
                 active: true,
                 iccid: None,
                 eid: None,
+                msisdn: None,
             }],
         }),
     );
@@ -2981,4 +2987,129 @@ fn proxy_subpage_control_groups_emoji_nodes_and_delay_testing() {
     drag(&mut screen, (14, 240), (110, 244), 6);
     assert_eq!(screen.ui.get_subpage(), 0);
     assert_eq!(screen.ui.get_tab(), 1);
+}
+
+#[test]
+fn sim_summary_prefers_formatted_msisdn_and_falls_back_to_iccid() {
+    assert_eq!(
+        model::format_msisdn("8617570617877").as_deref(),
+        Some("17570617877")
+    );
+    assert_eq!(
+        model::format_msisdn("+86 138-0013-8000").as_deref(),
+        Some("13800138000")
+    );
+    assert_eq!(
+        model::format_msisdn("+85212345678").as_deref(),
+        Some("+85212345678")
+    );
+    assert_eq!(
+        model::format_msisdn("13800138000").as_deref(),
+        Some("13800138000")
+    );
+    assert_eq!(model::format_msisdn("   "), None);
+    assert_eq!(model::format_msisdn("+---"), None);
+
+    let iccid = Some("89860123456789080001");
+    assert_eq!(
+        model::sim_summary(SimSlot::Slot1, Some("中国联通"), Some("8617570617877"), iccid),
+        "卡1 · 中国联通 · 17570617877"
+    );
+    assert_eq!(
+        model::sim_summary(
+            SimSlot::Slot1,
+            Some("中国联通"),
+            Some("+86 138-0013-8000"),
+            iccid
+        ),
+        "卡1 · 中国联通 · 13800138000"
+    );
+    assert_eq!(
+        model::sim_summary(SimSlot::Slot1, Some("中国联通"), Some("+85212345678"), iccid),
+        "卡1 · 中国联通 · +85212345678"
+    );
+    assert_eq!(
+        model::sim_summary(SimSlot::Slot1, Some("中国联通"), None, iccid),
+        "卡1 · 中国联通 · 80001"
+    );
+    assert_eq!(
+        model::sim_summary(SimSlot::Slot1, Some("中国联通"), Some("   "), iccid),
+        "卡1 · 中国联通 · 80001"
+    );
+
+    let mut screen = Screen::new().unwrap();
+    model::sample(&screen.ui);
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+
+    let mut snap = TelemetrySnapshot::default();
+    snap.modem.carrier = Some("中国联通".into());
+    snap.modem.sim_slot = Some(SimSlot::Slot1);
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(snap),
+        }),
+    );
+
+    let send_slot = |c: &mut Controller, ui: &MainWindow, msisdn: Option<&str>| {
+        c.update(
+            ui,
+            Update::Event(IpcEvent::SimSlotsChanged {
+                slots: vec![SimSlotInfo {
+                    slot: SimSlot::Slot1,
+                    kind: SimKind::Uicc,
+                    active: true,
+                    iccid: Some("89860123456789080001".into()),
+                    eid: None,
+                    msisdn: msisdn.map(str::to_owned),
+                }],
+            }),
+        );
+    };
+
+    send_slot(&mut c, &screen.ui, Some("+86 138-0013-8000"));
+    assert_eq!(screen.ui.get_sim_summary(), "卡1 · 中国联通 · 13800138000");
+
+    send_slot(&mut c, &screen.ui, Some("+85212345678"));
+    assert_eq!(screen.ui.get_sim_summary(), "卡1 · 中国联通 · +85212345678");
+
+    send_slot(&mut c, &screen.ui, None);
+    assert_eq!(screen.ui.get_sim_summary(), "卡1 · 中国联通 · 80001");
+
+    send_slot(&mut c, &screen.ui, Some("   "));
+    assert_eq!(screen.ui.get_sim_summary(), "卡1 · 中国联通 · 80001");
+
+    send_slot(&mut c, &screen.ui, Some("8617570617877"));
+    assert_eq!(screen.ui.get_sim_summary(), "卡1 · 中国联通 · 17570617877");
+
+    // Render SMS subpage with MSISDN summary card for visual preview verification
+    model::sms_list(
+        &screen.ui,
+        &[
+            SmsMessage {
+                id: 2,
+                slot: SimSlot::Slot1,
+                direction: SmsDirection::Incoming,
+                number: "10010".into(),
+                text: "【中国联通】您的本月剩余高速流量为 38.2 GB，请放心使用。".into(),
+                timestamp_ms: Some(1_766_420_000_000),
+                read: false,
+            },
+            SmsMessage {
+                id: 1,
+                slot: SimSlot::Slot1,
+                direction: SmsDirection::Incoming,
+                number: "10690000".into(),
+                text: "验证码：839201，5分钟内有效，请勿向他人泄露。".into(),
+                timestamp_ms: Some(1_766_410_000_000),
+                read: true,
+            },
+        ],
+    );
+    screen.ui.set_subpage(8);
+    screen.ui.set_toast("".into());
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    export_frame_if_requested(&screen.frame, "sub8_sms_msisdn");
+    assert!(ink(&screen.frame, (24, 54, 272, 40)) > 60);
 }

@@ -394,6 +394,7 @@ fn all_responses_and_events_roundtrip() {
             active: true,
             iccid: Some(iccid.into()),
             eid: Some(eid.into()),
+            msisdn: Some("8617570617877".into()),
         },
         SimSlotInfo {
             slot: SimSlot::Slot2,
@@ -401,6 +402,7 @@ fn all_responses_and_events_roundtrip() {
             active: false,
             iccid: None,
             eid: None,
+            msisdn: None,
         },
     ];
     let notification = EsimNotification {
@@ -684,6 +686,31 @@ fn older_power_and_system_snapshots_default_new_fields() {
             ..Default::default()
         }
     );
+}
+
+#[test]
+fn sim_slot_info_msisdn_serializes_and_defaults_when_missing() {
+    let with_msisdn = SimSlotInfo {
+        slot: SimSlot::Slot1,
+        kind: SimKind::Uicc,
+        active: true,
+        iccid: Some("89860123456789080001".into()),
+        eid: None,
+        msisdn: Some("8617570617877".into()),
+    };
+    let json = serde_json::to_string(&with_msisdn).unwrap();
+    assert!(json.contains(r#""msisdn":"8617570617877""#));
+    assert_eq!(
+        serde_json::from_str::<SimSlotInfo>(&json).unwrap(),
+        with_msisdn
+    );
+
+    let legacy_json =
+        r#"{"slot":1,"kind":"uicc","active":true,"iccid":"89860123456789080001","eid":null}"#;
+    let decoded: SimSlotInfo = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded.msisdn, None);
+    assert_eq!(decoded.slot, SimSlot::Slot1);
+    assert_eq!(decoded.iccid.as_deref(), Some("89860123456789080001"));
 }
 
 #[test]

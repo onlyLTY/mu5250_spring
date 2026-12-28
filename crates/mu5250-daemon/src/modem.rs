@@ -161,10 +161,21 @@ pub async fn slots() -> Result<Vec<SimSlotInfo>> {
     for (card, slot) in status.cards.iter().zip([SimSlot::Slot1, SimSlot::Slot2]) {
         let mut eid = None;
         let mut iccid = None;
+        let mut msisdn = None;
+        let is_active = Some(slot) == active;
         let kind = match card.state {
             0 => SimKind::Empty,
             1 => {
                 iccid = uim.iccid(slot).await.ok();
+                if is_active {
+                    msisdn = tokio::time::timeout(Duration::from_secs(2), async {
+                        Dms::connect().await?.msisdn().await
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten();
+                }
                 if let Ok(mut m) = EuiccManager::open(uim.clone(), slot).await {
                     eid = m.get_eid().await.ok();
                     m.close().await?;
@@ -180,10 +191,11 @@ pub async fn slots() -> Result<Vec<SimSlotInfo>> {
         };
         slots.push(SimSlotInfo {
             slot,
-            active: Some(slot) == active,
+            active: is_active,
             kind,
             iccid,
             eid,
+            msisdn,
         })
     }
     Ok(slots)

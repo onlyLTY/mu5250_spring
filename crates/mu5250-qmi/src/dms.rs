@@ -28,6 +28,15 @@ impl Dms {
     pub async fn firmware(&self) -> Result<String> {
         self.query(0x23).await?.string(1)
     }
+    pub async fn msisdn(&self) -> Result<Option<String>> {
+        let tlvs = self.query(0x24).await?;
+        let Some(raw) = tlvs.get(1) else {
+            return Ok(None);
+        };
+        let trimmed =
+            std::str::from_utf8(raw)?.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+    }
     pub async fn imei(&self) -> Result<String> {
         self.query(0x25).await?.string(0x11)
     }
@@ -87,4 +96,34 @@ async fn unknown_mode_preserves_device_info() {
     let info = info.unwrap();
     assert_eq!(info.imei, "imei");
     assert_eq!(info.mode, OperatingMode::Unknown(8));
+}
+
+#[tokio::test]
+async fn msisdn_handles_number_empty_and_missing_tlv() {
+    let (dms, mut io) = crate::mock::Mock::pair::<2>();
+    let (results, ()) = tokio::join!(
+        async {
+            let valid = dms.msisdn().await.unwrap();
+            let padded = dms.msisdn().await.unwrap();
+            let empty = dms.msisdn().await.unwrap();
+            let missing = dms.msisdn().await.unwrap();
+            (valid, padded, empty, missing)
+        },
+        async {
+            for tlvs in [
+                TlvBuilder::new().put(1, "8617570617877"),
+                TlvBuilder::new().put(1, " 8617570617877\0 "),
+                TlvBuilder::new().put(1, " \0"),
+                TlvBuilder::new(),
+            ] {
+                let req = io.next().await;
+                assert_eq!(req.msg_id, 0x24);
+                io.ok(&req, tlvs);
+            }
+        }
+    );
+    assert_eq!(results.0.as_deref(), Some("8617570617877"));
+    assert_eq!(results.1.as_deref(), Some("8617570617877"));
+    assert_eq!(results.2, None);
+    assert_eq!(results.3, None);
 }
