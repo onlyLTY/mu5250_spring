@@ -79,16 +79,36 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options> {
     Ok(Options { mode, socket })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TIME_OFFSET_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn advance_test_clock(ms: u64) {
+    TEST_TIME_OFFSET_MS.with(|c| c.set(c.get().saturating_add(ms)));
+    slint::platform::update_timers_and_animations();
+}
+
 struct Display(Rc<MinimalSoftwareWindow>);
 
 impl Platform for Display {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         Ok(self.0.clone())
     }
+
+    #[cfg(test)]
+    fn duration_since_start(&self) -> Duration {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let base = Instant::now().saturating_duration_since(*START.get_or_init(Instant::now));
+        base + Duration::from_millis(TEST_TIME_OFFSET_MS.with(|c| c.get()))
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
-const GESTURE_LOCK_PX: f32 = 12.0;
+const TAP_SLOP_PX: f32 = 8.0;
+#[cfg(any(test, target_os = "linux"))]
+const GESTURE_LOCK_PX: f32 = 9.0;
 #[cfg(any(test, target_os = "linux"))]
 const SWIPE_THRESHOLD_PX: f32 = 36.0;
 #[cfg(any(test, target_os = "linux"))]
@@ -109,9 +129,11 @@ enum GestureAxis {
 #[derive(Default)]
 struct SwipeState {
     start: Option<slint::LogicalPosition>,
+    max_dist_sq: f32,
     axis: GestureAxis,
     swiped: bool,
     cancelled_click: bool,
+    suppress_click: bool,
 }
 
 struct Screen {
@@ -177,19 +199,33 @@ impl Screen {
         false
     }
 
-    /// Dispatches pointer events with early axis locking (>12px) to prevent accidental clicks:
-    /// 1) Horizontal swipes (>=36px) on main screens (subpage == 0) switch tabs 0..=2.
-    /// 2) Left-edge right swipes (start.x < 36px, dx >= 40px) on subpages (subpage > 0) pop back.
-    /// 3) Any locked horizontal drag (or vertical drag on non-scrollable Tab 0) cancels the
-    ///    underlying click immediately via PointerExited and drops subsequent PointerReleased.
+    #[cfg(any(test, target_os = "linux"))]
+    fn set_suppress_click(&self, suppress: bool) {
+        self.ui.global::<GestureGuard>().set_suppress_click(suppress);
+    }
+
+    /// Dispatches pointer events with dual-layer anti-misclick protection (8px Euclidean tap slop +
+    /// 9px early axis locking + Slint GestureGuard):
+    /// 1) Any touch traveling >=8px from press point (or interrupting inertial scroll) permanently
+    ///    suppresses clicks via GestureGuard while preserving Flickable's 60 Hz drag & inertia.
+    /// 2) Horizontal swipes (>=36px) on main screens (subpage == 0) switch tabs 0..=2.
+    /// 3) Left-edge right swipes (start.x < 36px, dx >= 40px) on subpages (subpage > 0) pop back.
+    /// 4) Locked horizontal drags (and vertical drags on non-scrollable Tab 0) cancel pressed
+    ///    visuals immediately via PointerExited and drop subsequent PointerReleased.
     #[cfg(any(test, target_os = "linux"))]
     fn dispatch_pointer(&mut self, ev: WindowEvent) -> bool {
         match ev {
             WindowEvent::PointerPressed { position, .. } => {
+                let stopping_inertia = self.window.has_active_animations();
                 self.swipe = SwipeState {
-                    start: self.gesture_allowed().then_some(position),
-                    ..SwipeState::default()
+                    start: Some(position),
+                    max_dist_sq: 0.0,
+                    axis: GestureAxis::Undecided,
+                    swiped: false,
+                    cancelled_click: false,
+                    suppress_click: stopping_inertia,
                 };
+                self.set_suppress_click(stopping_inertia);
                 self.window.dispatch_event(ev);
                 false
             }
@@ -198,13 +234,23 @@ impl Screen {
                     return false;
                 }
                 if let Some(start) = self.swipe.start {
+                    let dx = position.x - start.x;
+                    let dy = position.y - start.y;
+                    let dist_sq = dx * dx + dy * dy;
+                    self.swipe.max_dist_sq = self.swipe.max_dist_sq.max(dist_sq);
+                    if self.swipe.max_dist_sq >= TAP_SLOP_PX * TAP_SLOP_PX
+                        && !self.swipe.suppress_click
+                    {
+                        self.swipe.suppress_click = true;
+                        self.set_suppress_click(true);
+                    }
                     if self.gesture_allowed() {
-                        let dx = position.x - start.x;
-                        let dy = position.y - start.y;
                         if self.swipe.axis == GestureAxis::Undecided {
-                            if dx.abs() >= GESTURE_LOCK_PX && dx.abs() >= dy.abs() * 0.85 {
+                            if dx.abs() >= GESTURE_LOCK_PX && dx.abs() >= dy.abs() * 0.80 {
                                 self.swipe.axis = GestureAxis::Horizontal;
                                 self.swipe.cancelled_click = true;
+                                self.swipe.suppress_click = true;
+                                self.set_suppress_click(true);
                                 self.window.dispatch_event(WindowEvent::PointerExited);
                             } else if dy.abs() >= GESTURE_LOCK_PX && dy.abs() > dx.abs() {
                                 self.swipe.axis = GestureAxis::Vertical;
@@ -221,11 +267,9 @@ impl Screen {
                             self.swipe.start = None;
                             return true;
                         }
-                        if self.swipe.cancelled_click {
-                            return false;
-                        }
-                    } else {
-                        self.swipe.start = None;
+                    }
+                    if self.swipe.cancelled_click {
+                        return false;
                     }
                 }
                 self.window.dispatch_event(ev);
@@ -234,40 +278,42 @@ impl Screen {
             WindowEvent::PointerReleased { position, .. } => {
                 let SwipeState {
                     start,
+                    mut max_dist_sq,
                     axis,
                     swiped,
                     cancelled_click,
+                    mut suppress_click,
                 } = std::mem::take(&mut self.swipe);
                 if swiped || cancelled_click {
+                    self.set_suppress_click(false);
                     return false;
                 }
-                if axis == GestureAxis::Undecided {
-                    if let Some(start) = start {
-                        let dx = position.x - start.x;
-                        let dy = position.y - start.y;
-                        if dx.abs() >= GESTURE_LOCK_PX && dx.abs() >= dy.abs() * 0.85 {
-                            self.window.dispatch_event(WindowEvent::PointerExited);
-                            if self.gesture_allowed() {
-                                return self.try_complete_horizontal_swipe(start, dx);
-                            }
-                            return false;
-                        }
-                        if dy.abs() >= GESTURE_LOCK_PX
-                            && dy.abs() > dx.abs()
-                            && self.gesture_allowed()
-                            && self.ui.get_subpage() == 0
-                            && self.ui.get_tab() == 0
-                        {
-                            self.window.dispatch_event(WindowEvent::PointerExited);
-                            return false;
-                        }
+                if let Some(start) = start {
+                    let dx = position.x - start.x;
+                    let dy = position.y - start.y;
+                    let dist_sq = dx * dx + dy * dy;
+                    max_dist_sq = max_dist_sq.max(dist_sq);
+                    if max_dist_sq >= TAP_SLOP_PX * TAP_SLOP_PX {
+                        suppress_click = true;
+                    }
+                    if axis == GestureAxis::Undecided
+                        && self.gesture_allowed()
+                        && dx.abs() >= GESTURE_LOCK_PX
+                        && dx.abs() >= dy.abs() * 0.80
+                    {
+                        self.window.dispatch_event(WindowEvent::PointerExited);
+                        self.set_suppress_click(false);
+                        return self.try_complete_horizontal_swipe(start, dx);
                     }
                 }
+                self.set_suppress_click(suppress_click);
                 self.window.dispatch_event(ev);
+                self.set_suppress_click(false);
                 false
             }
             WindowEvent::PointerExited => {
                 self.swipe = SwipeState::default();
+                self.set_suppress_click(false);
                 self.window.dispatch_event(ev);
                 false
             }

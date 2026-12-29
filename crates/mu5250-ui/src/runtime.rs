@@ -23,9 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-// 从绘制起点计时，提交较快时留出时间收集触控事件。队列满时由后台
-// DIRTYFB 的 TE 节拍提供背压，超过 12 ms 就直接进入下一轮。
-const FRAME_FLOOR: Duration = Duration::from_millis(12);
+// 从绘制起点计时，提交较快时留出 8 ms 收集触控事件、避免空转。配合
+// PipelinedDisplay 单槽 TE 硬件背压，8 ms 较 12 ms 为重页绘制与手指拖动
+// 留出更充裕的余量，防止错过 16.5 ms 刷新周期；超过 8 ms 直接进入下一轮。
+const FRAME_FLOOR: Duration = Duration::from_millis(8);
 const STAGE: &str = "/tmp/.mu5250-boot-stage";
 const POWER_ON: &str = "/tmp/.mu5250-charger-poweron";
 const BATTERY: &str = "/sys/class/power_supply/battery";
@@ -161,6 +162,9 @@ fn splash(
 }
 
 pub fn run(opts: Options) -> Result<()> {
+    // 尽力提高主渲染线程调度优先级，避免在 3.5 ms TE 窗口内被后台进程抢占；失败静默忽略。
+    // SAFETY: Linux 上 PRIO_PROCESS + who=0 仅作用于当前线程（NPTL per-TID nice）。
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) };
     let mut signals = signals()?;
     let mut screen = Screen::new()?;
     let mut display = PipelinedDisplay::new(DrmDisplay::open()?)?;
@@ -357,7 +361,12 @@ mod tests {
     #[test]
     fn te_synced_present_schedules_zero_delay_without_phase_drift() {
         let tick = Instant::now();
-        for present_cost in [Duration::from_micros(16_515), Duration::from_micros(13_500)] {
+        for present_cost in [
+            Duration::from_micros(16_515),
+            Duration::from_micros(13_500),
+            Duration::from_millis(10),
+            FRAME_FLOOR,
+        ] {
             let (next_frame, wakeup) = next_frame_schedule(tick, tick + present_cost, true, true);
             assert_eq!(next_frame, tick + FRAME_FLOOR);
             assert_eq!(wakeup, Some(Duration::ZERO));
@@ -366,15 +375,17 @@ mod tests {
 
     #[test]
     fn nonblocking_present_keeps_frame_floor_to_avoid_busy_loop() {
+        assert_eq!(FRAME_FLOOR, Duration::from_millis(8));
         let tick = Instant::now();
         let (next_frame, wakeup) = next_frame_schedule(tick, tick, true, true);
         assert_eq!(next_frame, tick + FRAME_FLOOR);
         assert_eq!(wakeup, Some(FRAME_FLOOR));
 
-        let (next_frame, wakeup) =
-            next_frame_schedule(tick, tick + Duration::from_millis(4), true, true);
-        assert_eq!(next_frame, tick + FRAME_FLOOR);
-        assert_eq!(wakeup, Some(FRAME_FLOOR - Duration::from_millis(4)));
+        for elapsed in [Duration::from_millis(3), Duration::from_millis(7)] {
+            let (next_frame, wakeup) = next_frame_schedule(tick, tick + elapsed, true, true);
+            assert_eq!(next_frame, tick + FRAME_FLOOR);
+            assert_eq!(wakeup, Some(FRAME_FLOOR - elapsed));
+        }
 
         let (next_frame, wakeup) = next_frame_schedule(tick, tick, true, false);
         assert_eq!(next_frame, tick + FRAME_FLOOR);

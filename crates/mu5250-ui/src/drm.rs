@@ -167,6 +167,20 @@ mod pipeline {
 
     impl Worker {
         fn run(&self, mut backend: impl Framebuffer) {
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: sched_param is a plain C struct; musl adds extra sporadic-server fields.
+                let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+                param.sched_priority = 1;
+                // SAFETY: pthread_self() targets the current drm-present thread and param is initialized.
+                let rc = unsafe {
+                    libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param)
+                };
+                if rc != 0 {
+                    // SAFETY: Linux PRIO_PROCESS with who=0 adjusts only the calling thread's nice value.
+                    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -15) };
+                }
+            }
             let (mutex, wake) = &*self.0;
             let mut clips = Vec::new();
             let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());

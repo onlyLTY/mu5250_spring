@@ -43,7 +43,14 @@ fn tap_at(screen: &mut Screen, x: i32, y: i32) {
     screen.draw(false);
 }
 
-fn drag(screen: &mut Screen, from: (i32, i32), to: (i32, i32), steps: i32) {
+fn settle_animations(screen: &mut Screen) {
+    advance_test_clock(300);
+    screen.draw(false);
+    advance_test_clock(16);
+    screen.draw(false);
+}
+
+fn drag_raw(screen: &mut Screen, from: (i32, i32), to: (i32, i32), steps: i32) {
     screen.draw(false);
     let button = PointerEventButton::Left;
     let start = slint::LogicalPosition::new(from.0 as f32, from.1 as f32);
@@ -52,6 +59,7 @@ fn drag(screen: &mut Screen, from: (i32, i32), to: (i32, i32), steps: i32) {
         button,
     });
     for s in 1..=steps {
+        advance_test_clock(8);
         let t = s as f32 / steps as f32;
         let position = slint::LogicalPosition::new(
             from.0 as f32 + (to.0 - from.0) as f32 * t,
@@ -60,12 +68,18 @@ fn drag(screen: &mut Screen, from: (i32, i32), to: (i32, i32), steps: i32) {
         screen.dispatch_pointer(WindowEvent::PointerMoved { position });
         screen.draw(false);
     }
+    advance_test_clock(8);
     let end = slint::LogicalPosition::new(to.0 as f32, to.1 as f32);
     screen.dispatch_pointer(WindowEvent::PointerReleased {
         position: end,
         button,
     });
     screen.draw(false);
+}
+
+fn drag(screen: &mut Screen, from: (i32, i32), to: (i32, i32), steps: i32) {
+    drag_raw(screen, from, to, steps);
+    settle_animations(screen);
 }
 
 fn export_frame_if_requested(frame: &[Rgb565Pixel], name: &str) {
@@ -2621,7 +2635,7 @@ fn gesture_axis_lock_prevents_accidental_clicks_across_main_tabs_and_subpages() 
 
     screen.page(1);
     screen.draw(true);
-    drag(&mut screen, (80, 114), (87, 110), 2); // dx = +7, dy = -4
+    drag(&mut screen, (80, 114), (86, 110), 2); // dx = +6, dy = -4 (dist 7.2px < 8px)
     assert_eq!(screen.ui.get_subpage(), 5);
     assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 5)]);
     emitted.borrow_mut().clear();
@@ -2667,6 +2681,305 @@ fn gesture_axis_lock_prevents_accidental_clicks_across_main_tabs_and_subpages() 
     assert_eq!(screen.ui.get_tab(), 0);
     assert_eq!(screen.ui.get_subpage(), 0);
     assert!(emitted.borrow().is_empty());
+}
+
+#[test]
+fn scrollable_pages_tap_slop_return_to_origin_diagonal_and_inertia_stop_prevent_misclicks() {
+    let mut screen = Screen::new().unwrap();
+    model::sample(&screen.ui);
+    screen.ui.set_stock_mode(false);
+    screen.ui.set_has_proxy(true);
+    screen.ui.set_proxy_running(true);
+    screen.ui.set_proxy(1);
+    screen.ui.set_proxy_groups(slint::ModelRc::new(slint::VecModel::from(vec![
+        ProxyGroupRow {
+            label: "节点选择".into(),
+            selected: true,
+        },
+        ProxyGroupRow {
+            label: "自动测速".into(),
+            selected: false,
+        },
+        ProxyGroupRow {
+            label: "故障转移".into(),
+            selected: false,
+        },
+    ])));
+    screen.ui.set_proxy_nodes(slint::ModelRc::new(slint::VecModel::from(vec![
+        ProxyNodeRow {
+            label: "香港 BGP 01".into(),
+            selected: true,
+            badge: "52ms".into(),
+            badge_tone: 1,
+        },
+        ProxyNodeRow {
+            label: "新加坡 AWS".into(),
+            selected: false,
+            badge: "96ms".into(),
+            badge_tone: 1,
+        },
+        ProxyNodeRow {
+            label: "日本 东京 02".into(),
+            selected: false,
+            badge: "145ms".into(),
+            badge_tone: 2,
+        },
+        ProxyNodeRow {
+            label: "美国 硅谷 03".into(),
+            selected: false,
+            badge: "220ms".into(),
+            badge_tone: 2,
+        },
+        ProxyNodeRow {
+            label: "德国 法兰克福".into(),
+            selected: false,
+            badge: "310ms".into(),
+            badge_tone: 3,
+        },
+        ProxyNodeRow {
+            label: "直连出口".into(),
+            selected: false,
+            badge: "直连".into(),
+            badge_tone: 0,
+        },
+    ])));
+
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    let drag_out_and_back = |screen: &mut Screen, start: (i32, i32), mid: (i32, i32)| {
+        screen.draw(false);
+        let button = PointerEventButton::Left;
+        let p0 = slint::LogicalPosition::new(start.0 as f32, start.1 as f32);
+        let p1 = slint::LogicalPosition::new(mid.0 as f32, mid.1 as f32);
+        screen.dispatch_pointer(WindowEvent::PointerPressed {
+            position: p0,
+            button,
+        });
+        advance_test_clock(8);
+        screen.dispatch_pointer(WindowEvent::PointerMoved { position: p1 });
+        screen.draw(false);
+        advance_test_clock(8);
+        screen.dispatch_pointer(WindowEvent::PointerMoved { position: p0 });
+        screen.draw(false);
+        advance_test_clock(8);
+        screen.dispatch_pointer(WindowEvent::PointerReleased {
+            position: p0,
+            button,
+        });
+        assert!(
+            !screen.ui.global::<GestureGuard>().get_suppress_click(),
+            "GestureGuard.suppress-click must reset immediately on PointerReleased"
+        );
+        settle_animations(screen);
+    };
+
+    // 1. Scrollable pages (Tab 1, Tab 2, Subpage 13): short vertical drags (10px, 18px) and
+    //    overscroll drags at top/bottom bounds (40px) scroll Flickable smoothly without clicking
+    //    any tile, nav row, proxy mode button, or proxy node underneath.
+    screen.page(1);
+    screen.draw(true);
+    // Top boundary overscroll (+40px downward) over Wi-Fi tile (83, 114)
+    drag(&mut screen, (83, 114), (83, 154), 5);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+    assert!(!screen.ui.global::<GestureGuard>().get_suppress_click());
+    // Short upward drags (10px, 18px) over Wi-Fi tile and APN tile -> Flickable scrolls, zero clicks
+    let tab1_top = screen.frame.clone();
+    drag(&mut screen, (83, 204), (83, 194), 3); // 10px
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+    drag(&mut screen, (83, 204), (83, 186), 4); // 18px
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+    assert_ne!(tab1_top, screen.frame, "Tab 1 Flickable must scroll on vertical drag");
+    // Scroll to bottom and overscroll upward (+40px) over 代理分流 NavRow
+    drag(&mut screen, (160, 400), (160, 260), 6);
+    drag(&mut screen, (160, 418), (160, 378), 5); // 40px at bottom bound
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+    assert!(!screen.ui.global::<GestureGuard>().get_suppress_click());
+
+    screen.page(2);
+    screen.draw(true);
+    // Top boundary overscroll (+40px) over 短信与 SIM NavRow (160, 118)
+    drag(&mut screen, (160, 118), (160, 158), 5);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+    // Short vertical drags (10px, 18px) over NavRows
+    let tab2_top = screen.frame.clone();
+    drag(&mut screen, (160, 166), (160, 156), 3); // 10px
+    drag(&mut screen, (160, 166), (160, 148), 4); // 18px
+    assert_eq!(screen.ui.get_tab(), 2);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+    assert_ne!(tab2_top, screen.frame, "Tab 2 Flickable must scroll on vertical drag");
+    // Bottom boundary overscroll (40px)
+    for _ in 0..3 {
+        drag(&mut screen, (160, 400), (160, 120), 6);
+    }
+    drag(&mut screen, (160, 380), (160, 340), 5); // 40px at bottom bound
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    // Subpage 13 (代理分流): short vertical drags & top/bottom overscroll over mode buttons & nodes
+    screen.ui.set_screen(0);
+    screen.ui.set_subpage(13);
+    screen.ui.set_subpage_prev(0);
+    screen.draw(true);
+    // Top boundary overscroll (+40px) over 全局 mode button (252, 175) and Node 0 (160, 348)
+    drag(&mut screen, (252, 175), (252, 215), 5);
+    drag(&mut screen, (160, 348), (160, 388), 5);
+    assert!(emitted.borrow().is_empty());
+    assert_eq!(screen.ui.get_subpage(), 13);
+    // Short vertical drags (10px, 18px) over 全局 button and Node 1 (160, 396)
+    let proxy_top = screen.frame.clone();
+    drag(&mut screen, (252, 175), (252, 165), 3); // 10px over mode button
+    drag(&mut screen, (160, 396), (160, 378), 4); // 18px over Node 1
+    assert!(emitted.borrow().is_empty());
+    assert_ne!(
+        proxy_top, screen.frame,
+        "Subpage 13 Flickable must scroll on vertical drag"
+    );
+    // Scroll to bottom and overscroll 40px over bottom node
+    drag(&mut screen, (160, 420), (160, 180), 8);
+    drag(&mut screen, (160, 420), (160, 380), 5);
+    assert!(emitted.borrow().is_empty());
+    assert!(!screen.ui.global::<GestureGuard>().get_suppress_click());
+
+    // Scroll back to top of Subpage 13 for subsequent checks
+    drag(&mut screen, (160, 180), (160, 440), 8);
+    assert!(emitted.borrow().is_empty());
+
+    // 2. Drag out 14px and return back to exact origin before release: max_dist_sq >= 64 -> NO click
+    drag_out_and_back(&mut screen, (160, 396), (160, 382)); // Node 1, 14px up & back
+    drag_out_and_back(&mut screen, (252, 175), (266, 175)); // 全局 button, 14px right & back
+    assert!(emitted.borrow().is_empty());
+
+    screen.page(0);
+    screen.draw(true);
+    drag_out_and_back(&mut screen, (160, 230), (160, 244)); // Tab 0 status banner, 14px down & back
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    // 3. 45-degree short diagonal drag (dx = 7, dy = 7, Euclidean 9.9px >= 8px): NO click
+    screen.page(0);
+    screen.draw(true);
+    drag(&mut screen, (160, 230), (167, 237), 2);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    screen.page(1);
+    screen.draw(true);
+    drag(&mut screen, (83, 114), (90, 121), 2);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+
+    screen.ui.set_subpage(13);
+    screen.draw(true);
+    drag(&mut screen, (160, 396), (167, 403), 2);
+    assert!(emitted.borrow().is_empty());
+
+    // 4. Diagonal horizontal swipe (dx = -40, dy = 28): switches tab cleanly with zero misclicks
+    screen.page(0);
+    screen.draw(true);
+    drag(&mut screen, (220, 220), (180, 248), 5);
+    assert_eq!(screen.ui.get_tab(), 1);
+    assert_eq!(screen.ui.get_subpage(), 0);
+    assert!(emitted.borrow().is_empty());
+    assert!(!screen.ui.global::<GestureGuard>().get_suppress_click());
+
+    // 5. Micro-jitter taps (dx = 3, dy = 4, Euclidean 5px < 8px): buttons, tiles, proxy nodes,
+    //    and mode switches all respond normally.
+    // Tab 0 status banner tile
+    screen.page(0);
+    screen.draw(true);
+    drag(&mut screen, (160, 230), (163, 234), 2);
+    assert_eq!(screen.ui.get_subpage(), 6);
+    assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 6)]);
+    emitted.borrow_mut().clear();
+
+    // Tab 1 Wi-Fi tile
+    screen.page(1);
+    screen.draw(true);
+    drag(&mut screen, (83, 114), (86, 118), 2);
+    assert_eq!(screen.ui.get_subpage(), 5);
+    assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 5)]);
+    emitted.borrow_mut().clear();
+
+    // Subpage 13: mode button (全局), strategy group capsule, proxy node, and stop button
+    screen.ui.set_screen(0);
+    screen.ui.set_subpage(13);
+    screen.draw(true);
+    drag(&mut screen, (252, 175), (255, 179), 2); // 全局 mode button
+    assert_eq!(*emitted.borrow(), vec![(Action::Proxy, 2)]);
+    emitted.borrow_mut().clear();
+
+    drag(&mut screen, (160, 273), (163, 277), 2); // Group 1 capsule
+    assert_eq!(*emitted.borrow(), vec![(Action::ProxySelectGroup, 1)]);
+    emitted.borrow_mut().clear();
+
+    drag(&mut screen, (160, 396), (163, 400), 2); // Node 1
+    assert_eq!(*emitted.borrow(), vec![(Action::ProxySelectNode, 1)]);
+    emitted.borrow_mut().clear();
+
+    drag(&mut screen, (256, 88), (259, 92), 2); // Stop button
+    assert_eq!(*emitted.borrow(), vec![(Action::ProxyToggle, 0)]);
+    emitted.borrow_mut().clear();
+
+    // Subpage 2 ToggleSwitch (80% 旁路直供) with (dx = 3, dy = 4) jitter still toggles
+    screen.ui.set_subpage(2);
+    screen.draw(true);
+    let expected_charge = if screen.ui.get_charge() == 1 { 0 } else { 1 };
+    drag(&mut screen, (266, 308), (269, 312), 2);
+    assert_eq!(*emitted.borrow(), vec![(Action::Charge, expected_charge)]);
+    emitted.borrow_mut().clear();
+
+    // 6. After release, GestureGuard.suppress-click resets to false and the immediate next tap works
+    screen.page(0);
+    screen.draw(true);
+    drag(&mut screen, (80, 320), (80, 302), 3); // 18px suppressed drag on Tab 0
+    assert!(!screen.ui.global::<GestureGuard>().get_suppress_click());
+    assert!(emitted.borrow().is_empty());
+    tap_at(&mut screen, 80, 320); // immediate next tap opens subpage 4
+    assert_eq!(screen.ui.get_subpage(), 4);
+    assert_eq!(*emitted.borrow(), vec![(Action::OpenSubpage, 4)]);
+    emitted.borrow_mut().clear();
+
+    // 7. Stopping inertial scroll (window.has_active_animations() == true) suppresses misclick,
+    //    while tapping after inertia settles works immediately.
+    screen.ui.set_screen(0);
+    screen.ui.set_subpage(13);
+    screen.draw(true);
+    drag_raw(&mut screen, (160, 420), (160, 260), 6); // leaves Flickable inertia active
+    assert!(
+        screen.window.has_active_animations(),
+        "fast vertical drag must start Flickable inertial animation"
+    );
+    tap_at(&mut screen, 160, 348); // finger-stop tap during inertia -> must NOT click node
+    assert!(
+        emitted.borrow().is_empty(),
+        "stopping inertial scroll must suppress click underneath"
+    );
+    assert!(!screen.ui.global::<GestureGuard>().get_suppress_click());
+    settle_animations(&mut screen);
+    assert!(!screen.window.has_active_animations());
+    // Flickable coasted to bottom (166px scroll), placing Node 4 centered at y=374
+    tap_at(&mut screen, 160, 374);
+    assert_eq!(*emitted.borrow(), vec![(Action::ProxySelectNode, 4)]);
+    emitted.borrow_mut().clear();
+
+    // 8. Modal backdrop drag (>=8px) must NOT dismiss modal, whereas clean tap dismisses it.
+    screen.ui.set_apn_picker(true);
+    screen.draw(true);
+    drag(&mut screen, (160, 40), (160, 56), 3); // 16px drag on backdrop
+    assert!(screen.ui.get_apn_picker());
+    assert!(!screen.ui.global::<GestureGuard>().get_suppress_click());
+    tap_at(&mut screen, 160, 40);
+    assert!(!screen.ui.get_apn_picker());
 }
 
 #[test]

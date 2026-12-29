@@ -1,5 +1,6 @@
 import "fonts/JetBrainsMonoSC.ttf";
 import {
+    GestureGuard,
     Palette,
     Label,
     Caption,
@@ -17,7 +18,7 @@ import {
 } from "components.slint";
 import { EmbeddedGlyphs } from "glyphs.slint";
 
-export { Palette }
+export { Palette, GestureGuard }
 
 export enum Action {
     redial,
@@ -298,6 +299,9 @@ export component MainWindow inherits Window {
         root.proxy-nodes-y + max(1, root.proxy-nodes.length) * 48px + 10px;
 
     function open-page(target: int, prev: int) {
+        if GestureGuard.suppress-click {
+            return;
+        }
         root.subpage-prev = prev;
         root.subpage = target;
         root.bands-expanded = false;
@@ -519,7 +523,7 @@ export component MainWindow inherits Window {
                         colorize: Palette.dim;
                     }
                     banner-area := TouchArea {
-                        clicked => { root.open-page(6, 0); }
+                        clicked => { if !GestureGuard.suppress-click { root.open-page(6, 0); } }
                     }
                 }
 
@@ -573,7 +577,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     traffic-area := TouchArea {
-                        clicked => { root.open-page(4, 0); }
+                        clicked => { if !GestureGuard.suppress-click { root.open-page(4, 0); } }
                     }
                 }
 
@@ -616,7 +620,7 @@ export component MainWindow inherits Window {
                         text: root.thermal-line;
                     }
                     power-area := TouchArea {
-                        clicked => { root.open-page(2, 0); }
+                        clicked => { if !GestureGuard.suppress-click { root.open-page(2, 0); } }
                     }
                 }
 
@@ -650,7 +654,7 @@ export component MainWindow inherits Window {
                         text: "扫码连网";
                     }
                     qr-btn-area := TouchArea {
-                        clicked => { root.open-page(1, 0); }
+                        clicked => { if !GestureGuard.suppress-click { root.open-page(1, 0); } }
                     }
                 }
 
@@ -682,7 +686,7 @@ export component MainWindow inherits Window {
                         text: root.wifi-client-count;
                     }
                     client-btn-area := TouchArea {
-                        clicked => { root.open-page(3, 0); }
+                        clicked => { if !GestureGuard.suppress-click { root.open-page(3, 0); } }
                     }
                 }
             }
@@ -793,7 +797,7 @@ export component MainWindow inherits Window {
                             text: root.wifi-ssid;
                         }
                         qc-wifi := TouchArea {
-                            clicked => { root.open-page(5, 0); }
+                            clicked => { if !GestureGuard.suppress-click { root.open-page(5, 0); } }
                         }
                     }
 
@@ -844,7 +848,7 @@ export component MainWindow inherits Window {
                             text: root.bands-label;
                         }
                         qc-diag := TouchArea {
-                            clicked => { root.open-page(6, 0); }
+                            clicked => { if !GestureGuard.suppress-click { root.open-page(6, 0); } }
                         }
                     }
 
@@ -887,7 +891,7 @@ export component MainWindow inherits Window {
                             text: root.roaming-enabled ? (root.roaming-active ? "漫游 · 开 (漫游中)" : "漫游 · 已开启") : "漫游 · 已关闭";
                         }
                         qc-apn-roam := TouchArea {
-                            clicked => { root.open-page(6, 0); }
+                            clicked => { if !GestureGuard.suppress-click { root.open-page(6, 0); } }
                         }
                     }
 
@@ -930,7 +934,7 @@ export component MainWindow inherits Window {
                             text: root.carrier;
                         }
                         qc-cell := TouchArea {
-                            clicked => { root.open-page(7, 0); }
+                            clicked => { if !GestureGuard.suppress-click { root.open-page(7, 0); } }
                         }
                     }
 
@@ -981,7 +985,7 @@ export component MainWindow inherits Window {
                             text: root.battery + " · " + root.watts;
                         }
                         qc-pwr := TouchArea {
-                            clicked => { root.open-page(2, 0); }
+                            clicked => { if !GestureGuard.suppress-click { root.open-page(2, 0); } }
                         }
                     }
 
@@ -1024,7 +1028,7 @@ export component MainWindow inherits Window {
                             text: "近 30 天用量曲线";
                         }
                         qc-traffic := TouchArea {
-                            clicked => { root.open-page(4, 0); }
+                            clicked => { if !GestureGuard.suppress-click { root.open-page(4, 0); } }
                         }
                     }
 
@@ -1376,7 +1380,7 @@ export component MainWindow inherits Window {
                         background: root.tab == i ? Palette.white : #ffffff48;
                     }
                     TouchArea {
-                        clicked => { root.tab = i; }
+                        clicked => { if !GestureGuard.suppress-click { root.tab = i; } }
                     }
                 }
             }
@@ -1667,7 +1671,7 @@ export component MainWindow inherits Window {
                             tint: root.charge == 0 ? Palette.good : Palette.accent;
                         }
                         full-charge-area := TouchArea {
-                            clicked => { root.action(Action.charge, 0); }
+                            clicked => { if !GestureGuard.suppress-click { root.action(Action.charge, 0); } }
                         }
                     }
 
@@ -1730,7 +1734,7 @@ export component MainWindow inherits Window {
                                 text: root.typec-role == 2 ? "改为给本机供电" : "改为给对方供电";
                             }
                             swap-role-area := TouchArea {
-                                clicked => { root.action(Action.swap-typec-role, root.typec-role == 2 ? 0 : 1); }
+                                clicked => { if !GestureGuard.suppress-click { root.action(Action.swap-typec-role, root.typec-role == 2 ? 0 : 1); } }
                             }
                         }
                     }
@@ -1807,7 +1811,7 @@ export component MainWindow inherits Window {
                             colorize: Palette.muted;
                         }
                         usb-entry-area := TouchArea {
-                            clicked => { root.open-page(12, 2); }
+                            clicked => { if !GestureGuard.suppress-click { root.open-page(12, 2); } }
                         }
                     }
 
@@ -2423,7 +2427,7 @@ export component MainWindow inherits Window {
                             text: root.diag-qos-line;
                         }
                         cell-summary-area := TouchArea {
-                            clicked => { root.open-page(7, 6); }
+                            clicked => { if !GestureGuard.suppress-click { root.open-page(7, 6); } }
                         }
                     }
 
@@ -2845,7 +2849,7 @@ export component MainWindow inherits Window {
                                 overflow: elide;
                             }
                             sms-area := TouchArea {
-                                clicked => { root.sms-open = i; root.action(Action.read-sms, i); }
+                                clicked => { if !GestureGuard.suppress-click { root.sms-open = i; root.action(Action.read-sms, i); } }
                             }
                         }
                     }
@@ -3224,7 +3228,7 @@ export component MainWindow inherits Window {
                         text: "CDC-NCM";
                     }
                     usb-auto-area := TouchArea {
-                        clicked => { root.action(Action.usb-mode, 0); }
+                        clicked => { if !GestureGuard.suppress-click { root.action(Action.usb-mode, 0); } }
                     }
                 }
 
@@ -3262,7 +3266,7 @@ export component MainWindow inherits Window {
                         text: "RNDIS";
                     }
                     usb-rndis-area := TouchArea {
-                        clicked => { root.action(Action.usb-mode, 1); }
+                        clicked => { if !GestureGuard.suppress-click { root.action(Action.usb-mode, 1); } }
                     }
                 }
 
@@ -3292,7 +3296,7 @@ export component MainWindow inherits Window {
                         tint: Palette.good;
                     }
                     usb-charge-area := TouchArea {
-                        clicked => { root.action(Action.usb-mode, 2); }
+                        clicked => { if !GestureGuard.suppress-click { root.action(Action.usb-mode, 2); } }
                     }
                 }
 
@@ -3330,7 +3334,7 @@ export component MainWindow inherits Window {
                         text: "ADB";
                     }
                     usb-debug-area := TouchArea {
-                        clicked => { root.action(Action.usb-mode, 3); }
+                        clicked => { if !GestureGuard.suppress-click { root.action(Action.usb-mode, 3); } }
                     }
                 }
             }
@@ -3521,7 +3525,7 @@ export component MainWindow inherits Window {
                             }
                             proxy-delay-area := TouchArea {
                                 clicked => {
-                                    if (!root.proxy-testing && root.proxy-groups.length > 0) {
+                                    if (!GestureGuard.suppress-click && !root.proxy-testing && root.proxy-groups.length > 0) {
                                         root.action(Action.proxy-measure-delay, 0);
                                     }
                                 }
@@ -3548,7 +3552,7 @@ export component MainWindow inherits Window {
                                 text: "刷新";
                             }
                             proxy-refresh-area := TouchArea {
-                                clicked => { root.action(Action.proxy-refresh, 0); }
+                                clicked => { if !GestureGuard.suppress-click { root.action(Action.proxy-refresh, 0); } }
                             }
                         }
 
@@ -3620,7 +3624,7 @@ export component MainWindow inherits Window {
                                     text: grp.label;
                                 }
                                 grp-area := TouchArea {
-                                    clicked => { root.action(Action.proxy-select-group, i); }
+                                    clicked => { if !GestureGuard.suppress-click { root.action(Action.proxy-select-group, i); } }
                                 }
                             }
 
@@ -3727,7 +3731,7 @@ export component MainWindow inherits Window {
                                 }
                                 node-area := TouchArea {
                                     clicked => {
-                                        if (!root.monitor) {
+                                        if (!GestureGuard.suppress-click && !root.monitor) {
                                             root.action(Action.proxy-select-node, i);
                                         }
                                     }
@@ -3767,7 +3771,7 @@ export component MainWindow inherits Window {
             width: 320px;
             height: 480px;
             background: #040812c4;
-            TouchArea { clicked => { root.apn-picker = false; } }
+            TouchArea { clicked => { if !GestureGuard.suppress-click { root.apn-picker = false; } } }
             GlassCard {
                 x: 20px;
                 width: 280px;
@@ -3815,7 +3819,7 @@ export component MainWindow inherits Window {
             width: 320px;
             height: 480px;
             background: #040812c4;
-            TouchArea { clicked => { root.sms-open = -1; } }
+            TouchArea { clicked => { if !GestureGuard.suppress-click { root.sms-open = -1; } } }
             GlassCard {
                 x: 14px;
                 y: 40px;
@@ -3881,7 +3885,7 @@ export component MainWindow inherits Window {
             width: 320px;
             height: 480px;
             background: #040812c4;
-            TouchArea { clicked => { root.block-confirm-index = -1; } }
+            TouchArea { clicked => { if !GestureGuard.suppress-click { root.block-confirm-index = -1; } } }
             GlassCard {
                 x: 14px;
                 y: 148px;
@@ -3944,7 +3948,7 @@ export component MainWindow inherits Window {
             width: 320px;
             height: 480px;
             background: #040812c4;
-            TouchArea { clicked => { root.powerbank-confirm = false; } }
+            TouchArea { clicked => { if !GestureGuard.suppress-click { root.powerbank-confirm = false; } } }
             GlassCard {
                 x: 14px;
                 y: 148px;
@@ -4005,7 +4009,7 @@ export component MainWindow inherits Window {
             width: 320px;
             height: 480px;
             background: #040812c4;
-            TouchArea { clicked => { root.confirm = -1; } }
+            TouchArea { clicked => { if !GestureGuard.suppress-click { root.confirm = -1; } } }
             GlassCard {
                 x: 14px;
                 y: 156px;

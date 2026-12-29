@@ -1,3 +1,7 @@
+export global GestureGuard {
+    in-out property <bool> suppress-click: false;
+}
+
 export global Palette {
     out property <color> bg: #080d18;
     out property <color> white: #f4f8ff;
@@ -127,7 +131,7 @@ export component SubHeader inherits Rectangle {
             text: "返回";
         }
         back-area := TouchArea {
-            clicked => { root.back(); }
+            clicked => { if !GestureGuard.suppress-click { root.back(); } }
         }
     }
 
@@ -162,7 +166,7 @@ export component SubHeader inherits Rectangle {
             text: root.right-label;
         }
         right-area := TouchArea {
-            clicked => { root.action-tapped(); }
+            clicked => { if !GestureGuard.suppress-click { root.action-tapped(); } }
         }
     }
 }
@@ -188,7 +192,7 @@ export component ToggleSwitch inherits Rectangle {
     }
 
     TouchArea {
-        clicked => { root.toggled(); }
+        clicked => { if !GestureGuard.suppress-click { root.toggled(); } }
     }
 }
 
@@ -213,7 +217,7 @@ export component PrimaryPill inherits Rectangle {
     }
 
     area := TouchArea {
-        clicked => { root.tapped(); }
+        clicked => { if !GestureGuard.suppress-click { root.tapped(); } }
     }
 }
 
@@ -276,7 +280,7 @@ export component GlassButton inherits Rectangle {
     }
 
     area := TouchArea {
-        clicked => { root.tapped(); }
+        clicked => { if !GestureGuard.suppress-click { root.tapped(); } }
     }
 }
 
@@ -341,7 +345,7 @@ export component NavRow inherits Rectangle {
     }
 
     area := TouchArea {
-        clicked => { root.tapped(); }
+        clicked => { if !GestureGuard.suppress-click { root.tapped(); } }
     }
 }
 
@@ -462,6 +466,6 @@ export component WallpaperChip inherits Rectangle {
     }
 
     area := TouchArea {
-        clicked => { root.tapped(); }
+        clicked => { if !GestureGuard.suppress-click { root.tapped(); } }
     }
 }

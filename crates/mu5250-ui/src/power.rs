@@ -1,7 +1,8 @@
 use crate::drm::DisplayBackend;
 use std::time::{Duration, Instant};
 use std::{
-    fs, io,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
     thread,
 };
@@ -79,9 +80,13 @@ const MAX_LED: &str = "class/leds/led:lcd/max_brightness";
 const STMT: &str = "sitronix_ts_attrs/stmt";
 const GESTURE: &str = "bus/i2c/devices/1-0055/sitronix_ts_i2c.0/gesture";
 const LOCK: &str = "mu5250_screen_on\n";
+// 100 µs 足以屏蔽 silver-c3 (663 µs) 与 silver-c4 (1550 µs)，保持 1 µs WFI 秒醒。
+const AWAKE_DMA_LATENCY_US: i32 = 100;
 
 pub struct Hardware {
     root: PathBuf,
+    dma_latency_path: PathBuf,
+    dma_latency: Option<File>,
     max: u32,
     level: u32,
     locked: bool,
@@ -98,8 +103,15 @@ impl Hardware {
                 .ok()
         };
         let max = read(MAX_LED).filter(|&v| v > 0).unwrap_or(255);
+        let dma_latency_path = if root == Path::new("/sys") {
+            PathBuf::from("/dev/cpu_dma_latency")
+        } else {
+            root.join("cpu_dma_latency")
+        };
         Self {
             root: root.into(),
+            dma_latency_path,
+            dma_latency: None,
             max,
             level: read(LED).unwrap_or(0).min(max),
             locked: false,
@@ -158,6 +170,21 @@ impl Hardware {
         self.write(STMT, v).and(self.write(GESTURE, v))
     }
 
+    fn set_low_latency(&mut self, enable: bool) {
+        if enable {
+            if self.dma_latency.is_some() {
+                return;
+            }
+            if let Ok(mut file) = OpenOptions::new().write(true).open(&self.dma_latency_path) {
+                if file.write_all(&AWAKE_DMA_LATENCY_US.to_ne_bytes()).is_ok() {
+                    self.dma_latency = Some(file);
+                }
+            }
+        } else {
+            self.dma_latency = None;
+        }
+    }
+
     /// On wake the caller restores the entire image before raising brightness.
     pub fn enter(&mut self, state: State, display: &mut impl DisplayBackend) -> io::Result<()> {
         match state {
@@ -166,15 +193,18 @@ impl Hardware {
                 self.locked = true;
                 self.touch(true)?;
                 self.deep = false;
+                self.set_low_latency(true);
             }
             State::ShallowSleep => {
                 self.fade(0, 120)?;
                 display.blank_black()?;
                 self.unlock()?;
+                self.set_low_latency(false);
             }
             State::DeepSleep => {
                 self.deep = true;
                 self.touch(false)?;
+                self.set_low_latency(false);
             }
         }
         Ok(())
@@ -258,5 +288,65 @@ mod tests {
         for path in [GESTURE, STMT] {
             assert_eq!(read(path), "1\n");
         }
+    }
+
+    #[test]
+    fn awake_writes_dma_latency_and_sleep_releases_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for node in [LED, STMT, GESTURE, "power/wake_lock"] {
+            fs::create_dir_all(root.join(node).parent().unwrap()).unwrap();
+        }
+        fs::write(root.join(MAX_LED), "255\n").unwrap();
+        let latency_node = root.join("cpu_dma_latency");
+        fs::write(&latency_node, b"").unwrap();
+
+        let mut hw = Hardware::new(root);
+        let mut display = MemoryDisplay::new();
+        assert_eq!(hw.dma_latency_path, latency_node);
+        assert!(hw.dma_latency.is_none());
+
+        hw.enter(Awake, &mut display).unwrap();
+        assert!(hw.dma_latency.is_some());
+        assert_eq!(
+            fs::read(&latency_node).unwrap(),
+            AWAKE_DMA_LATENCY_US.to_ne_bytes()
+        );
+
+        hw.enter(ShallowSleep, &mut display).unwrap();
+        assert!(hw.dma_latency.is_none());
+
+        hw.enter(Awake, &mut display).unwrap();
+        assert!(hw.dma_latency.is_some());
+        assert_eq!(
+            fs::read(&latency_node).unwrap(),
+            AWAKE_DMA_LATENCY_US.to_ne_bytes()
+        );
+
+        hw.enter(DeepSleep, &mut display).unwrap();
+        assert!(hw.dma_latency.is_none());
+    }
+
+    #[test]
+    fn missing_dma_latency_file_degrades_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for node in [LED, STMT, GESTURE, "power/wake_lock"] {
+            fs::create_dir_all(root.join(node).parent().unwrap()).unwrap();
+        }
+        fs::write(root.join(MAX_LED), "255\n").unwrap();
+
+        let mut hw = Hardware::new(root);
+        let mut display = MemoryDisplay::new();
+        hw.enter(Awake, &mut display).unwrap();
+        assert!(hw.dma_latency.is_none());
+        assert!(!root.join("cpu_dma_latency").exists());
+
+        hw.enter(ShallowSleep, &mut display).unwrap();
+        assert!(hw.dma_latency.is_none());
+        assert_eq!(
+            Hardware::new(Path::new("/sys")).dma_latency_path,
+            Path::new("/dev/cpu_dma_latency")
+        );
     }
 }
