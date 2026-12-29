@@ -1291,6 +1291,7 @@ impl Runtime {
                     .select_proxy(&group, &node)
                     .await
                     .context("切换节点失败，请检查策略组和节点名称")?;
+                let _ = app.controller.close_group_connections(&group, &node).await;
                 if let Ok(mut status) = app.controller.status(c.proxy.engine).await {
                     status.configured = true;
                     app.snapshot.send_modify(|s| s.proxy = status);

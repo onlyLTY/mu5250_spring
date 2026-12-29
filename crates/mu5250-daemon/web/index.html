@@ -7775,13 +7775,21 @@ html[data-polarity="light"] .px-delay-btn.slow {
     st.pxSelectingNode = true;
     renderProxyNodes({ anchorGroup: groupName });
     try {
-      await api('proxy/proxies/' + encodeURIComponent(groupName), 'PUT', { name: nodeName });
+      const res = await api('proxy/proxies/' + encodeURIComponent(groupName), 'PUT', { name: nodeName });
       const grp = st.pxGroups.find(g => g.name === groupName);
       if (grp) grp.now = nodeName;
       if (st.pxProxiesMap && st.pxProxiesMap[groupName]) {
         st.pxProxiesMap[groupName].now = nodeName;
       }
-      toast(`已切换「${groupName}」→ ${nodeName}`, 'ok', 2200);
+      const closed = res && typeof res.closed_connections === 'number' ? res.closed_connections : 0;
+      toast(
+        closed > 0
+          ? `已切换「${groupName}」→ ${nodeName}（已断开 ${closed} 条旧连接）`
+          : `已切换「${groupName}」→ ${nodeName}`,
+        'ok',
+        2200,
+      );
+      if (closed > 0) loadProxyConnections(true);
       const [snap] = await Promise.all([
         api('status').catch(() => null),
         loadProxyInfo(true),

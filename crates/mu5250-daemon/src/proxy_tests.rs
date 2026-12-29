@@ -28,6 +28,9 @@ struct Engine {
     reloads: usize,
     fail_reload: bool,
     offline: bool,
+    connections: Option<Value>,
+    fail_connections: bool,
+    fail_close_ids: Vec<String>,
     requests: Vec<(Method, String)>,
 }
 
@@ -156,13 +159,32 @@ async fn clash(
         (Method::GET, "/group/invalid/delay") => Json(json!([])).into_response(),
         (Method::GET, "/group/timeout/delay") => StatusCode::GATEWAY_TIMEOUT.into_response(),
         (Method::GET, "/group/rejected/delay") => StatusCode::BAD_REQUEST.into_response(),
-        (Method::GET, "/connections") => Json(json!({
-            "downloadTotal": 4321, "uploadTotal": 1234, "memory": 4567,
-            "connections": [{"id": "a/b", "metadata": {"host": "example.com"}}]
-        }))
-        .into_response(),
-        (Method::DELETE, "/connections" | "/connections/a%2Fb")
-        | (Method::POST, "/cache/fakeip/flush") => StatusCode::NO_CONTENT.into_response(),
+        (Method::GET, "/connections") => {
+            if engine.fail_connections {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            if let Some(conns) = &engine.connections {
+                return Json(conns.clone()).into_response();
+            }
+            Json(json!({
+                "downloadTotal": 4321, "uploadTotal": 1234, "memory": 4567,
+                "connections": [{"id": "a/b", "metadata": {"host": "example.com"}}]
+            }))
+            .into_response()
+        }
+        (Method::DELETE, "/connections") | (Method::POST, "/cache/fakeip/flush") => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        (Method::DELETE, path) if path.starts_with("/connections/") => {
+            let encoded_id = &path["/connections/".len()..];
+            if engine.fail_close_ids.iter().any(|bad| bad == encoded_id) {
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            } else if encoded_id == "a%2Fb" || engine.connections.is_some() {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
         (Method::GET, "/rules") => Json(json!({
             "rules": [{"type": "Domain", "payload": "example.com", "proxy": "DIRECT"}]
         }))
@@ -628,7 +650,7 @@ async fn proxy_routes_guard_upload_reload_select_and_measure() {
     );
     assert_eq!(
         call("PUT", GROUP, json!({"name":"港 / 1"}).to_string(), true).await,
-        (200, json!({"ok":true}))
+        (200, json!({"ok":true,"closed_connections":0}))
     );
     assert_eq!(app.status().proxy.current_node.as_deref(), Some("港 / 1"));
     assert_eq!(get(NODE).await, (200, json!({"ok":true,"delay":123})));
@@ -816,4 +838,187 @@ async fn monitor_mode_rejects_select_proxy_node_as_unsupported() {
             ..
         }
     ));
+}
+
+fn sample_group_connections() -> Value {
+    json!({
+        "downloadTotal": 100,
+        "uploadTotal": 200,
+        "memory": 300,
+        "connections": [
+            {
+                "id": "old/1",
+                "chains": ["NodeA", "中 🚀", "🐟 漏网之鱼"]
+            },
+            {
+                "id": "old-2",
+                "chains": ["NodeA", "中 🚀"]
+            },
+            {
+                "id": "already-new",
+                "chains": ["港 / 1", "中 🚀"]
+            },
+            {
+                "id": "direct-conn",
+                "chains": ["DIRECT", "🎯 全球直连"]
+            },
+            {
+                "id": "other-group",
+                "chains": ["NodeA", "Auto / HK"]
+            },
+            {
+                "id": "..",
+                "chains": ["NodeA", "中 🚀"]
+            },
+            {
+                "id": "missing-chains"
+            }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn http_select_proxy_closes_only_matching_old_group_connections() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    start_proxy(&app, &mock).await;
+    mock.0.lock().unwrap().connections = Some(sample_group_connections());
+
+    let call = client(&app).await;
+    let res = call(
+        "PUT",
+        "/api/proxy/proxies/%E4%B8%AD%20%F0%9F%9A%80",
+        json!({"name": "港 / 1"}).to_string(),
+        true,
+    )
+    .await;
+    assert_eq!(res, (200, json!({"ok": true, "closed_connections": 2})));
+    assert_eq!(app.status().proxy.current_node.as_deref(), Some("港 / 1"));
+
+    let deletes: Vec<String> = mock
+        .0
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, _)| *m == Method::DELETE)
+        .map(|(_, u)| u.clone())
+        .collect();
+    assert_eq!(deletes, vec!["/connections/old%2F1", "/connections/old-2"]);
+}
+
+#[tokio::test]
+async fn ipc_select_proxy_closes_only_matching_old_group_connections() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    start_proxy(&app, &mock).await;
+    mock.0.lock().unwrap().connections = Some(sample_group_connections());
+
+    assert_eq!(
+        app.dispatch(
+            1,
+            IpcRequest::SelectProxyNode {
+                group: "中 🚀".into(),
+                node: "港 / 1".into(),
+            },
+        )
+        .await,
+        IpcResponse::Ok
+    );
+    assert_eq!(app.status().proxy.current_node.as_deref(), Some("港 / 1"));
+
+    let deletes: Vec<String> = mock
+        .0
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, _)| *m == Method::DELETE)
+        .map(|(_, u)| u.clone())
+        .collect();
+    assert_eq!(deletes, vec!["/connections/old%2F1", "/connections/old-2"]);
+}
+
+#[tokio::test]
+async fn select_proxy_succeeds_when_connections_list_or_close_fails() {
+    let (_dir, app, mock, _dns) = fixture().await;
+    start_proxy(&app, &mock).await;
+    let call = client(&app).await;
+
+    // /connections 接口异常时，HTTP 与 IPC 切节点仍成功
+    mock.0.lock().unwrap().fail_connections = true;
+    assert_eq!(
+        call(
+            "PUT",
+            "/api/proxy/proxies/%E4%B8%AD%20%F0%9F%9A%80",
+            json!({"name": "港 / 1"}).to_string(),
+            true,
+        )
+        .await,
+        (200, json!({"ok": true, "closed_connections": 0}))
+    );
+    assert_eq!(
+        app.dispatch(
+            1,
+            IpcRequest::SelectProxyNode {
+                group: "中 🚀".into(),
+                node: "港 / 1".into(),
+            },
+        )
+        .await,
+        IpcResponse::Ok
+    );
+
+    // 单条 DELETE 失败时，忽略该条并继续关闭其余匹配连接，返回实际成功条数
+    {
+        let mut engine = mock.0.lock().unwrap();
+        engine.fail_connections = false;
+        engine.connections = Some(sample_group_connections());
+        engine.fail_close_ids = vec!["old%2F1".into()];
+        engine.requests.clear();
+    }
+    assert_eq!(
+        call(
+            "PUT",
+            "/api/proxy/proxies/%E4%B8%AD%20%F0%9F%9A%80",
+            json!({"name": "港 / 1"}).to_string(),
+            true,
+        )
+        .await,
+        (200, json!({"ok": true, "closed_connections": 1}))
+    );
+    let deletes: Vec<String> = mock
+        .0
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, _)| *m == Method::DELETE)
+        .map(|(_, u)| u.clone())
+        .collect();
+    assert_eq!(deletes, vec!["/connections/old%2F1", "/connections/old-2"]);
+
+    mock.0.lock().unwrap().requests.clear();
+    assert_eq!(
+        app.dispatch(
+            2,
+            IpcRequest::SelectProxyNode {
+                group: "中 🚀".into(),
+                node: "港 / 1".into(),
+            },
+        )
+        .await,
+        IpcResponse::Ok
+    );
+    let ipc_deletes: Vec<String> = mock
+        .0
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, _)| *m == Method::DELETE)
+        .map(|(_, u)| u.clone())
+        .collect();
+    assert_eq!(
+        ipc_deletes,
+        vec!["/connections/old%2F1", "/connections/old-2"]
+    );
 }

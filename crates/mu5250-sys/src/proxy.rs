@@ -113,6 +113,25 @@ pub fn valid_controller_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
 }
 
+pub fn matching_connection_ids(connections: &Value, group: &str, new_node: &str) -> Vec<String> {
+    let Some(items) = connections.get("connections").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|conn| {
+            let id = conn.get("id").and_then(Value::as_str)?;
+            if !valid_controller_name(id) {
+                return None;
+            }
+            let chains = conn.get("chains").and_then(Value::as_array)?;
+            let in_group = chains.iter().any(|c| c.as_str() == Some(group));
+            let on_new_node = chains.iter().any(|c| c.as_str() == Some(new_node));
+            (in_group && !on_new_node).then(|| id.to_owned())
+        })
+        .collect()
+}
+
 fn delay_ms(value: &Value) -> Option<u32> {
     value.as_u64()?.try_into().ok()
 }
@@ -252,6 +271,18 @@ impl Controller {
         };
         self.client.delete(url).send().await?.error_for_status()?;
         Ok(())
+    }
+    pub async fn close_group_connections(&self, group: &str, new_node: &str) -> usize {
+        let Ok(data) = self.connections().await else {
+            return 0;
+        };
+        let mut closed = 0;
+        for id in matching_connection_ids(&data, group, new_node) {
+            if self.close_connections(Some(&id)).await.is_ok() {
+                closed += 1;
+            }
+        }
+        closed
     }
     pub async fn rules(&self) -> Result<Value> {
         self.get("rules").await
@@ -1176,5 +1207,74 @@ mod tests {
         let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, vec!["Custom Select 🚀", "Auto", "GLOBAL"]);
         assert!(parse_groups(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn matching_connection_ids_filters_group_new_node_and_invalid_entries() {
+        let payload = json!({
+            "connections": [
+                {
+                    "id": "conn-nested-1",
+                    "chains": ["🇭🇰 香港", "🚀 节点选择", "🐟 漏网之鱼"]
+                },
+                {
+                    "id": "conn/with-slash",
+                    "chains": ["🇯🇵 日本", "🚀 节点选择"]
+                },
+                {
+                    "id": "conn-already-new",
+                    "chains": ["🇺🇸 美国", "🚀 节点选择", "🐟 漏网之鱼"]
+                },
+                {
+                    "id": "conn-direct",
+                    "chains": ["DIRECT", "🎯 全球直连"]
+                },
+                {
+                    "id": "conn-other-group",
+                    "chains": ["🇭🇰 香港", "📹 油管视频"]
+                },
+                {
+                    "id": "",
+                    "chains": ["🇭🇰 香港", "🚀 节点选择"]
+                },
+                {
+                    "id": ".",
+                    "chains": ["🇭🇰 香港", "🚀 节点选择"]
+                },
+                {
+                    "id": "..",
+                    "chains": ["🇭🇰 香港", "🚀 节点选择"]
+                },
+                {
+                    "id": 12345,
+                    "chains": ["🇭🇰 香港", "🚀 节点选择"]
+                },
+                {
+                    "chains": ["🇭🇰 香港", "🚀 节点选择"]
+                },
+                {
+                    "id": "conn-no-chains"
+                },
+                {
+                    "id": "conn-bad-chains",
+                    "chains": "🚀 节点选择"
+                }
+            ]
+        });
+
+        assert_eq!(
+            matching_connection_ids(&payload, "🚀 节点选择", "🇺🇸 美国"),
+            vec!["conn-nested-1", "conn/with-slash"]
+        );
+        assert_eq!(
+            matching_connection_ids(&payload, "📹 油管视频", "🇺🇸 美国"),
+            vec!["conn-other-group"]
+        );
+        assert!(matching_connection_ids(&payload, "📹 油管视频", "🇭🇰 香港").is_empty());
+        assert!(matching_connection_ids(&json!({}), "🚀 节点选择", "🇺🇸 美国").is_empty());
+        assert!(
+            matching_connection_ids(&json!({"connections": null}), "🚀 节点选择", "🇺🇸 美国")
+                .is_empty()
+        );
     }
 }

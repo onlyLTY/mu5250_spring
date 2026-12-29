@@ -595,10 +595,14 @@ async fn select_proxy(
             "切换节点失败，请检查策略组和节点名称",
         ));
     }
+    let closed = app
+        .controller
+        .close_group_connections(&group, &input.name)
+        .await;
     match app.controller.status(app.config().proxy.engine).await {
         Ok(status) => {
             app.snapshot.send_modify(|s| s.proxy = status);
-            Json(json!({"ok":true})).into_response()
+            Json(json!({"ok":true,"closed_connections":closed})).into_response()
         }
         Err(_) => reply(error(ErrorCode::Device, "已切换节点，但刷新代理状态失败")),
     }
