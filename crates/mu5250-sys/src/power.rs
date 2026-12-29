@@ -1,4 +1,4 @@
-//! B31 电池策略、温区及插电响应调优。策略定时按系统运行时间计算，含休眠。
+//! B31 电池策略、温区及运行时调优。策略定时按系统运行时间计算，含休眠。
 use crate::{Device, Linux, BACKLIGHT};
 use anyhow::{ensure, Result};
 use mu5250_proto::{
@@ -388,9 +388,13 @@ pub fn reset_charging_for_shutdown() -> Result<()> {
     reset(&Linux)
 }
 
+const DDR: &str = "/sys/devices/system/cpu/bus_dcvs/DDR";
+const DDR_TYPE: &str = "/proc/device-tree/memory/ddr_device_type";
+const THERMAL: &str = "/sys/class/thermal";
+
 #[derive(Default)]
 pub struct Tuning {
-    fast: Option<bool>,
+    applied: bool,
     saved: Vec<(String, String)>,
 }
 impl Tuning {
@@ -412,48 +416,99 @@ impl Tuning {
                 continue;
             };
             let mask = if info.contains("gic_msm_pci_msi") {
-                "1"
+                "2"
             } else {
                 match info.split_whitespace().last() {
                     Some("gsi" | "ipa") => "4",
-                    Some("dwc3") => "2",
+                    Some("dwc3") => "8",
                     _ => continue,
                 }
             };
             self.change(d, &format!("/proc/irq/{id}/smp_affinity"), mask);
         }
+        self.prepare_ddr(d);
+        self.prepare_thermal(d);
     }
-    pub fn sync(&mut self, d: &dyn Device, usb: Usb, cpu: Option<i32>) {
-        let fast = usb.external() && cpu.is_some_and(|v| v < 68000);
-        if self.fast == Some(fast) {
+
+    fn prepare_ddr(&mut self, d: &dyn Device) {
+        // 设备树通常用大端单元，也兼容类型字节位于开头的固件。
+        let zones = match d.read(DDR_TYPE).as_deref().map(str::as_bytes) {
+            Some([7, ..] | [.., 7]) => Some("762 1720 2086 2597 3879 5931 6515 7980 8136"),
+            Some([8, ..] | [.., 8]) => Some("1720 2086 2929 3879 5931 6515 7980 12191"),
+            _ => None,
+        };
+        let mut dirs = d.list(DDR);
+        dirs.sort_unstable();
+        dirs.dedup();
+        for name in dirs.iter().filter(|s| s.ends_with("bwmon-ddr")) {
+            let dir = format!("{DDR}/{name}");
+            for (key, value) in [
+                ("sample_ms", "4"),
+                ("io_percent", "68"),
+                ("hist_memory", "20"),
+                ("down_thres", "80"),
+                ("guard_band_mbps", "0"),
+                ("up_scale", "250"),
+                ("idle_mbps", "1600"),
+                ("window_ms", "48"),
+            ] {
+                self.change(d, &format!("{dir}/{key}"), value);
+            }
+            if let Some(zones) = zones {
+                self.change(d, &format!("{dir}/mbps_zones"), zones);
+            }
+        }
+    }
+
+    fn prepare_thermal(&mut self, d: &dyn Device) {
+        let mut dirs = d.list(THERMAL);
+        dirs.sort_unstable();
+        dirs.dedup();
+        for name in dirs.iter().filter(|s| s.starts_with("thermal_zone")) {
+            let dir = format!("{THERMAL}/{name}");
+            let kind = d.read(&format!("{dir}/type"));
+            if !matches!(
+                kind.as_deref().map(str::trim),
+                Some("sys-therm-1" | "sys-therm-2" | "sys-therm-4")
+            ) {
+                continue;
+            }
+            // 仅提高壳温区前三档，保留原厂紧急阈值。
+            for (idx, target) in [(0, 66000), (1, 70000), (2, 74000)] {
+                let path = format!("{dir}/trip_point_{idx}_temp");
+                if d.number(&path).is_some_and(|temp| temp < target) {
+                    self.change(d, &path, &target.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn sync(&mut self, d: &dyn Device, _usb: Usb, _cpu: Option<i32>) {
+        if self.applied {
             return;
         }
-        self.fast = Some(fast);
-        self.change(
-            d,
-            "/proc/sys/kernel/sched_util_clamp_min_rt_default",
-            if fast { "1024" } else { "0" },
-        );
+        self.applied = true;
+        self.change(d, "/proc/sys/kernel/sched_util_clamp_min_rt_default", "0");
         for core in 0..4 {
             for state in 1..=2 {
                 self.change(
                     d,
                     &format!("/sys/devices/system/cpu/cpu{core}/cpuidle/state{state}/disable"),
-                    if fast { "1" } else { "0" },
+                    "0",
                 );
             }
         }
         self.change(
             d,
             "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
-            if fast { "1324800" } else { "691200" },
+            "691200",
         );
     }
     pub fn restore(&mut self, d: &dyn Device) {
         for (p, v) in self.saved.drain(..).rev() {
             let _ = d.write(&p, &v);
         }
-        self.fast = None;
+        self.applied = false;
     }
 }
 pub fn usb_bind(d: &dyn Device, enabled: bool) -> Result<()> {
@@ -770,22 +825,162 @@ mod tests {
         assert_eq!(battery(&d, None).power_mw, Some(-4932));
     }
     #[test]
-    fn otg_and_hot_cpu_restore() {
+    fn scheduling_allows_idle_on_external_power_and_restores_once() {
         let d = Fake::default();
-        let p = "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq";
-        d.put(p, "691200");
+        let freq = "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq";
+        let clamp = "/proc/sys/kernel/sched_util_clamp_min_rt_default";
+        d.put(freq, "1324800\n");
+        d.put(clamp, "1024");
+        let idle =
+            |core, state| format!("/sys/devices/system/cpu/cpu{core}/cpuidle/state{state}/disable");
+        for core in 0..4 {
+            for state in 1..=2 {
+                d.put(&idle(core, state), "1");
+            }
+        }
+        let original = d.files.lock().unwrap().clone();
         let mut t = Tuning::default();
-        let mut usb = Usb {
+        let usb = Usb {
             online: true,
             ..Default::default()
         };
-        t.sync(&d, usb, Some(67999));
-        assert_eq!(d.number(p), Some(1324800));
-        t.sync(&d, usb, Some(68000));
-        assert_eq!(d.number(p), Some(691200));
-        usb.otg = true;
         t.sync(&d, usb, Some(50000));
-        assert_eq!(d.number(p), Some(691200));
+        assert_eq!(d.number(freq), Some(691200));
+        assert_eq!(d.number(clamp), Some(0));
+        for core in 0..4 {
+            for state in 1..=2 {
+                assert_eq!(d.number(&idle(core, state)), Some(0));
+            }
+        }
+        assert_eq!(d.take().len(), 10);
+        t.sync(&d, usb, Some(68000));
+        t.sync(&d, Usb::default(), None);
+        assert!(d.take().is_empty());
+        t.restore(&d);
+        assert_eq!(*d.files.lock().unwrap(), original);
+        d.take();
+        t.sync(&d, Usb::default(), None);
+        assert_eq!(d.take().len(), 10);
+    }
+
+    #[test]
+    fn prepare_distributes_irqs_and_restores_masks() {
+        let d = Fake::default();
+        d.put("/proc/interrupts", " 10: 0 gic_msm_pci_msi pci0_wlan_grp_dp_0\n11: 1 gsi\n12: 2 ipa\n13: 3 dwc3\n14: 0 other");
+        let path = |id| format!("/proc/irq/{id}/smp_affinity");
+        for id in 10..=14 {
+            d.put(&path(id), "f\n");
+        }
+        let mut t = Tuning::default();
+        t.prepare(&d);
+        assert_eq!(
+            d.read("/sys/power/wake_unlock").unwrap(),
+            "dummy_vote_for_reboot\n"
+        );
+        for (id, mask) in [(10, "2"), (11, "4"), (12, "4"), (13, "8"), (14, "f")] {
+            assert_eq!(d.read(&path(id)).unwrap().trim(), mask);
+        }
+        t.restore(&d);
+        for id in 10..=14 {
+            assert_eq!(d.read(&path(id)).unwrap(), "f\n");
+        }
+    }
+
+    #[test]
+    fn prepare_applies_bwmon_settings_for_each_ddr_type() {
+        for (kind, zones) in [
+            ("\0\0\0\x07", "762 1720 2086 2597 3879 5931 6515 7980 8136"),
+            ("\x08\0\0\0", "1720 2086 2929 3879 5931 6515 7980 12191"),
+            ("\0\0\0\x06", "stock"),
+        ] {
+            let d = Fake::default();
+            d.put(DDR_TYPE, kind);
+            let settings = [
+                ("sample_ms", "4"),
+                ("io_percent", "68"),
+                ("hist_memory", "20"),
+                ("down_thres", "80"),
+                ("guard_band_mbps", "0"),
+                ("up_scale", "250"),
+                ("idle_mbps", "1600"),
+                ("window_ms", "48"),
+                ("mbps_zones", zones),
+            ];
+            for name in ["b-bwmon-ddr", "a-bwmon-ddr", "bwmon-ddr-other"] {
+                for (key, _) in settings {
+                    d.put(&format!("{DDR}/{name}/{key}"), "stock\n");
+                }
+            }
+            let mut t = Tuning::default();
+            t.prepare(&d);
+            for (key, value) in settings {
+                for name in ["a-bwmon-ddr", "b-bwmon-ddr"] {
+                    assert_eq!(
+                        d.read(&format!("{DDR}/{name}/{key}")).unwrap().trim(),
+                        value
+                    );
+                }
+                assert_eq!(
+                    d.read(&format!("{DDR}/bwmon-ddr-other/{key}")).unwrap(),
+                    "stock\n"
+                );
+            }
+            t.restore(&d);
+            assert!(d
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path.starts_with(DDR))
+                .all(|(_, value)| value == "stock\n"));
+        }
+    }
+
+    #[test]
+    fn prepare_raises_only_lower_shell_trips_and_restores_every_change() {
+        let d = Fake::default();
+        let zones = [
+            "sys-therm-1",
+            "sys-therm-2",
+            "sys-therm-4",
+            "sys-therm-3",
+            "mdmss-0",
+            "pmx75_tz",
+            "cpuss-0",
+            "sdr0_pa",
+        ];
+        let trip = |zone, idx| format!("{THERMAL}/thermal_zone{zone}/trip_point_{idx}_temp");
+        for (zone, name) in zones.iter().enumerate() {
+            d.put(
+                &format!("{THERMAL}/thermal_zone{zone}/type"),
+                &format!("{name}\n"),
+            );
+            for (idx, temp) in ["60000", "64000", "68000", "80000"].iter().enumerate() {
+                d.put(&trip(zone, idx), temp);
+            }
+        }
+        d.put(&trip(1, 1), "70000");
+        d.put(&trip(1, 2), "75000");
+        d.put(&trip(2, 1), "invalid");
+        d.remove(&trip(2, 0));
+        d.put("/sys/power/wake_unlock", "dummy_vote_for_reboot\n");
+        let original = d.files.lock().unwrap().clone();
+        let mut expected = original.clone();
+        for (zone, idx, value) in [
+            (0, 0, 66000),
+            (0, 1, 70000),
+            (0, 2, 74000),
+            (1, 0, 66000),
+            (2, 2, 74000),
+        ] {
+            expected.insert(trip(zone, idx), format!("{value}\n"));
+        }
+        let mut t = Tuning::default();
+        t.prepare(&d);
+        assert_eq!(*d.files.lock().unwrap(), expected);
+        assert_eq!(d.take().len(), 6);
+        t.restore(&d);
+        assert_eq!(*d.files.lock().unwrap(), original);
     }
 }
 

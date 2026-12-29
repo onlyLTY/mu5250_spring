@@ -7,6 +7,8 @@ use mu5250_proto::{
 };
 use std::{collections::HashMap, fmt::Write, net::Ipv6Addr, time::Duration};
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) mod ctrl;
 mod probe;
 pub use probe::HostnameResolver;
 
@@ -129,9 +131,6 @@ pub fn stock_status(d: &dyn Device) -> WifiTelemetry {
         let stations = d
             .run("iw", &["dev", iface, "station", "dump"])
             .unwrap_or_default();
-        let neigh6 = d
-            .run("ip", &["-6", "neigh", "show", "dev", "br-lan"])
-            .unwrap_or_default();
         return WifiTelemetry {
             enabled: true,
             ssid,
@@ -139,11 +138,11 @@ pub fn stock_status(d: &dyn Device) -> WifiTelemetry {
             channel,
             bandwidth,
             blacklist,
-            clients: clients_with_ipv6(
+            clients: clients_with_ipv6_map(
                 &stations,
                 &d.read("/tmp/dhcp.leases").unwrap_or_default(),
                 &d.read("/proc/net/arp").unwrap_or_default(),
-                &neigh6,
+                &lan_ipv6_neighbors(d),
             ),
         };
     }
@@ -550,6 +549,10 @@ fn parse_ipv6_neighbors(neigh6: &str) -> HashMap<String, Vec<String>> {
             .or_default()
             .push(ip6);
     }
+    sorted_ipv6_neighbors(grouped)
+}
+
+fn sorted_ipv6_neighbors(grouped: HashMap<String, Vec<Ipv6Addr>>) -> HashMap<String, Vec<String>> {
     grouped
         .into_iter()
         .map(|(mac, mut addrs)| {
@@ -560,12 +563,29 @@ fn parse_ipv6_neighbors(neigh6: &str) -> HashMap<String, Vec<String>> {
         .collect()
 }
 
+fn lan_ipv6_neighbors(d: &dyn Device) -> HashMap<String, Vec<String>> {
+    d.ipv6_neighbors("br-lan").unwrap_or_else(|| {
+        parse_ipv6_neighbors(
+            &d.run("ip", &["-6", "neigh", "show", "dev", "br-lan"])
+                .unwrap_or_default(),
+        )
+    })
+}
+
 pub fn clients(stations: &str, leases: &str, arp: &str) -> Vec<WifiClient> {
     clients_with_ipv6(stations, leases, arp, "")
 }
 
 pub fn clients_with_ipv6(stations: &str, leases: &str, arp: &str, neigh6: &str) -> Vec<WifiClient> {
-    let ipv6_by_mac = parse_ipv6_neighbors(neigh6);
+    clients_with_ipv6_map(stations, leases, arp, &parse_ipv6_neighbors(neigh6))
+}
+
+fn clients_with_ipv6_map(
+    stations: &str,
+    leases: &str,
+    arp: &str,
+    ipv6_by_mac: &HashMap<String, Vec<String>>,
+) -> Vec<WifiClient> {
     let mut result: Vec<WifiClient> = vec![];
     for line in stations.lines().map(str::trim) {
         // hostapd_cli all_sta 直接输出 MAC，iw station dump 输出 Station <MAC> (on <iface>)。
@@ -648,7 +668,10 @@ fn kernel_ap_enabled(d: &dyn Device, iface: &str) -> bool {
 impl AccessPoint {
     pub fn status(&mut self, d: &dyn Device, cfg: &WifiConfig) -> WifiTelemetry {
         let iface = interface(cfg.band);
-        let cli = |cmd: &str| d.run("hostapd_cli", &["-p", CONTROL, "-i", iface, cmd]);
+        let cli = |cmd: &str| match d.hostapd_query(CONTROL, iface, cmd) {
+            Some(Ok(reply)) => Ok(reply),
+            _ => d.run("hostapd_cli", &["-p", CONTROL, "-i", iface, cmd]),
+        };
         let status = cfg.enabled.then(|| cli("status").unwrap_or_default());
         let state = status
             .as_deref()
@@ -675,14 +698,11 @@ impl AccessPoint {
             .and_then(|_| cli("all_sta").ok())
             .or_else(|| d.run("iw", &["dev", iface, "station", "dump"]).ok())
             .unwrap_or_default();
-        let neigh6 = d
-            .run("ip", &["-6", "neigh", "show", "dev", "br-lan"])
-            .unwrap_or_default();
-        let clients = clients_with_ipv6(
+        let clients = clients_with_ipv6_map(
             &stations,
             &d.read("/tmp/mu5250/dnsmasq.leases").unwrap_or_default(),
             &d.read("/proc/net/arp").unwrap_or_default(),
-            &neigh6,
+            &lan_ipv6_neighbors(d),
         );
         WifiTelemetry {
             enabled,
@@ -1055,6 +1075,52 @@ mod tests {
         assert!(!log.iter().any(|cmd| cmd.starts_with("insmod ")));
         assert!(log.iter().any(|cmd| cmd == "iw dev wlan0 set type __ap"));
         assert!(s.running("hostapd"));
+    }
+    #[test]
+    fn status_uses_native_queries_and_only_runs_commands_on_failure() {
+        struct Poll(bool);
+        impl Device for Poll {
+            fn hostapd_query(&self, dir: &str, iface: &str, cmd: &str) -> Option<Result<String>> {
+                assert_eq!((dir, iface), (CONTROL, "wlan2"));
+                if !self.0 {
+                    return Some(Err(anyhow::anyhow!("socket unavailable")));
+                }
+                Some(Ok(match cmd {
+                    "status" => "state=ENABLED\n",
+                    "all_sta" => "00:11:22:AA:BB:CC\nsignal=-54\n",
+                    _ => panic!("unexpected command {cmd}"),
+                }
+                .to_owned()))
+            }
+
+            fn ipv6_neighbors(&self, iface: &str) -> Option<HashMap<String, Vec<String>>> {
+                assert_eq!(iface, "br-lan");
+                self.0
+                    .then(|| HashMap::from([("00:11:22:aa:bb:cc".into(), vec!["2409::1".into()])]))
+            }
+
+            fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+                assert!(!self.0, "unexpected subprocess {program} {args:?}");
+                Ok(match (program, args) {
+                    ("hostapd_cli", ["-p", CONTROL, "-i", "wlan2", "status"]) => "state=ENABLED\n",
+                    ("hostapd_cli", ["-p", CONTROL, "-i", "wlan2", "all_sta"]) => {
+                        "00:11:22:aa:bb:cc\nsignal=-56\n"
+                    }
+                    ("ip", ["-6", "neigh", "show", "dev", "br-lan"]) => {
+                        "2409::2 lladdr 00:11:22:aa:bb:cc REACHABLE"
+                    }
+                    _ => panic!("unexpected subprocess {program} {args:?}"),
+                }
+                .to_owned())
+            }
+        }
+        let mut ap = AccessPoint { powered: true };
+        for (native, rssi, ip) in [(true, -54, "2409::1"), (false, -56, "2409::2")] {
+            let wifi = ap.status(&Poll(native), &WifiConfig::default());
+            assert_eq!(wifi.clients.len(), 1);
+            assert_eq!(wifi.clients[0].rssi_dbm, Some(rssi));
+            assert_eq!(wifi.clients[0].ipv6, [ip]);
+        }
     }
     #[test]
     fn status_falls_back_to_kernel_only_when_cli_is_unavailable() {

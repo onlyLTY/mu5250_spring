@@ -630,6 +630,15 @@ fn normalize(c: &ProxyConfig, data: &[u8], geosite: bool) -> Result<Vec<u8>> {
             cfg["ipv6"] = json!(true);
             cfg["unified-delay"] = json!(true);
             cfg["geo-auto-update"] = json!(false);
+            // 透明代理转发的是局域网客户端流量，无需查找路由器上的进程。
+            cfg["find-process-mode"] = json!("off");
+            cfg["tcp-concurrent"] = json!(true);
+            cfg["log-level"] = json!("warning");
+            for key in ["keep-alive-idle", "keep-alive-interval"] {
+                if cfg[key].as_u64().unwrap_or(0) == 0 {
+                    cfg[key] = json!(15);
+                }
+            }
             normalize_dns(&mut cfg["dns"], geosite)?;
             normalize_sniffer(&mut cfg["sniffer"])?;
             if let Some(obj) = cfg.as_object_mut() {
@@ -773,6 +782,33 @@ pub async fn ensure_routes(d: &dyn Device, c: &ProxyConfig) -> Result<()> {
 mod tests {
     use super::*;
     use crate::mock::Fake;
+
+    #[test]
+    fn mihomo_connection_defaults_and_keep_alive_overrides() {
+        let c = ProxyConfig::default();
+        for (settings, idle, interval) in [
+            ("", 15, 15),
+            ("keep-alive-idle: null\nkeep-alive-interval: 0", 15, 15),
+            ("keep-alive-idle: 0\nkeep-alive-interval: 9", 15, 9),
+            ("keep-alive-idle: 45\nkeep-alive-interval: null", 45, 15),
+            (
+                "keep-alive-idle: 45\nkeep-alive-interval: 9\n\
+                 find-process-mode: always\ntcp-concurrent: false\nlog-level: info",
+                45,
+                9,
+            ),
+        ] {
+            let raw = format!("proxies: []\n{settings}");
+            let bytes = normalize(&c, raw.as_bytes(), false).unwrap();
+            let cfg: Value = serde_yaml_ng::from_slice(&bytes).unwrap();
+            assert_eq!(cfg["find-process-mode"], "off");
+            assert_eq!(cfg["tcp-concurrent"], true);
+            assert_eq!(cfg["log-level"], "warning");
+            assert_eq!(cfg["keep-alive-idle"], idle);
+            assert_eq!(cfg["keep-alive-interval"], interval);
+            assert_eq!(normalize(&c, &bytes, false).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn mihomo_dns_defaults_and_overrides() {

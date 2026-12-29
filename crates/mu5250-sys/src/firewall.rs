@@ -79,9 +79,9 @@ pub fn rules(c: &ProxyConfig, china4: &str, china6: &str) -> Result<String> {
     // 原厂内核仅在 ip 和 ip6 表支持 fib，按地址族排除本机动态地址。
     let local4 = "ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return";
     let local6 = "ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } return";
-    for (family, ty, raw, local) in [
-        ("ip", "ipv4_addr", china4, local4),
-        ("ip6", "ipv6_addr", china6, local6),
+    for (family, ty, raw, local, fake_ip) in [
+        ("ip", "ipv4_addr", china4, local4, "198.18.0.0/16"),
+        ("ip6", "ipv6_addr", china6, local6, "2001:2::/48"),
     ] {
         writeln!(text, "table {family} mu5250 {{")?;
         let mut skip = String::new();
@@ -105,7 +105,7 @@ pub fn rules(c: &ProxyConfig, china4: &str, china6: &str) -> Result<String> {
   {local}
   meta l4proto {{ tcp, udp }} th dport 53 return
   meta l4proto {{ tcp, udp }} socket transparent 1 notrack accept
-  ip6 daddr 2001:2::/48 meta l4proto {{ tcp, udp }} notrack accept
+  ip6 daddr {fake_ip} meta l4proto {{ tcp, udp }} notrack accept
 {skip}  meta l4proto {{ tcp, udp }} notrack
  }}
  chain raw_output {{
@@ -123,11 +123,21 @@ pub fn rules(c: &ProxyConfig, china4: &str, china6: &str) -> Result<String> {
   {local}
   ct direction reply return
   meta l4proto {{ tcp, udp }} th dport 53 return
-  meta l4proto {{ tcp, udp }} socket transparent 1 meta mark set 0x162 accept
-{skip}  meta l4proto tcp tproxy to :7895 meta mark set 0x162 accept
-  meta l4proto udp tproxy to :7895 meta mark set 0x162 accept
- }}"#
+  meta l4proto {{ tcp, udp }} socket transparent 1 meta mark set 0x162 accept"#
         )?;
+        if c.mode == ProxyMode::Rule && c.engine == ProxyEngine::Mihomo {
+            for proto in ["tcp", "udp"] {
+                writeln!(text, "  {family} daddr {fake_ip} meta l4proto {proto} tproxy to :7895 meta mark set 0x162 accept")?;
+            }
+        }
+        text.push_str(&skip);
+        for proto in ["tcp", "udp"] {
+            writeln!(
+                text,
+                "  meta l4proto {proto} tproxy to :7895 meta mark set 0x162 accept"
+            )?;
+        }
+        text.push_str(" }\n");
         if c.engine == ProxyEngine::Mihomo {
             writeln!(
                 text,
@@ -320,9 +330,9 @@ mod tests {
                     assert_eq!(ip6.matches("priority -300").count(), 2);
                     assert!(ip6.contains("socket transparent 1 notrack"));
                     let dns_redirect = engine == ProxyEngine::Mihomo;
-                    for (table, family, cidr, chains) in [
-                        (ip, "ip", "223.5.5.0/24", 1),
-                        (ip6, "ip6", "2400:3200::/32", 2),
+                    for (table, family, cidr, fake_ip, chains) in [
+                        (ip, "ip", "223.5.5.0/24", "198.18.0.0/16", 1),
+                        (ip6, "ip6", "2400:3200::/32", "2001:2::/48", 2),
                     ] {
                         let guard = "iifname != \"br-lan\" return\n  fib daddr type local return";
                         let guard_count = chains + usize::from(dns_redirect);
@@ -331,8 +341,9 @@ mod tests {
                             table.matches("fib daddr type local return").count(),
                             guard_count
                         );
-                        assert!(table.contains("chain mangle_prerouting"));
-                        assert!(table.contains("socket transparent 1 meta mark set 0x162 accept"));
+                        let (_, rest) = table.split_once("chain mangle_prerouting {").unwrap();
+                        let (mangle, _) = rest.split_once("\n }").unwrap();
+                        assert!(mangle.contains("socket transparent 1 meta mark set 0x162 accept"));
                         assert_eq!(table.contains("chain nat_prerouting"), dns_redirect);
                         assert_eq!(
                             table.contains(
@@ -345,16 +356,27 @@ mod tests {
                             dns_redirect
                         );
                         assert_eq!(table.contains("redirect to :53"), dns_redirect);
-                        for proto in ["tcp", "udp"] {
-                            assert!(
-                                table.contains(&format!("meta l4proto {proto} tproxy to :7895"))
-                            );
-                        }
                         let rule = mode == ProxyMode::Rule;
                         assert_eq!(table.contains(&format!("set china_{family}_route")), rule);
                         assert_eq!(table.contains(cidr), rule);
                         let skip = format!("{family} daddr @china_{family}_route return");
                         assert_eq!(table.matches(&skip).count(), if rule { chains } else { 0 });
+                        let shortcut = rule && engine == ProxyEngine::Mihomo;
+                        for proto in ["tcp", "udp"] {
+                            let target = format!(
+                                "meta l4proto {proto} tproxy to :7895 meta mark set 0x162 accept"
+                            );
+                            let fast = format!("{family} daddr {fake_ip} {target}");
+                            assert_eq!(table.matches(&fast).count(), usize::from(shortcut));
+                            let fallback = mangle.find(&format!("\n  {target}")).unwrap();
+                            if rule {
+                                let lookup = mangle.find(&skip).unwrap();
+                                assert!(lookup < fallback);
+                                if shortcut {
+                                    assert!(mangle.find(&fast).unwrap() < lookup);
+                                }
+                            }
+                        }
                     }
                 }
             }

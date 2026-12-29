@@ -51,10 +51,35 @@ pub(crate) fn tune_queues(d: &dyn Device, iface: &str, rps_cpus: &str, replace_q
 
 /// 每次网络接口就绪后重新应用，内核缺少某项支持时继续设置其余项。
 pub fn tune(d: &dyn Device) {
-    let _ = d.set("/proc/sys/net/core/rmem_max", "4194304");
-    let _ = d.set("/proc/sys/net/core/wmem_max", "4194304");
+    let _ = d.set("/proc/sys/net/core/rmem_max", "8388608");
+    let _ = d.set("/proc/sys/net/core/wmem_max", "8388608");
+    let _ = d.set("/proc/sys/net/ipv4/tcp_rmem", "4096 131072 8388608");
+    let _ = d.set("/proc/sys/net/ipv4/tcp_wmem", "4096 65536 8388608");
     let _ = d.set("/proc/sys/net/ipv4/tcp_fastopen", "3");
+    let _ = d.set("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0");
+    let _ = d.set("/proc/sys/net/ipv4/tcp_mtu_probing", "1");
+    let _ = d.set("/proc/sys/net/ipv4/tcp_notsent_lowat", "131072");
+    let _ = d.set("/proc/sys/net/ipv4/tcp_max_syn_backlog", "1024");
+    let _ = d.set("/proc/sys/net/core/netdev_max_backlog", "4096");
+    let _ = d.set("/proc/sys/net/core/netdev_budget", "600");
+    let _ = d.set("/proc/sys/net/core/netdev_budget_usecs", "16000");
     let _ = d.set("/proc/sys/net/core/default_qdisc", "fq_codel");
+    let _ = d.set(
+        "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established",
+        "7440",
+    );
+    let _ = d.set(
+        "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait",
+        "30",
+    );
+    let _ = d.set(
+        "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_fin_wait",
+        "30",
+    );
+    let _ = d.set(
+        "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_close_wait",
+        "30",
+    );
 
     // rmnet 收包避开处理 IPA IRQ 32 的 CPU 2。
     tune_queues(d, "rmnet_data0", "b", true);
@@ -413,6 +438,26 @@ pub fn probe(d: &dyn Device, c: Counters, settings: &[Settings; 2]) -> bool {
 mod tests {
     use super::*;
 
+    const SYSCTLS: [(&str, &str); 17] = [
+        ("core/rmem_max", "8388608"),
+        ("core/wmem_max", "8388608"),
+        ("ipv4/tcp_rmem", "4096 131072 8388608"),
+        ("ipv4/tcp_wmem", "4096 65536 8388608"),
+        ("ipv4/tcp_fastopen", "3"),
+        ("ipv4/tcp_slow_start_after_idle", "0"),
+        ("ipv4/tcp_mtu_probing", "1"),
+        ("ipv4/tcp_notsent_lowat", "131072"),
+        ("ipv4/tcp_max_syn_backlog", "1024"),
+        ("core/netdev_max_backlog", "4096"),
+        ("core/netdev_budget", "600"),
+        ("core/netdev_budget_usecs", "16000"),
+        ("core/default_qdisc", "fq_codel"),
+        ("netfilter/nf_conntrack_tcp_timeout_established", "7440"),
+        ("netfilter/nf_conntrack_tcp_timeout_time_wait", "30"),
+        ("netfilter/nf_conntrack_tcp_timeout_fin_wait", "30"),
+        ("netfilter/nf_conntrack_tcp_timeout_close_wait", "30"),
+    ];
+
     #[test]
     fn tune_applies_sysctls_and_interface_specific_queues() {
         let d = crate::mock::Fake::default();
@@ -424,13 +469,13 @@ mod tests {
         }
         for _ in 0..2 {
             tune(&d);
+            for (key, value) in SYSCTLS {
+                let path = format!("/proc/sys/net/{key}");
+                assert_eq!(d.read(&path), Some(format!("{value}\n")), "{path}");
+            }
             assert_eq!(
-                d.take(),
+                &d.take()[SYSCTLS.len()..],
                 [
-                    "rmem_max=4194304",
-                    "wmem_max=4194304",
-                    "tcp_fastopen=3",
-                    "default_qdisc=fq_codel",
                     "tc qdisc replace dev rmnet_data0 root fq_codel",
                     "rps_cpus=b",
                     "rps_cpus=b",
@@ -450,17 +495,24 @@ mod tests {
     #[test]
     fn tune_skips_missing_interfaces_and_continues_after_failures() {
         let d = crate::mock::Fake::default();
-        d.fail_next_write("/proc/sys/net/core/rmem_max", 2);
+        d.fail_next_write("/proc/sys/net/core/rmem_max", libc::ENOENT);
+        d.fail_next_write("/proc/sys/net/core/netdev_budget", libc::EACCES);
         tune(&d);
-        assert_eq!(d.take().len(), 4);
-        assert_eq!(d.number("/proc/sys/net/core/wmem_max"), Some(4194304));
-        assert_eq!(d.number("/proc/sys/net/ipv4/tcp_fastopen"), Some(3));
-        assert_eq!(
-            d.read("/proc/sys/net/core/default_qdisc").as_deref(),
-            Some("fq_codel\n")
-        );
+        assert_eq!(d.take().len(), SYSCTLS.len());
+        for (key, value) in SYSCTLS {
+            let path = format!("/proc/sys/net/{key}");
+            if matches!(key, "core/rmem_max" | "core/netdev_budget") {
+                assert!(!d.exists(&path));
+            } else {
+                assert_eq!(d.read(&path), Some(format!("{value}\n")), "{path}");
+            }
+        }
 
         d.put("/sys/class/net/rmnet_data0", "");
+        d.fail_next_write(
+            "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_close_wait",
+            libc::ENOENT,
+        );
         d.put("fail:tc", "");
         let path = "/sys/class/net/rmnet_data0/queues/rx-0/rps_cpus";
         d.put(path, "0");

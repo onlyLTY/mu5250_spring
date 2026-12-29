@@ -62,6 +62,15 @@ pub trait Device: Send + Sync {
     fn run(&self, program: &str, _args: &[&str]) -> Result<String> {
         bail!("无法运行 {program}")
     }
+    fn hostapd_query(&self, _ctrl_dir: &str, _iface: &str, _cmd: &str) -> Option<Result<String>> {
+        None
+    }
+    fn ipv6_neighbors(
+        &self,
+        _iface: &str,
+    ) -> Option<std::collections::HashMap<String, Vec<String>>> {
+        None
+    }
     fn spawn(
         &self,
         program: &str,
@@ -188,6 +197,15 @@ mod linux {
         }
     }
     impl Device for Linux {
+        fn hostapd_query(&self, ctrl_dir: &str, iface: &str, cmd: &str) -> Option<Result<String>> {
+            Some(wifi::ctrl::hostapd_query(ctrl_dir, iface, cmd))
+        }
+        fn ipv6_neighbors(
+            &self,
+            iface: &str,
+        ) -> Option<std::collections::HashMap<String, Vec<String>>> {
+            wifi::ctrl::ipv6_neighbors(iface).ok()
+        }
         fn country(&self, iface: &str, cc: &str) -> Result<()> {
             ipa::push_wifi_country_code(iface, cc)
         }
