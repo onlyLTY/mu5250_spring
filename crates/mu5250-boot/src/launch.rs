@@ -27,6 +27,7 @@ const USB_OP: &str = "/sys/class/android_usb/android0/usb_op";
 const SWITCH: &str = "/tmp/mu5250/switch-stock";
 const RETRY: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(200);
+const STEADY_POLL: Duration = Duration::from_secs(30);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn notify(signal: i32) {
@@ -426,7 +427,6 @@ impl Supervisor {
             }
             self.ui(p);
             if Instant::now() >= next_probe {
-                next_probe += watchdog::POLL;
                 self.ensure_ssh(p);
                 if text(p.path(USB_OP)) != "1" {
                     let _ = p.set(USB_OP, "1");
@@ -444,6 +444,7 @@ impl Supervisor {
                         ready = true;
                     }
                 }
+                next_probe = Instant::now() + if ready { STEADY_POLL } else { watchdog::POLL };
             }
             sleep(if ready {
                 Duration::from_secs(1)

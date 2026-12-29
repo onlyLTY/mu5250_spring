@@ -31,6 +31,36 @@ pub fn wan_addresses(d: &dyn Device) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
     (ipv4, ipv6)
 }
 
+pub(crate) fn tune_queues(d: &dyn Device, iface: &str, rps_cpus: &str, replace_qdisc: bool) {
+    let path = format!("/sys/class/net/{iface}");
+    if !d.exists(&path) {
+        return;
+    }
+    if replace_qdisc {
+        let _ = d.run(
+            "tc",
+            &["qdisc", "replace", "dev", iface, "root", "fq_codel"],
+        );
+    }
+    let mut queues = d.list(&format!("{path}/queues"));
+    queues.sort_unstable();
+    for q in queues.iter().filter(|q| q.starts_with("rx-")) {
+        let _ = d.set(&format!("{path}/queues/{q}/rps_cpus"), rps_cpus);
+    }
+}
+
+/// 每次网络接口就绪后重新应用，内核缺少某项支持时继续设置其余项。
+pub fn tune(d: &dyn Device) {
+    let _ = d.set("/proc/sys/net/core/rmem_max", "4194304");
+    let _ = d.set("/proc/sys/net/core/wmem_max", "4194304");
+    let _ = d.set("/proc/sys/net/ipv4/tcp_fastopen", "3");
+    let _ = d.set("/proc/sys/net/core/default_qdisc", "fq_codel");
+
+    // rmnet 收包避开处理 IPA IRQ 32 的 CPU 2。
+    tune_queues(d, "rmnet_data0", "b", true);
+    tune_queues(d, "br-lan", "e", false);
+}
+
 pub fn bridge(d: &dyn Device, lan: &LanConfig) -> Result<()> {
     // 接管启动跳过原厂网络脚本，看门狗通过 127.0.0.1 检查 HTTP 服务。
     d.run("ip", &["link", "set", "dev", "lo", "up"])?;
@@ -53,6 +83,7 @@ pub fn bridge(d: &dyn Device, lan: &LanConfig) -> Result<()> {
     )?;
     d.set("/proc/sys/net/ipv4/ip_forward", "1")?;
     d.set("/proc/sys/net/ipv6/conf/all/forwarding", "1")?;
+    tune(d);
     Ok(())
 }
 
@@ -160,6 +191,7 @@ pub fn wan(d: &dyn Device, [v4, v6]: &[Settings; 2]) -> Result<Option<Ipv6Addr>>
         )?;
         route(d, "-4", v4.gateway4.map(|ip| ip.to_string()))?;
     }
+    let mut lan = None;
     if let Some((addr, _)) = v6.ipv6 {
         d.run(
             "ip",
@@ -173,7 +205,8 @@ pub fn wan(d: &dyn Device, [v4, v6]: &[Settings; 2]) -> Result<Option<Ipv6Addr>>
             ],
         )?;
         route(d, "-6", v6.gateway6.map(|(ip, _)| ip.to_string()))?;
-        if let Some(lan) = delegated(addr) {
+        lan = delegated(addr);
+        if let Some(lan) = lan {
             d.run(
                 "ip",
                 &[
@@ -185,10 +218,10 @@ pub fn wan(d: &dyn Device, [v4, v6]: &[Settings; 2]) -> Result<Option<Ipv6Addr>>
                     "br-lan",
                 ],
             )?;
-            return Ok(Some(lan));
         }
     }
-    Ok(None)
+    tune(d);
+    Ok(lan)
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -379,6 +412,62 @@ pub fn probe(d: &dyn Device, c: Counters, settings: &[Settings; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tune_applies_sysctls_and_interface_specific_queues() {
+        let d = crate::mock::Fake::default();
+        for iface in ["rmnet_data0", "br-lan"] {
+            d.put(&format!("/sys/class/net/{iface}"), "");
+            for q in ["rx-1", "tx-0", "rx-0"] {
+                d.put(&format!("/sys/class/net/{iface}/queues/{q}/rps_cpus"), "0");
+            }
+        }
+        for _ in 0..2 {
+            tune(&d);
+            assert_eq!(
+                d.take(),
+                [
+                    "rmem_max=4194304",
+                    "wmem_max=4194304",
+                    "tcp_fastopen=3",
+                    "default_qdisc=fq_codel",
+                    "tc qdisc replace dev rmnet_data0 root fq_codel",
+                    "rps_cpus=b",
+                    "rps_cpus=b",
+                    "rps_cpus=e",
+                    "rps_cpus=e",
+                ]
+            );
+        }
+        for (iface, mask) in [("rmnet_data0", "b\n"), ("br-lan", "e\n")] {
+            for q in ["rx-0", "rx-1"] {
+                let path = format!("/sys/class/net/{iface}/queues/{q}/rps_cpus");
+                assert_eq!(d.read(&path).as_deref(), Some(mask));
+            }
+        }
+    }
+
+    #[test]
+    fn tune_skips_missing_interfaces_and_continues_after_failures() {
+        let d = crate::mock::Fake::default();
+        d.fail_next_write("/proc/sys/net/core/rmem_max", 2);
+        tune(&d);
+        assert_eq!(d.take().len(), 4);
+        assert_eq!(d.number("/proc/sys/net/core/wmem_max"), Some(4194304));
+        assert_eq!(d.number("/proc/sys/net/ipv4/tcp_fastopen"), Some(3));
+        assert_eq!(
+            d.read("/proc/sys/net/core/default_qdisc").as_deref(),
+            Some("fq_codel\n")
+        );
+
+        d.put("/sys/class/net/rmnet_data0", "");
+        d.put("fail:tc", "");
+        let path = "/sys/class/net/rmnet_data0/queues/rx-0/rps_cpus";
+        d.put(path, "0");
+        tune(&d);
+        assert_eq!(d.read(path).as_deref(), Some("b\n"));
+    }
+
     #[test]
     fn bridge_brings_up_loopback_before_lan_even_without_ipv6() {
         let d = crate::mock::Fake::default();
@@ -639,12 +728,16 @@ mod tests {
             ipv6: Some(("240e:1::abba".parse().unwrap(), 64)),
             ..Default::default()
         };
-        wan(&d, &[v4, v6]).unwrap();
+        assert_eq!(
+            wan(&d, &[v4, v6]).unwrap(),
+            Some("240e:1::1".parse().unwrap())
+        );
         let log = d.take().join("\n");
         for text in [
             "default via 10.0.0.1",
             "240e:1::abba/128 dev rmnet_data0",
             "240e:1::1/64 dev br-lan",
+            "default_qdisc=fq_codel",
         ] {
             assert!(log.contains(text))
         }

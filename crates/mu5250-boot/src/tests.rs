@@ -275,6 +275,27 @@ fn proc_tcp_parses_local_listening_port_only() {
 }
 
 #[test]
+fn ports_combines_available_tcp_tables() {
+    let (_dir, p) = fixture();
+    assert!(watchdog::ports(&p).is_empty());
+
+    put(
+        p.path("/proc/net/tcp6"),
+        " 0: 00000000000000000000000000000000:01BB 00000000:0000 0A",
+    );
+    assert_eq!(watchdog::ports(&p), [443].into());
+
+    put(
+        p.path("/proc/net/tcp"),
+        " sl local_address rem_address st\n\
+         0: 00000000:0016 00000000:0000 0A\n\
+         1: 0100007F:0050 0100007F:01BB 01\n\
+         2: 0100007F:0016 00000000:0000 0A\n",
+    );
+    assert_eq!(watchdog::ports(&p), [22, 443].into());
+}
+
+#[test]
 fn installer_and_shell_dispatch_preserve_stock() {
     let (_dir, p) = fixture();
     let rc = p.path("/etc/rc.common");

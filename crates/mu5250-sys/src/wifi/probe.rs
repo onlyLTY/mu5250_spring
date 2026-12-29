@@ -52,24 +52,32 @@ impl HostnameResolver {
                 self.cache.remove(&client.mac);
                 continue;
             };
-            if let Some(entry) = self.cache.get(&client.mac) {
-                if entry.ip == ip && now() < entry.expires {
+            let previous = match self.cache.get(&client.mac) {
+                Some(entry) if entry.ip != ip => {
+                    self.cache.remove(&client.mac);
+                    None
+                }
+                Some(entry) if now() < entry.expires => {
                     client.hostname.clone_from(&entry.name);
                     continue;
                 }
-                self.cache.remove(&client.mac);
-            }
+                Some(entry) => entry.name.clone(),
+                None => None,
+            };
             if remaining == 0 {
+                client.hostname = previous;
                 continue;
             }
             remaining -= 1;
-            client.hostname = (self.probe)(ip);
-            let ttl = if client.hostname.is_some() { 300 } else { 60 };
+            // 休眠设备可能暂时不响应，沿用同一 MAC 和 IP 上次解析的名称。
+            let name = (self.probe)(ip).or(previous);
+            let ttl = if name.is_some() { 300 } else { 15 };
+            client.hostname.clone_from(&name);
             self.cache.insert(
                 client.mac.clone(),
                 Entry {
                     ip,
-                    name: client.hostname.clone(),
+                    name,
                     expires: now() + Duration::from_secs(ttl),
                 },
             );
@@ -438,8 +446,8 @@ mod tests {
     }
 
     #[test]
-    fn cache_expires_at_five_minutes_or_one_minute_after_a_miss() {
-        for (name, ttl) in [(Some("book"), 300), (None, 60)] {
+    fn cache_expires_at_five_minutes_or_fifteen_seconds_after_a_miss() {
+        for (name, ttl) in [(Some("book"), 300), (None, 15)] {
             let calls = Arc::new(AtomicUsize::new(0));
             let counter = calls.clone();
             let mut resolver = HostnameResolver::with_probe(move |ip| {
@@ -455,6 +463,64 @@ mod tests {
                 assert_eq!(calls.load(Ordering::Relaxed), expected);
             }
         }
+    }
+
+    #[test]
+    fn failed_refresh_keeps_the_name_for_five_minutes_until_a_rename() {
+        let mut replies = [Some("iPhone"), None, Some("renamed")].into_iter();
+        let mut resolver =
+            HostnameResolver::with_probe(move |_| replies.next().unwrap().map(str::to_owned));
+        let start = Instant::now();
+        for (elapsed, name, expires) in [
+            (0, "iPhone", 300),
+            (300, "iPhone", 600),
+            (599, "iPhone", 600),
+            (600, "renamed", 900),
+        ] {
+            let mut clients = [client(1)];
+            resolver.resolve_with_clock(&mut clients, || start + Duration::from_secs(elapsed));
+            assert_eq!(clients[0].hostname.as_deref(), Some(name));
+            assert_eq!(
+                resolver.cache[&clients[0].mac].expires,
+                start + Duration::from_secs(expires)
+            );
+        }
+    }
+
+    #[test]
+    fn expired_name_survives_probe_limit_and_refreshes_next_round() {
+        let mut attempts = 0;
+        let mut resolver = HostnameResolver::with_probe(move |_| {
+            attempts += 1;
+            Some(format!("host-{attempts}"))
+        });
+        let start = Instant::now();
+        resolver.resolve_with_clock(&mut [client(0)], || start);
+        let expired = start + Duration::from_secs(300);
+        let mut clients: Vec<_> = (1..=MAX_PROBES as u8).map(client).collect();
+        clients.push(client(0));
+        resolver.resolve_with_clock(&mut clients, || expired);
+        assert_eq!(clients[MAX_PROBES].hostname.as_deref(), Some("host-1"));
+        assert_eq!(resolver.cache[&clients[MAX_PROBES].mac].expires, expired);
+
+        let mut clients = [client(0)];
+        resolver.resolve_with_clock(&mut clients, || expired);
+        assert_eq!(
+            clients[0].hostname,
+            Some(format!("host-{}", MAX_PROBES + 2))
+        );
+    }
+
+    #[test]
+    fn failed_probe_after_ip_change_does_not_reuse_the_old_name() {
+        let mut resolver = HostnameResolver::with_probe(|ip| (ip == LOCAL).then(|| "iPad".into()));
+        let mut clients = [client(1)];
+        resolver.resolve(&mut clients);
+        assert_eq!(clients[0].hostname.as_deref(), Some("iPad"));
+        clients[0].ipv4 = Some(Ipv4Addr::new(127, 0, 0, 2));
+        clients[0].hostname = None;
+        resolver.resolve(&mut clients);
+        assert!(clients[0].hostname.is_none());
     }
 
     #[test]
@@ -475,6 +541,7 @@ mod tests {
         resolver.resolve(&mut clients);
         assert_eq!(clients[0].hostname.as_deref(), Some("DHCP"));
         assert!(resolver.cache.is_empty());
+        resolver.resolve(&mut [client(1)]);
         clients[0].hostname = None;
         clients[0].ipv4 = None;
         resolver.resolve(&mut clients);
@@ -484,7 +551,7 @@ mod tests {
         assert!(resolver.cache.is_empty());
         let mut clients = [client(1)];
         resolver.resolve(&mut clients);
-        assert_eq!(clients[0].hostname.as_deref(), Some("127.0.0.1-4"));
+        assert_eq!(clients[0].hostname.as_deref(), Some("127.0.0.1-5"));
     }
 
     #[test]

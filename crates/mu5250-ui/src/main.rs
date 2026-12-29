@@ -32,6 +32,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 slint::include_modules!();
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -201,7 +205,9 @@ impl Screen {
 
     #[cfg(any(test, target_os = "linux"))]
     fn set_suppress_click(&self, suppress: bool) {
-        self.ui.global::<GestureGuard>().set_suppress_click(suppress);
+        self.ui
+            .global::<GestureGuard>()
+            .set_suppress_click(suppress);
     }
 
     /// Dispatches pointer events with dual-layer anti-misclick protection (8px Euclidean tap slop +

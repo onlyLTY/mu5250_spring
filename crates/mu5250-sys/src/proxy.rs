@@ -90,7 +90,7 @@ pub fn start(d: &dyn Device, s: &mut Services, c: &ProxyConfig) -> Result<()> {
                 "proxy",
                 MIHOMO,
                 &["-d", DIR, "-f", &path, "-ext-ctl", "127.0.0.1:9090"],
-                &[],
+                &[("GOMEMLIMIT", "96MiB"), ("GOGC", "50")],
             )
         }
         ProxyEngine::SingBox => s.start(d, "proxy", SING, &["run", "-D", DIR, "-c", &path], &[]),
@@ -1033,23 +1033,16 @@ mod tests {
         assert_eq!(cfg["sniffer"]["override-destination"], true);
         assert_eq!(cfg["sniffer"]["sniff"]["TLS"]["ports"], json!([443, 8443]));
         assert!(services.running("proxy"));
-        assert_eq!(
-            d.inner.take(),
-            [format!(
-                "spawn {MIHOMO} [\"-d\", \"{DIR}\", \"-f\", \"{path}\", \"-ext-ctl\", \"127.0.0.1:9090\"] []"
-            )]
-        );
+        let expected = [format!(
+            r#"spawn {MIHOMO} ["-d", "{DIR}", "-f", "{path}", "-ext-ctl", "127.0.0.1:9090"] [("GOMEMLIMIT", "96MiB"), ("GOGC", "50")]"#
+        )];
+        assert_eq!(d.inner.take(), expected);
 
         start(&d, &mut services, &c).unwrap();
         assert_eq!(d.saves.load(Ordering::SeqCst), 1);
         assert_eq!(d.read(&path).unwrap(), saved);
         assert!(services.running("proxy"));
-        assert_eq!(
-            d.inner.take(),
-            [format!(
-                "spawn {MIHOMO} [\"-d\", \"{DIR}\", \"-f\", \"{path}\", \"-ext-ctl\", \"127.0.0.1:9090\"] []"
-            )]
-        );
+        assert_eq!(d.inner.take(), expected);
     }
 
     #[test]

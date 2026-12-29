@@ -16,6 +16,7 @@ const CONF: &str = "/tmp/mu5250/hostapd.conf";
 const CONTROL: &str = "/tmp/mu5250/hostapd";
 const DENY: &str = "/tmp/mu5250/hostapd.deny";
 const WLAN0: &str = "/sys/class/net/wlan0";
+const QDF_LOG: &str = "/sys/module/wlan/parameters/qdf_log_dump_at_kernel_enable";
 const WLAN_MODULES: [&str; 3] = [
     "/lib/modules/5.15-perf/extra/wlan.ko",
     "/lib/modules/5.15.194-perf/extra/wlan.ko",
@@ -333,6 +334,37 @@ fn load_driver(d: &dyn Device, cc: &str) -> Result<bool> {
     Ok(true)
 }
 
+fn disable_kernel_log(d: &dyn Device) {
+    if d.exists(QDF_LOG) {
+        let _ = d.set(QDF_LOG, "N");
+    }
+}
+
+pub fn tune_runtime(d: &dyn Device, iface: &str) {
+    disable_kernel_log(d);
+    crate::net::tune_queues(d, iface, "e", true);
+
+    // PCIe MSI 中断号随驱动加载动态分配。
+    let Some(interrupts) = d.read("/proc/interrupts") else {
+        return;
+    };
+    for line in interrupts.lines() {
+        let Some((irq, fields)) = line.split_once(':') else {
+            continue;
+        };
+        let irq = irq.trim();
+        if irq.is_empty() || !irq.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let cpu = match fields.split_ascii_whitespace().next_back() {
+            Some("pci0_wlan_grp_dp_0" | "pci0_wlan_ce_2") => "1",
+            Some("pci0_wlan_ce_7" | "pci0_wlan_ce_3") => "3",
+            _ => continue,
+        };
+        let _ = d.set(&format!("/proc/irq/{irq}/smp_affinity_list"), cpu);
+    }
+}
+
 fn set_country(d: &dyn Device, cc: &str, set_by_module: bool) {
     let run = |cmd: &str, args: &[&str]| {
         if let Err(e) = d.run(cmd, args) {
@@ -443,6 +475,7 @@ pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
     let conf = hostapd(cfg, cc)?;
     prepare(d, s)?;
     let set_by_module = load_driver(d, cc)?;
+    disable_kernel_log(d);
     d.mkdir(CONTROL)?;
     d.save(CONF, conf.as_bytes())?;
     let iface = interface(cfg.band);
@@ -636,6 +669,7 @@ impl AccessPoint {
                 .or_else(|_| d.run("iw", &["dev", iface, "set", "txpower", "limit", "3000"]))
                 .is_ok();
             d.offloads();
+            tune_runtime(d, iface);
         }
         let stations = state
             .and_then(|_| cli("all_sta").ok())
@@ -665,6 +699,72 @@ impl AccessPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_tunes_rx_queues_and_matches_msi_names_exactly() {
+        let d = crate::mock::Fake::default();
+        d.put(QDF_LOG, "Y");
+        d.put("/sys/class/net/wlan2", "");
+        for q in ["rx-4", "rx-2", "tx-0", "rx-0", "rx-3", "rx-1"] {
+            d.put(&format!("/sys/class/net/wlan2/queues/{q}/rps_cpus"), "0");
+        }
+        d.put(
+            "/proc/interrupts",
+            "          CPU0 CPU1 CPU2 CPU3
+              124: 0 1 0 0 PCI-MSI 0 Edge pci0_wlan_grp_dp_0
+               87: 0 0 0 3 PCI-MSI 1 Edge pci0_wlan_ce_7
+              256: 0 5 0 0 PCI-MSI 2 Edge pci0_wlan_ce_2
+              301: 0 0 0 8 PCI-MSI 3 Edge pci0_wlan_ce_3
+              302: 0 0 0 0 PCI-MSI 4 Edge pci0_wlan_ce_20
+              303: 0 0 0 0 pci0_wlan_ce_3 other
+              IPI0: 0 0 0 0 pci0_wlan_ce_2
+                 : 0 0 0 0 pci0_wlan_ce_7",
+        );
+        for _ in 0..2 {
+            tune_runtime(&d, "wlan2");
+            assert_eq!(
+                d.take(),
+                [
+                    "qdf_log_dump_at_kernel_enable=N",
+                    "tc qdisc replace dev wlan2 root fq_codel",
+                    "rps_cpus=e",
+                    "rps_cpus=e",
+                    "rps_cpus=e",
+                    "rps_cpus=e",
+                    "rps_cpus=e",
+                    "smp_affinity_list=1",
+                    "smp_affinity_list=3",
+                    "smp_affinity_list=1",
+                    "smp_affinity_list=3",
+                ]
+            );
+        }
+        for q in 0..5 {
+            let path = format!("/sys/class/net/wlan2/queues/rx-{q}/rps_cpus");
+            assert_eq!(d.read(&path).as_deref(), Some("e\n"));
+        }
+        for (irq, cpu) in [(124, 1), (87, 3), (256, 1), (301, 3)] {
+            assert_eq!(
+                d.number(&format!("/proc/irq/{irq}/smp_affinity_list")),
+                Some(cpu)
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_skips_missing_nodes_and_continues_after_irq_write_failure() {
+        let d = crate::mock::Fake::default();
+        tune_runtime(&d, "wlan0");
+        assert!(d.take().is_empty());
+        d.put(
+            "/proc/interrupts",
+            "8: 0 pci0_wlan_ce_2\n9: 1 pci0_wlan_ce_7",
+        );
+        d.fail_next_write("/proc/irq/8/smp_affinity_list", 2);
+        tune_runtime(&d, "wlan0");
+        assert_eq!(d.number("/proc/irq/9/smp_affinity_list"), Some(3));
+    }
+
     #[test]
     fn stock_wifi_prefers_live_wlan2_data_and_only_queries_iw() {
         let d = crate::mock::Fake::default();
@@ -776,6 +876,7 @@ mod tests {
             d.put(ko, "");
         }
         d.put("create:insmod", WLAN0);
+        d.put(QDF_LOG, "Y");
         let cfg = WifiConfig {
             passphrase: Some("wifi-test".into()),
             ..Default::default()
@@ -787,6 +888,7 @@ mod tests {
             log[1],
             format!("insmod {} country_code=JP", WLAN_MODULES[0])
         );
+        assert_eq!(log[2], "qdf_log_dump_at_kernel_enable=N");
         assert!(!log.iter().any(|cmd| cmd.starts_with("delay ")));
         assert!(log[2..]
             .iter()
@@ -990,6 +1092,7 @@ mod tests {
         let mut ap = AccessPoint::default();
         d.put(INI, "TSOEnable=1\nEND\n");
         d.put(WLAN0, "");
+        d.put("/sys/class/net/wlan2", "");
         d.put("iw reg get", "phy#0\ncountry CN:");
         d.put("/usr/sbin/hostapd", "");
         let cfg = WifiConfig {
@@ -1003,12 +1106,17 @@ mod tests {
         let before = d.take().join("\n");
         assert!(before.contains("mount --bind") && before.contains("spawn /usr/sbin/hostapd"));
         assert!(!before.contains("txpower"));
+        assert!(!before.contains("tc qdisc"));
         d.put(
             "hostapd_cli -p /tmp/mu5250/hostapd -i wlan2 status",
             "state=ENABLED\n",
         );
         assert!(ap.status(&d, &cfg).enabled);
-        assert!(d.take().join("\n").contains("set txpower fixed 3000"));
+        let after = d.take().join("\n");
+        assert!(after.contains("set txpower fixed 3000"));
+        assert!(after.contains("tc qdisc replace dev wlan2 root fq_codel"));
+        assert!(ap.status(&d, &cfg).enabled);
+        assert!(!d.take().join("\n").contains("tc qdisc"));
         s.shutdown(&d);
         assert_eq!(d.take(), [format!("umount {INI}")]);
     }

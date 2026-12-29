@@ -176,7 +176,7 @@ impl Wms {
         let mut tag = vec![(id >> 31) as u8];
         tag.extend((id & 0x7fff_ffff).to_le_bytes());
         tag.push(0x00); // MT_READ
-        self.request(0x0025, TlvBuilder::new().put(0x01, tag).put(0x10, [0x01]))
+        self.request(0x0023, TlvBuilder::new().put(0x01, tag).put(0x10, [0x01]))
             .await?;
         Ok(())
     }
@@ -269,7 +269,7 @@ mod tests {
         let (wms, mut io) = crate::mock::Mock::pair::<5>();
         for (id, storage) in [(0x1234_5678, 0), (0x9234_5678, 1)] {
             let (result, req) =
-                tokio::join!(wms.mark_read(id), io.reply(0x0025, TlvBuilder::new()));
+                tokio::join!(wms.mark_read(id), io.reply(0x0023, TlvBuilder::new()));
             result.unwrap();
             assert_eq!(
                 req.tlvs.require(0x01).unwrap(),

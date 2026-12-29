@@ -86,7 +86,7 @@ pub(crate) async fn inbox(io: &mut Mock) {
 
 pub(crate) async fn modify(io: &mut Mock, storage: u8, index: u8, rejected: bool) {
     let req = io.next().await;
-    assert_eq!(req.msg_id, 0x25);
+    assert_eq!(req.msg_id, 0x23);
     assert_eq!(req.tlvs.require(1).unwrap(), [storage, index, 0, 0, 0, 0]);
     if rejected {
         io.emit(

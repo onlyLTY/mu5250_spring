@@ -8,6 +8,10 @@ use tokio::{
     signal::unix::{signal, SignalKind},
 };
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 struct SocketFile(PathBuf);
 impl Drop for SocketFile {
     fn drop(&mut self) {

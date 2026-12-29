@@ -10,6 +10,9 @@ mu5250-proto.workspace = true
 qrcode = { version = "0.14", default-features = false }
 slint.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { workspace = true }
+
 [build-dependencies]
 slint-build.workspace = true
 

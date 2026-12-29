@@ -1,6 +1,10 @@
 use anyhow::{bail, Result};
 use mu5250_boot::{decide::decide, launch::launch, BootPaths};
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     const HELP: &str = "mu5250-boot decide-boot [--dry-run] | launch";
     let paths = BootPaths::default();

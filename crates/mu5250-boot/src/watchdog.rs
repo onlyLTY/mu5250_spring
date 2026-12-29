@@ -9,7 +9,7 @@ use mu5250_proto::config::BootMode;
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, TcpStream},
     process::Command,
     time::{Duration, Instant},
@@ -17,24 +17,38 @@ use std::{
 
 pub const POLL: Duration = Duration::from_secs(2);
 
+fn listening_port(line: &str) -> Option<u16> {
+    let mut fields = line.split_whitespace();
+    let local = fields.nth(1)?;
+    if !fields.nth(1)?.eq_ignore_ascii_case("0A") {
+        return None;
+    }
+    let (_, port) = local.rsplit_once(':')?;
+    if port.len() != 4 {
+        return None;
+    }
+    u16::from_str_radix(port, 16).ok()
+}
+
 pub fn listening_ports(table: &str) -> impl Iterator<Item = u16> + '_ {
-    table.lines().filter_map(|line| {
-        let mut fields = line.split_whitespace();
-        let local = fields.nth(1)?;
-        if !fields.nth(1)?.eq_ignore_ascii_case("0A") {
-            return None;
-        }
-        let (_, port) = local.rsplit_once(':')?;
-        (port.len() == 4)
-            .then(|| u16::from_str_radix(port, 16).ok())
-            .flatten()
-    })
+    table.lines().filter_map(listening_port)
 }
 
 pub fn ports(p: &BootPaths) -> BTreeSet<u16> {
     let mut result = BTreeSet::new();
-    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        result.extend(listening_ports(&text(p.path(file))));
+    let mut line = String::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(file) = File::open(p.path(path)) else {
+            continue;
+        };
+        let mut reader = BufReader::new(file);
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => result.extend(listening_port(&line)),
+            }
+        }
     }
     result
 }
