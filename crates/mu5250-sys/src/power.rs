@@ -391,6 +391,11 @@ pub fn reset_charging_for_shutdown() -> Result<()> {
 const DDR: &str = "/sys/devices/system/cpu/bus_dcvs/DDR";
 const DDR_TYPE: &str = "/proc/device-tree/memory/ddr_device_type";
 const THERMAL: &str = "/sys/class/thermal";
+const ZRAM_DEV: &str = "/dev/zram0";
+const ZRAM_DISKSIZE: &str = "/sys/block/zram0/disksize";
+const ZRAM_COMP: &str = "/sys/block/zram0/comp_algorithm";
+const VM_PAGE_CLUSTER: &str = "/proc/sys/vm/page-cluster";
+const VM_SWAPPINESS: &str = "/proc/sys/vm/swappiness";
 
 #[derive(Default)]
 pub struct Tuning {
@@ -428,6 +433,7 @@ impl Tuning {
         }
         self.prepare_ddr(d);
         self.prepare_thermal(d);
+        self.prepare_zram(d);
     }
 
     fn prepare_ddr(&mut self, d: &dyn Device) {
@@ -480,6 +486,28 @@ impl Tuning {
                     self.change(d, &path, &target.to_string());
                 }
             }
+        }
+    }
+
+    fn prepare_zram(&mut self, d: &dyn Device) {
+        if !d.exists(ZRAM_DISKSIZE) {
+            return;
+        }
+        self.change(d, VM_PAGE_CLUSTER, "0");
+        self.change(d, VM_SWAPPINESS, "20");
+        if d.read("/proc/swaps").unwrap_or_default().contains(ZRAM_DEV) {
+            return;
+        }
+        if d.number(ZRAM_DISKSIZE).unwrap_or(0) == 0 {
+            if d.read(ZRAM_COMP).is_some_and(|s| s.contains("lzo-rle")) {
+                let _ = d.set(ZRAM_COMP, "lzo-rle");
+            }
+            if d.set(ZRAM_DISKSIZE, "268435456").is_err() {
+                return;
+            }
+        }
+        if d.run("mkswap", &[ZRAM_DEV]).is_ok() {
+            let _ = d.run("swapon", &["-p", "100", ZRAM_DEV]);
         }
     }
 
@@ -981,6 +1009,75 @@ mod tests {
         assert_eq!(d.take().len(), 6);
         t.restore(&d);
         assert_eq!(*d.files.lock().unwrap(), original);
+    }
+
+    #[test]
+    fn prepare_zram_initializes_once_and_restores_vm_knobs() {
+        let d = Fake::default();
+        d.put(ZRAM_DISKSIZE, "0\n");
+        d.put(ZRAM_COMP, "lzo [lzo-rle] lz4 zstd\n");
+        d.put("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        d.put(VM_PAGE_CLUSTER, "3\n");
+        d.put(VM_SWAPPINESS, "60\n");
+
+        let mut t = Tuning::default();
+        t.prepare(&d);
+        assert_eq!(d.read(VM_PAGE_CLUSTER).as_deref(), Some("0\n"));
+        assert_eq!(d.read(VM_SWAPPINESS).as_deref(), Some("20\n"));
+        assert_eq!(d.read(ZRAM_COMP).as_deref(), Some("lzo-rle\n"));
+        assert_eq!(d.read(ZRAM_DISKSIZE).as_deref(), Some("268435456\n"));
+        assert_eq!(
+            d.take(),
+            [
+                "wake_unlock=dummy_vote_for_reboot",
+                "page-cluster=0",
+                "swappiness=20",
+                "comp_algorithm=lzo-rle",
+                "disksize=268435456",
+                "mkswap /dev/zram0",
+                "swapon -p 100 /dev/zram0",
+            ]
+        );
+
+        t.restore(&d);
+        assert_eq!(d.read(VM_PAGE_CLUSTER).as_deref(), Some("3\n"));
+        assert_eq!(d.read(VM_SWAPPINESS).as_deref(), Some("60\n"));
+    }
+
+    #[test]
+    fn prepare_zram_skips_when_already_active_or_absent() {
+        let d = Fake::default();
+        d.put(ZRAM_DISKSIZE, "268435456\n");
+        d.put(ZRAM_COMP, "lzo [lzo-rle] lz4 zstd\n");
+        d.put(
+            "/proc/swaps",
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0 partition 262140 0 100\n",
+        );
+        d.put(VM_PAGE_CLUSTER, "3\n");
+        d.put(VM_SWAPPINESS, "60\n");
+
+        let mut t = Tuning::default();
+        t.prepare(&d);
+        assert_eq!(
+            d.take(),
+            [
+                "wake_unlock=dummy_vote_for_reboot",
+                "page-cluster=0",
+                "swappiness=20",
+            ]
+        );
+        t.restore(&d);
+        assert_eq!(d.read(VM_PAGE_CLUSTER).as_deref(), Some("3\n"));
+        assert_eq!(d.read(VM_SWAPPINESS).as_deref(), Some("60\n"));
+
+        let missing = Fake::default();
+        missing.put(VM_PAGE_CLUSTER, "3\n");
+        missing.put(VM_SWAPPINESS, "60\n");
+        let mut t = Tuning::default();
+        t.prepare(&missing);
+        assert_eq!(missing.take(), ["wake_unlock=dummy_vote_for_reboot"]);
+        assert_eq!(missing.read(VM_PAGE_CLUSTER).as_deref(), Some("3\n"));
+        assert_eq!(missing.read(VM_SWAPPINESS).as_deref(), Some("60\n"));
     }
 }
 

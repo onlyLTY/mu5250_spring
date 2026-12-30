@@ -309,9 +309,10 @@ mod linux {
     }
 }
 
-pub const RAM_TARGETS: [&str; 4] = [
+pub const RAM_TARGETS: [&str; 5] = [
     "/etc/misc/wifi/WCNSS_qcom_cfg.ini",
     "/etc/data/ipa/IPACM_cfg.xml",
+    lan::IPACM_LOG,
     lan::ZWRT_REDIRECT,
     lan::ZWRT_ROUTER,
 ];

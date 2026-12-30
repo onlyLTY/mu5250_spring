@@ -463,6 +463,20 @@ pub fn unblock_client(d: &dyn Device, cfg: &WifiConfig, mac: &str) -> Result<()>
     set_denied(d, cfg, mac, false)
 }
 
+// ipacm 只为自身有 IPv4 地址的物理 AP 口下发上行 NAT 规则，沿用原厂链路本地地址。
+pub(crate) fn ensure_ipa_ipv4(d: &dyn Device, iface: &str) {
+    let cidr = match iface {
+        "wlan0" => "169.254.30.1/24",
+        "wlan1" => "169.254.31.1/24",
+        "wlan2" => "169.254.32.1/24",
+        "wlan3" => "169.254.33.1/24",
+        _ => return,
+    };
+    if d.exists(&format!("/sys/class/net/{iface}")) {
+        let _ = d.run("ip", &["addr", "replace", cidr, "dev", iface]);
+    }
+}
+
 pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
     write_deny_file(d, &cfg.blacklist)?;
     if !cfg.enabled {
@@ -501,6 +515,7 @@ pub fn start(d: &dyn Device, s: &mut Services, cfg: &WifiConfig) -> Result<()> {
     if !created && !is_ap(d, iface) {
         d.run("iw", &["dev", iface, "set", "type", "__ap"])?;
     }
+    ensure_ipa_ipv4(d, iface);
     d.remove(&format!("{CONTROL}/{iface}"));
     let exe = if d.exists("/usr/sbin/hostapd") {
         "/usr/sbin/hostapd"
@@ -935,6 +950,38 @@ mod tests {
             ..Default::default()
         };
         (d, cfg)
+    }
+
+    #[test]
+    fn start_sets_ipa_ipv4_after_ap_mode_before_hostapd() {
+        for (band, channel, iface, cidr) in [
+            (WifiBand::Ghz5, 149, "wlan2", "169.254.32.1/24"),
+            (WifiBand::Ghz2_4, 11, "wlan0", "169.254.30.1/24"),
+        ] {
+            let (d, mut cfg) = existing_wlan2();
+            cfg.band = band;
+            cfg.channel = channel;
+            cfg.bandwidth = WifiBandwidth::Eht20;
+            d.put(&format!("iw dev {iface} info"), "type managed\n");
+            let ap = format!("iw dev {iface} set type __ap");
+            let addr = format!("ip addr replace {cidr} dev {iface}");
+            let mut s = Services::default();
+            start(&d, &mut s, &cfg).unwrap();
+            let log = d.take();
+            let mode = log.iter().position(|cmd| cmd == &ap).unwrap();
+            let address = log.iter().position(|cmd| cmd == &addr).unwrap();
+            assert!(mode < address);
+            assert!(log.last().unwrap().starts_with("spawn hostapd "));
+        }
+    }
+
+    #[test]
+    fn rejected_ipa_ipv4_does_not_block_hostapd() {
+        let (d, cfg) = existing_wlan2();
+        d.put("fail:ip addr replace 169.254.32.1/24 dev wlan2", "");
+        let mut s = Services::default();
+        start(&d, &mut s, &cfg).unwrap();
+        assert!(s.running("hostapd"));
     }
 
     #[test]

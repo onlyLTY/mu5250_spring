@@ -1641,9 +1641,11 @@ mod boot_tests {
     impl Device for TestDevice {
         fn read(&self, path: &str) -> Option<String> {
             match path {
-                "/proc/self/mountinfo" => {
-                    Some("76 1 0:9 /src /etc/data/ipa/IPACM_cfg.xml rw - tmpfs tmpfs rw".into())
-                }
+                "/proc/self/mountinfo" => Some(
+                    "76 1 0:9 /src /etc/data/ipa/IPACM_cfg.xml rw - tmpfs tmpfs rw\n\
+                     77 1 0:9 /src /data/data_ipa/log_file.txt rw - tmpfs tmpfs rw"
+                        .into(),
+                ),
                 "/data/mu5250_spring/lib/libmu5250_ipacm_shim.so" if self.shim => {
                     Some(String::new())
                 }

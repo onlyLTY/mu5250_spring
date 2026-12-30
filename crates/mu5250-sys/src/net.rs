@@ -81,6 +81,16 @@ pub fn tune(d: &dyn Device) {
         "30",
     );
 
+    if d.exists("/sys/class/net/rmnet_ipa0")
+        && d.run("tc", &["qdisc", "show", "dev", "rmnet_ipa0"])
+            .is_ok_and(|out| out.contains("pfifo_fast"))
+    {
+        let _ = d.run(
+            "tc",
+            &["qdisc", "replace", "dev", "rmnet_ipa0", "root", "mq"],
+        );
+    }
+
     // rmnet 收包避开处理 IPA IRQ 32 的 CPU 2。
     tune_queues(d, "rmnet_data0", "b", true);
     tune_queues(d, "br-lan", "e", false);
@@ -518,6 +528,39 @@ mod tests {
         d.put(path, "0");
         tune(&d);
         assert_eq!(d.read(path).as_deref(), Some("b\n"));
+    }
+
+    #[test]
+    fn tune_upgrades_rmnet_ipa0_qdisc_only_when_pfifo_fast() {
+        let d = crate::mock::Fake::default();
+        tune(&d);
+        let log = d.take();
+        assert!(!log.iter().any(|cmd| cmd.contains("rmnet_ipa0")));
+
+        d.put("/sys/class/net/rmnet_ipa0", "");
+        d.put(
+            "tc qdisc show dev rmnet_ipa0",
+            "qdisc mq 0: root\nqdisc pfifo_fast 0: parent :1 bands 3\n",
+        );
+        tune(&d);
+        assert_eq!(
+            &d.take()[SYSCTLS.len()..],
+            [
+                "tc qdisc show dev rmnet_ipa0",
+                "tc qdisc replace dev rmnet_ipa0 root mq",
+            ]
+        );
+
+        d.put(
+            "tc qdisc show dev rmnet_ipa0",
+            "qdisc mq 0: root\nqdisc fq_codel 0: parent :1 limit 10240p\n",
+        );
+        tune(&d);
+        assert_eq!(&d.take()[SYSCTLS.len()..], ["tc qdisc show dev rmnet_ipa0"]);
+
+        d.put("fail:tc qdisc show dev rmnet_ipa0", "");
+        tune(&d);
+        assert_eq!(&d.take()[SYSCTLS.len()..], ["tc qdisc show dev rmnet_ipa0"]);
     }
 
     #[test]

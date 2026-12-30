@@ -9,6 +9,8 @@ const RESOLV_DIR: &str = "/tmp/resolv.conf.d";
 const RESOLV_AUTO: &str = "/tmp/resolv.conf.d/resolv.conf.auto";
 pub(super) const ZWRT_REDIRECT: &str = "/etc/config/zwrt_redirect";
 pub(super) const ZWRT_ROUTER: &str = "/etc/config/zwrt_router";
+pub(super) const IPACM_LOG: &str = "/data/data_ipa/log_file.txt";
+const RAM_IPACM_LOG: &str = "/tmp/mu5250/ipacm.log";
 const XML: &str = "/tmp/mu5250/IPACM_cfg.xml";
 const SHIM: &str = "/data/mu5250_spring/lib/libmu5250_ipacm_shim.so";
 
@@ -147,7 +149,7 @@ pub fn ipacm_xml() -> String {
 <LAN2LANStats><EnableLAN2LANStats>0</EnableLAN2LANStats></LAN2LANStats>
 <IPACMMSGFLT><IPACMMSGFLTEnable>0</IPACMMSGFLTEnable></IPACMMSGFLT>
 <IPACMMAPE><IPACMMAPEEnable>0</IPACMMAPEEnable><MAPEPhyIface>eth0</MAPEPhyIface></IPACMMAPE>
-<IPACMLog><IPACMfilevar>2097152</IPACMfilevar></IPACMLog>
+<IPACMLog><IPACMfilevar>65536</IPACMfilevar></IPACMLog>
 </IPACM></system>\n");
     text
 }
@@ -236,6 +238,12 @@ pub fn ipacm(d: &dyn Device, s: &mut Services) -> Result<()> {
         d.save(XML, ipacm_xml().as_bytes())?;
         s.bind(d, XML, "/etc/data/ipa/IPACM_cfg.xml")?;
     }
+    if !s.mounted(d, IPACM_LOG) {
+        d.remove(IPACM_LOG);
+        d.save(IPACM_LOG, &[])?;
+        d.save(RAM_IPACM_LOG, &[])?;
+        s.bind(d, RAM_IPACM_LOG, IPACM_LOG)?;
+    }
     for (name, value) in [
         ("nf_conntrack_tcp_be_liberal", "1"),
         ("nf_conntrack_acct", "1"),
@@ -245,6 +253,9 @@ pub fn ipacm(d: &dyn Device, s: &mut Services) -> Result<()> {
         if d.exists(&path) {
             d.set(&path, value)?
         }
+    }
+    for iface in ["wlan0", "wlan1", "wlan2", "wlan3"] {
+        crate::wifi::ensure_ipa_ipv4(d, iface);
     }
     s.start(d, "ipacm", "/usr/bin/ipacm", &[], &[("LD_PRELOAD", SHIM)])
 }
@@ -302,9 +313,67 @@ mod tests {
         let last = log.last().unwrap();
         assert!(last.contains(SHIM) && last.contains("/usr/bin/ipacm"));
         assert!(log.contains(&"nf_conntrack_pkt_threshold=5".to_string()));
+        assert!(log.contains(&format!("mount --bind {RAM_IPACM_LOG} {IPACM_LOG}")));
         s.shutdown(&d);
-        assert_eq!(d.take(), ["umount /etc/data/ipa/IPACM_cfg.xml"]);
+        assert_eq!(
+            d.take(),
+            [
+                "umount /data/data_ipa/log_file.txt",
+                "umount /etc/data/ipa/IPACM_cfg.xml"
+            ]
+        );
         assert!(!s.running("ipacm"));
+    }
+
+    #[test]
+    fn ipacm_sets_ipv4_on_existing_wlan_interfaces_before_spawn() {
+        let d = Fake::default();
+        d.put(SHIM, "shim");
+        for iface in ["wlan1", "wlan2", "wlan3"] {
+            d.put(&format!("/sys/class/net/{iface}"), "");
+        }
+        ipacm(&d, &mut Services::default()).unwrap();
+        let log = d.take();
+        let addresses: Vec<_> = log
+            .iter()
+            .filter(|cmd| cmd.starts_with("ip addr replace "))
+            .collect();
+        assert_eq!(
+            addresses,
+            [
+                "ip addr replace 169.254.31.1/24 dev wlan1",
+                "ip addr replace 169.254.32.1/24 dev wlan2",
+                "ip addr replace 169.254.33.1/24 dev wlan3",
+            ]
+        );
+        assert!(log.last().unwrap().starts_with("spawn /usr/bin/ipacm "));
+    }
+
+    #[test]
+    fn ipacm_binds_log_to_tmpfs_idempotently_and_unmounts_on_shutdown() {
+        let d = Fake::default();
+        d.put(SHIM, "shim");
+        d.put(IPACM_LOG, "stale flash log");
+        let mut s = Services::default();
+        assert!(crate::RAM_TARGETS.contains(&IPACM_LOG));
+
+        ipacm(&d, &mut s).unwrap();
+        assert_eq!(d.read(IPACM_LOG).as_deref(), Some(""));
+        assert_eq!(d.read(RAM_IPACM_LOG).as_deref(), Some(""));
+        let log = d.take();
+        assert!(log.contains(&format!("mount --bind {RAM_IPACM_LOG} {IPACM_LOG}")));
+
+        ipacm(&d, &mut s).unwrap();
+        assert!(!d.take().iter().any(|cmd| cmd.starts_with("mount ")));
+
+        s.shutdown(&d);
+        assert_eq!(
+            d.take(),
+            [
+                format!("umount {IPACM_LOG}"),
+                "umount /etc/data/ipa/IPACM_cfg.xml".into()
+            ]
+        );
     }
 
     #[test]
@@ -450,6 +519,7 @@ mod tests {
             "<LAN2LANStats>",
             "<IPACMMSGFLT>",
             "<IPACMMAPE>",
+            "<IPACMfilevar>65536</IPACMfilevar>",
         ] {
             assert!(xml.contains(line), "缺少 {line}")
         }
