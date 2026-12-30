@@ -4,7 +4,9 @@ use crate::{graphics, wallpaper, ClientRow, MainWindow, ProfileRow, SmsRow};
 #[cfg(any(test, target_os = "linux"))]
 use mu5250_proto::ipc::{ProxyGroupInfo, ProxyNodeItem};
 use mu5250_proto::{
-    config::{ChargePolicy, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth},
+    config::{
+        ChargePolicy, HighSpeedRailMode, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth,
+    },
     esim::{EsimProfile, ProfileState, SimSlot},
     sms::{SmsDirection, SmsMessage},
     telemetry::{
@@ -645,6 +647,37 @@ fn format_signal_compact(value: Option<i16>) -> String {
     )
 }
 
+pub fn hsr_mode_index(mode: HighSpeedRailMode) -> i32 {
+    match mode {
+        HighSpeedRailMode::Off => 0,
+        HighSpeedRailMode::Auto => 1,
+        HighSpeedRailMode::On => 2,
+    }
+}
+
+pub fn hsr_status_label(mode: HighSpeedRailMode, active: bool, detected: bool) -> &'static str {
+    match (mode, active, detected) {
+        (HighSpeedRailMode::On, true, _) => "已生效 · 低中频防掉线",
+        (HighSpeedRailMode::Auto, true, _) => "自动生效中",
+        (HighSpeedRailMode::Auto, false, true) => "自动待命 · 专网已识别",
+        (HighSpeedRailMode::Auto, false, false) => "自动待命",
+        (HighSpeedRailMode::Off, false, true) => "已识别高铁专网",
+        _ => "未开启",
+    }
+}
+
+pub fn set_high_speed_rail(
+    ui: &MainWindow,
+    mode: HighSpeedRailMode,
+    active: bool,
+    detected: bool,
+) {
+    ui.set_hsr_mode(hsr_mode_index(mode));
+    ui.set_hsr_active(active);
+    ui.set_hst_detected(detected);
+    ui.set_hsr_status_label(hsr_status_label(mode, active, detected).into());
+}
+
 pub fn telemetry(ui: &MainWindow, s: &TelemetrySnapshot) {
     telemetry_with_history_flag(ui, s, false);
 }
@@ -669,6 +702,12 @@ pub fn telemetry_with_history_flag(
     ui.set_roaming_enabled(s.modem.roaming_enabled);
     let roaming_active = s.modem.roaming == Some(true);
     ui.set_roaming_active(roaming_active);
+    set_high_speed_rail(
+        ui,
+        s.modem.high_speed_rail_mode,
+        s.modem.high_speed_rail,
+        s.modem.hst_detected,
+    );
     set_apn(ui, s.modem.apn.as_deref());
 
     let cell = s.modem.primary.as_ref();
@@ -807,11 +846,25 @@ pub fn telemetry_with_history_flag(
         Some(Rat::Lte) => "QCI",
         _ => "5QI",
     };
-    let diag_meta_line = match (has_ambr, s.modem.qos_5qi) {
-        (true, Some(v)) => format!("PCI {pci_str} · {carrier} · {qos_tag} {v}"),
-        (true, None) => format!("PCI {pci_str} · {carrier}"),
-        (false, Some(v)) => format!("PCI {pci_str} · {carrier} · {qos_tag} {v}{stack_str}"),
-        (false, None) => format!("PCI {pci_str} · {carrier}{stack_str}"),
+    let hsr_suffix = if s.modem.high_speed_rail {
+        " · 高铁生效"
+    } else if s.modem.hst_detected {
+        " · 高铁专网"
+    } else {
+        ""
+    };
+    let diag_meta_line = if !hsr_suffix.is_empty() {
+        match s.modem.qos_5qi {
+            Some(v) => format!("PCI {pci_str} · {carrier} · {qos_tag} {v}{hsr_suffix}"),
+            None => format!("PCI {pci_str} · {carrier}{hsr_suffix}"),
+        }
+    } else {
+        match (has_ambr, s.modem.qos_5qi) {
+            (true, Some(v)) => format!("PCI {pci_str} · {carrier} · {qos_tag} {v}"),
+            (true, None) => format!("PCI {pci_str} · {carrier}"),
+            (false, Some(v)) => format!("PCI {pci_str} · {carrier} · {qos_tag} {v}{stack_str}"),
+            (false, None) => format!("PCI {pci_str} · {carrier}{stack_str}"),
+        }
     };
     ui.set_diag_meta_line(diag_meta_line.into());
     ui.set_diag_qos_line(if has_ambr {
@@ -1183,13 +1236,19 @@ pub fn telemetry_with_history_flag(
     let subtitle = if !s.modem.connected {
         format!("{carrier} · 正在搜网或等待拨号")
     } else if s.modem.ipv4.is_some() && s.modem.ipv6.is_some() && rat.is_none() {
-        format!("{carrier} · 双栈硬件加速运行稳定")
+        if !hsr_suffix.is_empty() {
+            format!("{carrier}{hsr_suffix}")
+        } else {
+            format!("{carrier} · 双栈硬件加速运行稳定")
+        }
     } else if rat.is_some() {
         let mut detail = format!("{carrier} · {badge}");
         if let Some(n) = band_num {
             detail.push_str(&format!(" {prefix}{n}"));
         }
-        if has_ca {
+        if !hsr_suffix.is_empty() {
+            detail.push_str(hsr_suffix);
+        } else if has_ca {
             detail.push_str(&format!(" · {cc_count}CC"));
         } else if s.modem.ipv4.is_some() && s.modem.ipv6.is_some() {
             detail.push_str(" · 双栈稳定运行");
@@ -1197,6 +1256,8 @@ pub fn telemetry_with_history_flag(
             detail.push_str(&format!(" · {mhz}MHz"));
         }
         detail
+    } else if !hsr_suffix.is_empty() {
+        format!("{carrier}{hsr_suffix}")
     } else {
         format!("{carrier} · 双栈硬件加速运行稳定")
     };

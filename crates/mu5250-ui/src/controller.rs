@@ -6,8 +6,8 @@ use crate::{
 };
 use mu5250_proto::{
     config::{
-        BandSelection, ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, UsbMode, WifiBand,
-        WifiBandwidth, WifiConfig,
+        BandSelection, ChargePolicy, HighSpeedRailMode, NetworkMode, ProxyEngine, ProxyMode,
+        UsbMode, WifiBand, WifiBandwidth, WifiConfig,
     },
     esim::{EsimProfile, SimKind, SimSlot, SimSlotInfo},
     ipc::{ErrorCode, ProxyGroupInfo},
@@ -110,6 +110,11 @@ const NETWORKS: [NetworkMode; 4] = [
     NetworkMode::Prefer5g,
     NetworkMode::NrOnly,
     NetworkMode::LteOnly,
+];
+const HSR_MODES: [HighSpeedRailMode; 3] = [
+    HighSpeedRailMode::Off,
+    HighSpeedRailMode::Auto,
+    HighSpeedRailMode::On,
 ];
 const PROXIES: [ProxyMode; 3] = [ProxyMode::Direct, ProxyMode::Rule, ProxyMode::Global];
 const CHARGES: [ChargePolicy; 3] = [
@@ -330,6 +335,27 @@ impl Controller {
                     },
                 },
             },
+            Action::HighSpeedRail => {
+                if ui.get_stock_mode() {
+                    self.toast(ui, "原厂模式只读", true);
+                    return None;
+                }
+                let mode = *HSR_MODES.get(index)?;
+                let detected = ui.get_hst_detected();
+                let active = match mode {
+                    HighSpeedRailMode::Off => false,
+                    HighSpeedRailMode::Auto => ui.get_hsr_active() && detected,
+                    HighSpeedRailMode::On => true,
+                };
+                model::set_high_speed_rail(ui, mode, active, detected);
+                let toast_msg = match mode {
+                    HighSpeedRailMode::Off => "已关闭高铁模式",
+                    HighSpeedRailMode::Auto => "高铁模式：自动待命",
+                    HighSpeedRailMode::On => "已开启高铁模式",
+                };
+                self.toast(ui, toast_msg, false);
+                return Some(SetHighSpeedRail { mode });
+            }
             Action::Roaming => SetDataRoaming {
                 enabled: value != 0,
             },
@@ -740,6 +766,7 @@ impl Controller {
                     ui.set_slot(0);
                     ui.set_bands(-1);
                     ui.set_network(-1);
+                    model::set_high_speed_rail(ui, HighSpeedRailMode::Off, false, false);
                     ui.set_has_proxy(false);
                     ui.set_proxy_running(false);
                     ui.set_proxy_current_node("".into());
@@ -1027,6 +1054,22 @@ impl Controller {
                     }
                     LockBands { bands } => ui.set_bands(if bands.nr == [78, 41] { 1 } else { 2 }),
                     UnlockBands => ui.set_bands(0),
+                    SetHighSpeedRail { mode } => {
+                        let detected = ui.get_hst_detected();
+                        let active = match mode {
+                            HighSpeedRailMode::Off => false,
+                            HighSpeedRailMode::Auto => ui.get_hsr_active() && detected,
+                            HighSpeedRailMode::On => true,
+                        };
+                        model::set_high_speed_rail(ui, mode, active, detected);
+                        let toast_msg = match mode {
+                            HighSpeedRailMode::Off => "已关闭高铁模式",
+                            HighSpeedRailMode::Auto => "高铁模式：自动待命",
+                            HighSpeedRailMode::On => "已开启高铁模式",
+                        };
+                        self.toast(ui, toast_msg, false);
+                        return vec![GetStatus];
+                    }
                     SetDataRoaming { enabled } => ui.set_roaming_enabled(enabled),
                     SetApn { apn } => model::set_apn(ui, apn.as_deref()),
                     SetChargePolicy { policy } => ui.set_charge(policy as i32),

@@ -1,6 +1,8 @@
 //! 快照使用整数和显式单位，缺失的硬件测量为 None。
 
-use crate::config::{ChargePolicy, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth};
+use crate::config::{
+    ChargePolicy, HighSpeedRailMode, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth,
+};
 use crate::esim::SimSlot;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -43,6 +45,15 @@ pub struct CellTelemetry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModemTelemetry {
     pub connected: bool,
+    /// 高铁模式配置档位（off / auto / on）。
+    #[serde(default)]
+    pub high_speed_rail_mode: HighSpeedRailMode,
+    /// 高铁模式当前是否生效。
+    #[serde(default)]
+    pub high_speed_rail: bool,
+    /// 基带检测到 LTE 或 NR 高铁专网小区。
+    #[serde(default)]
+    pub hst_detected: bool,
     /// 已配置的 APN，None 表示由基带自动选择。
     #[serde(default)]
     pub apn: Option<String>,

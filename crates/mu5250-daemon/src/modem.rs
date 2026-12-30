@@ -9,7 +9,7 @@ use mu5250_qmi::{
     codec::Frame,
     dms::Dms,
     euicc::{Es9Client, EuiccManager, TrustProfile},
-    nas::{self, CellLocation, NrCa, QosInfo, Registration},
+    nas::{self, CellLocation, HstInfo, NrCa, QosInfo, Registration},
     uim::Uim,
     wds::{DialOptions, PacketStatus, Settings, WdsDialer},
     wms::{assemble, pdu, Incoming, Part, SmsRecord, Wms},
@@ -660,6 +660,7 @@ fn merge_radio(
     cells: Vec<CellTelemetry>,
     location: CellLocation,
     qos: Result<Option<QosInfo>>,
+    hst: Result<HstInfo>,
 ) {
     if let Some(r) = &reg {
         modem.roaming = r.roaming;
@@ -678,9 +679,15 @@ fn merge_radio(
     let mut cells = cells.into_iter();
     modem.primary = cells.next();
     modem.ca = cells.collect();
+    let no_service = modem.primary.is_none() && !modem.connected;
+    if no_service {
+        modem.hst_detected = false;
+    } else if let Ok(info) = hst {
+        modem.hst_detected = info.active();
+    }
     // 有效的空回复会清掉旧制式的值。传输失败时只在仍联网时保留上一帧。
     let info = match qos {
-        _ if modem.primary.is_none() && !modem.connected => None,
+        _ if no_service => None,
         Ok(info) => info,
         Err(_) if modem.connected => return,
         Err(_) => None,
@@ -716,11 +723,12 @@ pub async fn observe_signal(app: App) {
         if let Ok(nas) = Nas::connect().await {
             let mut indications = nas.subscribe();
             loop {
-                let (reg, signals, carriers, location, ca) = tokio::join!(
+                let (reg, signals, carriers, location, hst, ca) = tokio::join!(
                     nas.registration(),
                     nas.signal_info(),
                     nas.carriers(),
                     nas.cell_location(),
+                    nas.hst_info(),
                     sample_nr_ca(&mut zte, app.takeover(), nas::Zte::connect())
                 );
                 if reg.is_err() && signals.is_err() && carriers.is_err() {
@@ -759,7 +767,7 @@ pub async fn observe_signal(app: App) {
                     zte = None;
                 }
                 app.snapshot.send_modify(|s| {
-                    merge_radio(&mut s.modem, reg, cells, location, qos);
+                    merge_radio(&mut s.modem, reg, cells, location, qos, hst);
                 });
                 if let Ok(Err(_)) =
                     tokio::time::timeout(Duration::from_secs(3), indications.recv()).await
@@ -1026,6 +1034,36 @@ mod tests {
     }
 
     #[test]
+    fn hst_tracks_service_despite_transient_query_failures() {
+        let mut modem = ModemTelemetry::default();
+        let mut sample = |connected, cells, hst| {
+            modem.connected = connected;
+            merge_radio(
+                &mut modem,
+                None,
+                cells,
+                CellLocation::default(),
+                Err(anyhow::anyhow!("QoS 不可用")),
+                hst,
+            );
+            modem.hst_detected
+        };
+        let detected = || {
+            Ok(HstInfo {
+                lte: false,
+                nr5g: true,
+            })
+        };
+        let failed = || Err(anyhow::anyhow!("HST 请求超时"));
+        assert!(sample(false, vec![CellTelemetry::default()], detected()));
+        assert!(sample(true, vec![], failed()));
+        assert!(!sample(true, vec![], Ok(HstInfo::default())));
+        assert!(sample(true, vec![], detected()));
+        assert!(!sample(false, vec![], failed()));
+        assert!(!sample(false, vec![], detected()));
+    }
+
+    #[test]
     fn qos_updates_atomically_and_clears_stale_sessions() {
         let sample = |modem: &mut ModemTelemetry, rat: Option<Rat>, qos| {
             let cells = rat
@@ -1035,7 +1073,14 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            merge_radio(modem, None, cells, CellLocation::default(), qos);
+            merge_radio(
+                modem,
+                None,
+                cells,
+                CellLocation::default(),
+                qos,
+                Ok(HstInfo::default()),
+            );
         };
         let data = || {
             Ok(Some(QosInfo {
@@ -1140,7 +1185,14 @@ mod tests {
             &location,
             Some(ca),
         );
-        merge_radio(&mut m, Some(registration()), cells, location, Ok(None));
+        merge_radio(
+            &mut m,
+            Some(registration()),
+            cells,
+            location,
+            Ok(None),
+            Ok(HstInfo::default()),
+        );
         let primary = m.primary.as_ref().unwrap();
         assert_eq!(primary.pci, Some(989));
         assert_eq!(primary.rssi_dbm_x10, Some(-752));
@@ -1158,6 +1210,7 @@ mod tests {
             vec![cell(Rat::Lte, 123)],
             CellLocation::default(),
             Ok(None),
+            Ok(HstInfo::default()),
         );
         assert_eq!(m.cell_id, Some(10));
         assert_eq!(m.tac, Some(20));

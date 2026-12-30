@@ -38,6 +38,15 @@ fn all_requests_roundtrip() {
         Redial,
         SetDataRoaming { enabled: true },
         SetDataRoaming { enabled: false },
+        SetHighSpeedRail {
+            mode: HighSpeedRailMode::Off,
+        },
+        SetHighSpeedRail {
+            mode: HighSpeedRailMode::Auto,
+        },
+        SetHighSpeedRail {
+            mode: HighSpeedRailMode::On,
+        },
         SetApn {
             apn: Some("cmnet".into()),
         },
@@ -177,6 +186,9 @@ fn snapshot() -> Box<TelemetrySnapshot> {
         timestamp_ms: 1_780_000_000_000,
         modem: ModemTelemetry {
             connected: true,
+            high_speed_rail_mode: HighSpeedRailMode::Auto,
+            high_speed_rail: true,
+            hst_detected: true,
             apn: Some("cmnet".into()),
             qos_5qi: Some(8),
             ambr_dl_kbps: Some(500_000),
@@ -281,6 +293,24 @@ fn modem_settings_wire_format_and_validation() {
             r#"{"op":"set_data_roaming","enabled":true}"#,
         ),
         (
+            IpcRequest::SetHighSpeedRail {
+                mode: HighSpeedRailMode::Off,
+            },
+            r#"{"op":"set_high_speed_rail","mode":"off"}"#,
+        ),
+        (
+            IpcRequest::SetHighSpeedRail {
+                mode: HighSpeedRailMode::Auto,
+            },
+            r#"{"op":"set_high_speed_rail","mode":"auto"}"#,
+        ),
+        (
+            IpcRequest::SetHighSpeedRail {
+                mode: HighSpeedRailMode::On,
+            },
+            r#"{"op":"set_high_speed_rail","mode":"on"}"#,
+        ),
+        (
             IpcRequest::SetApn { apn: None },
             r#"{"op":"set_apn","apn":null}"#,
         ),
@@ -322,6 +352,9 @@ fn old_snapshots_default_missing_fields() {
     for field in [
         "apn",
         "roaming_enabled",
+        "high_speed_rail",
+        "high_speed_rail_mode",
+        "hst_detected",
         "roaming",
         "cell_id",
         "plmn",
@@ -339,6 +372,9 @@ fn old_snapshots_default_missing_fields() {
     assert!(old.modem.connected);
     assert_eq!(old.modem.apn, None);
     assert!(!old.modem.roaming_enabled);
+    assert!(!old.modem.high_speed_rail);
+    assert_eq!(old.modem.high_speed_rail_mode, HighSpeedRailMode::Off);
+    assert!(!old.modem.hst_detected);
     assert_eq!(old.modem.roaming, None);
     assert_eq!(old.modem.primary.unwrap().rssi_dbm_x10, None);
     assert_eq!(

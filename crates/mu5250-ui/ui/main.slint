@@ -24,6 +24,7 @@ export enum Action {
     redial,
     network,
     bands,
+    high-speed-rail,
     roaming,
     apn,
     wifi,
@@ -128,6 +129,10 @@ export component MainWindow inherits Window {
     in property <string> carrier: "MU5250";
     in property <string> rat: "--";
     in property <string> band: "搜网中";
+    in-out property <int> hsr-mode: 0;
+    in-out property <bool> hsr-active: false;
+    in-out property <bool> hst-detected: false;
+    in-out property <string> hsr-status-label: "未开启";
     in property <bool> roaming-active;
     in property <bool> roaming-enabled;
     in property <string> apn-label: "自动";
@@ -265,6 +270,7 @@ export component MainWindow inherits Window {
     in property <float> phase;
 
     private property <string> bands-label:
+        root.hsr-active ? "高铁低中频" :
         root.bands == 1 ? "n78+n41" :
         root.bands == 2 ? "避开 n1" : "全部频段";
     private property <string> usb-mode-name:
@@ -845,7 +851,8 @@ export component MainWindow inherits Window {
                             x: 12px;
                             y: 56px;
                             width: 118px;
-                            text: root.bands-label;
+                            text: root.hsr-active ? "高铁低中频" :
+                                root.hst-detected ? "已识别高铁专网" : root.bands-label;
                         }
                         qc-diag := TouchArea {
                             clicked => { if !GestureGuard.suppress-click { root.open-page(6, 0); } }
@@ -2298,7 +2305,7 @@ export component MainWindow inherits Window {
                     width: 320px;
                     height: 432px;
                     viewport-width: self.width;
-                    viewport-height: root.bands-expanded ? 570px : 516px;
+                    viewport-height: root.bands-expanded ? 680px : 626px;
 
                     // 3-node link topology: 终端 ─── 热点 ─── 基站/公网
                     SubCard {
@@ -2480,10 +2487,61 @@ export component MainWindow inherits Window {
                         tapped => { root.action(Action.network, 3); }
                     }
 
-                    // Custom band lock expandable card
+                    // High-speed rail mode 3-state card (Off / Auto / On)
                     SubCard {
                         x: 14px;
                         y: 302px;
+                        width: 292px;
+                        height: 100px;
+                        radius: 16px;
+
+                        Rectangle {
+                            x: 16px;
+                            y: 19px;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.hsr-active ? Palette.good :
+                                (root.hst-detected || root.hsr-mode == 1) ? Palette.accent : Palette.muted;
+                        }
+                        Label {
+                            x: 30px;
+                            y: 12px;
+                            width: 72px;
+                            height: 22px;
+                            font-size: 14px;
+                            color: Palette.white;
+                            text: "高铁模式";
+                        }
+                        Label {
+                            x: 104px;
+                            y: 13px;
+                            width: 172px;
+                            height: 20px;
+                            font-size: 12px;
+                            horizontal-alignment: right;
+                            color: root.hsr-active ? Palette.good :
+                                (root.hst-detected || root.hsr-mode == 1) ? Palette.accent : Palette.muted;
+                            text: root.hsr-status-label;
+                        }
+                        for name[i] in ["关闭", "自动", "开启"]: GlassButton {
+                            x: 12px + i * 92px;
+                            y: 48px;
+                            width: 84px;
+                            height: 40px;
+                            radius: 12px;
+                            dark-surface: true;
+                            white-selected: true;
+                            selected: root.hsr-mode == i;
+                            label: name;
+                            tapped => { root.action(Action.high-speed-rail, i); }
+                        }
+                    }
+
+                    // Custom band lock expandable card
+                    SubCard {
+                        x: 14px;
+                        y: 412px;
                         width: 292px;
                         height: root.bands-expanded ? 102px : 48px;
                         radius: 16px;
@@ -2521,7 +2579,7 @@ export component MainWindow inherits Window {
                     // APN & Roaming card
                     SubCard {
                         x: 14px;
-                        y: root.bands-expanded ? 414px : 360px;
+                        y: root.bands-expanded ? 524px : 470px;
                         width: 292px;
                         height: 92px;
                         radius: 16px;
@@ -2561,7 +2619,7 @@ export component MainWindow inherits Window {
                     // Bottom action buttons: Unlock bands (+ Switch SIM only if Slot 2 exists)
                     GlassButton {
                         x: 14px;
-                        y: root.bands-expanded ? 514px : 460px;
+                        y: root.bands-expanded ? 624px : 570px;
                         width: root.has-slot2 ? 142px : 292px;
                         height: 44px;
                         radius: 14px;
@@ -2571,7 +2629,7 @@ export component MainWindow inherits Window {
                     }
                     if root.has-slot2: GlassButton {
                         x: 164px;
-                        y: root.bands-expanded ? 514px : 460px;
+                        y: root.bands-expanded ? 624px : 570px;
                         width: 142px;
                         height: 44px;
                         radius: 14px;

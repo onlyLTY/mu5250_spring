@@ -59,6 +59,8 @@ pub struct Inner {
     controller: proxy::Controller,
     #[cfg(test)]
     subscription_source: Option<fn(&str) -> &'static [u8]>,
+    #[cfg(test)]
+    radio_client: Option<Nas>,
     // 长时间拨号或下载 Profile 时仍需响应拔电、温度变化和限充阈值。
     tuning: Mutex<power::Tuning>,
     charging: Mutex<power::Charging>,
@@ -80,6 +82,66 @@ enum PortStartup {
     Done,
 }
 
+const HSR_AUTO_ENTER_HOLD: Duration = Duration::from_secs(60);
+const HSR_AUTO_ENTER_PCI_CHANGES: u32 = 2;
+const HSR_AUTO_EXIT_HOLD: Duration = Duration::from_secs(240);
+
+#[derive(Default)]
+struct HsrAutoTracker {
+    active: bool,
+    enter_since: Option<Instant>,
+    last_pci: Option<u16>,
+    pci_changes: u32,
+    exit_since: Option<Instant>,
+}
+
+impl HsrAutoTracker {
+    fn update(
+        &mut self,
+        mode: HighSpeedRailMode,
+        hst_detected: bool,
+        in_service: bool,
+        pci: Option<u16>,
+        now: Instant,
+    ) -> bool {
+        if mode != HighSpeedRailMode::Auto {
+            *self = Self::default();
+            return mode == HighSpeedRailMode::On;
+        }
+        if self.active {
+            // 脱网不算离开专网，出隧道后重新计时。
+            if !in_service || hst_detected {
+                self.exit_since = None;
+            } else {
+                let since = *self.exit_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= HSR_AUTO_EXIT_HOLD {
+                    *self = Self::default();
+                }
+            }
+        } else if in_service {
+            if !hst_detected {
+                *self = Self::default();
+            } else {
+                let since = *self.enter_since.get_or_insert(now);
+                if let Some(pci) = pci {
+                    if self.last_pci.replace(pci).is_some_and(|last| last != pci) {
+                        self.pci_changes = self.pci_changes.saturating_add(1);
+                    }
+                }
+                if now.saturating_duration_since(since) >= HSR_AUTO_ENTER_HOLD
+                    && self.pci_changes >= HSR_AUTO_ENTER_PCI_CHANGES
+                {
+                    *self = Self {
+                        active: true,
+                        ..Self::default()
+                    };
+                }
+            }
+        }
+        self.active
+    }
+}
+
 #[derive(Default)]
 struct Runtime {
     services: Services,
@@ -93,6 +155,8 @@ struct Runtime {
     last_ipacm_start: Option<Instant>,
     screen_off: bool,
     radio_changed: bool,
+    hsr_active: bool,
+    hsr_auto: HsrAutoTracker,
     port_startup: PortStartup,
     started: bool,
 }
@@ -100,6 +164,15 @@ struct Runtime {
 fn sync_modem_settings(snapshot: &mut TelemetrySnapshot, c: &ModemConfig) {
     snapshot.modem.apn.clone_from(&c.apn);
     snapshot.modem.roaming_enabled = c.roaming;
+    snapshot.modem.high_speed_rail_mode = c.high_speed_rail;
+}
+
+fn link_probe_interval(hsr_active: bool) -> Duration {
+    Duration::from_secs(if hsr_active { 5 } else { 15 })
+}
+
+fn link_redial_backoff(hsr_active: bool) -> Duration {
+    Duration::from_secs(if hsr_active { 3 } else { 10 })
 }
 
 fn proxy_configured(d: &dyn Device, c: &ProxyConfig) -> bool {
@@ -140,6 +213,7 @@ impl App {
             snapshot.proxy = stopped_proxy_telemetry(&*device, &config.proxy);
         }
         sync_modem_settings(&mut snapshot, &config.modem);
+        snapshot.modem.high_speed_rail = config.modem.high_speed_rail == HighSpeedRailMode::On;
         snapshot.system.boot_mode = if mode == Mode::Takeover {
             RunningMode::Custom
         } else {
@@ -157,6 +231,8 @@ impl App {
             controller: proxy::Controller::new()?,
             #[cfg(test)]
             subscription_source: None,
+            #[cfg(test)]
+            radio_client: None,
             path,
             config: watch::channel(config).0,
             snapshot: watch::channel(snapshot).0,
@@ -172,6 +248,13 @@ impl App {
     }
     pub fn takeover(&self) -> bool {
         self.mode == Mode::Takeover
+    }
+    async fn radio_nas(&self) -> Result<Nas> {
+        #[cfg(test)]
+        if let Some(client) = &self.radio_client {
+            return Ok(client.clone());
+        }
+        Nas::connect().await
     }
     pub fn config(&self) -> AppConfig {
         self.config.borrow().clone()
@@ -406,6 +489,9 @@ impl App {
             let wan_down = net::clear_wan(&Linux);
             rt.services.shutdown(&Linux);
             self.tuning.lock().await.restore(&Linux);
+            if rt.hsr_active {
+                net::set_high_speed_rail(&Linux, false);
+            }
             Linux.remove("/tmp/mu5250/ipacm.pid");
             if rt.radio_changed {
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -666,6 +752,7 @@ impl App {
                 req,
                 IpcRequest::Redial
                     | IpcRequest::SetDataRoaming { .. }
+                    | IpcRequest::SetHighSpeedRail { .. }
                     | IpcRequest::SetApn { .. }
                     | IpcRequest::SetChargePolicy { .. }
                     | IpcRequest::SwapTypecPowerRole { .. }
@@ -855,6 +942,9 @@ impl Runtime {
             s.modem.ipv6 = link.settings[1].ipv6.map(|v| v.0);
         });
         self.link = Some(link);
+        if self.hsr_active && app.snapshot.borrow().proxy.running {
+            let _ = app.controller.close_connections(None).await;
+        }
         Ok(())
     }
     fn sync_dns(&mut self, app: &App, lan: &LanConfig, proxy_dns: bool) -> Result<()> {
@@ -953,16 +1043,23 @@ impl Runtime {
         self.tick_ports(app).await;
         if !self.started {
             app.tuning.lock().await.prepare(&Linux);
-            if c.modem.network_mode != NetworkMode::Auto
+            let initial_active = c.modem.high_speed_rail == HighSpeedRailMode::On;
+            if initial_active
+                || c.modem.network_mode != NetworkMode::Auto
                 || c.modem.bands != BandSelection::default()
             {
-                let nas = Nas::connect().await?;
+                let nas = app.radio_nas().await?;
                 self.radio_changed = true;
-                nas.set_mode(c.modem.network_mode).await?;
-                nas.lock_bands(&c.modem.bands).await?;
+                nas.set_mode(c.modem.effective_network_mode(initial_active))
+                    .await?;
+                nas.lock_bands(&c.modem.effective_bands(initial_active))
+                    .await?;
             }
+            net::set_high_speed_rail(&*app.device, initial_active);
+            self.hsr_active = initial_active;
             self.started = true;
         }
+        self.tick_hsr(app, &c.modem, Instant::now()).await;
         // 在可能阻塞的拨号前处理进程退出，避免重拨期间客户端仍拿到 Fake-IP。
         if app.snapshot.borrow().proxy.running && !self.services.running("proxy") {
             self.stop_proxy(app, &c.lan, &c.proxy)?;
@@ -978,6 +1075,67 @@ impl Runtime {
         self.sample_takeover_wifi(app, &c.wifi).await?;
         self.tick_link(app, &c.modem).await
     }
+    async fn tick_hsr(&mut self, app: &App, c: &ModemConfig, now: Instant) {
+        let next_active = {
+            let modem = &app.snapshot.borrow().modem;
+            self.hsr_auto.update(
+                c.high_speed_rail,
+                modem.hst_detected,
+                modem.primary.is_some() || modem.connected,
+                modem.primary.as_ref().and_then(|cell| cell.pci),
+                now,
+            )
+        };
+        if next_active != self.hsr_active {
+            if let Err(e) = self.sync_hsr_active(app, c, c, next_active).await {
+                tracing::warn!("高铁模式切换失败，等待重试，{e:#}");
+            }
+        }
+    }
+
+    async fn sync_hsr_active(
+        &mut self,
+        app: &App,
+        old: &ModemConfig,
+        next: &ModemConfig,
+        new_active: bool,
+    ) -> Result<()> {
+        if old == next && self.hsr_active == new_active {
+            return Ok(());
+        }
+        let old_mode = old.effective_network_mode(self.hsr_active);
+        let new_mode = next.effective_network_mode(new_active);
+        let bands = next.effective_bands(new_active);
+        let change_bands = old.effective_bands(self.hsr_active) != bands;
+        if old_mode != new_mode || change_bands {
+            let nas = app.radio_nas().await?;
+            if old_mode != new_mode {
+                nas.set_mode(new_mode).await?;
+                self.radio_changed = true;
+            }
+            if change_bands {
+                if let Err(e) = nas.lock_bands(&bands).await {
+                    if old_mode != new_mode {
+                        if let Err(err) = nas.set_mode(old_mode).await {
+                            tracing::warn!("恢复网络制式失败，{err:#}");
+                        }
+                    }
+                    return Err(e);
+                }
+                self.radio_changed = true;
+            }
+        }
+        if self.hsr_active != new_active {
+            net::set_high_speed_rail(&*app.device, new_active);
+            self.hsr_active = new_active;
+        }
+        app.snapshot.send_modify(|s| {
+            s.modem.high_speed_rail = new_active;
+            s.modem.high_speed_rail_mode = next.high_speed_rail;
+        });
+        Ok(())
+    }
+
     async fn sample_takeover_wifi(&mut self, app: &App, cfg: &WifiConfig) -> Result<()> {
         let wifi = self.wifi.status(&*app.device, cfg);
         self.supervise_ipacm(&Linux, wifi.enabled, Instant::now());
@@ -995,7 +1153,7 @@ impl Runtime {
             if !lost
                 && self
                     .last_probe
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                    .is_none_or(|t| t.elapsed() >= link_probe_interval(self.hsr_active))
             {
                 self.last_probe = Some(Instant::now());
                 if let Some(counters) = net::Counters::read(&Linux) {
@@ -1015,7 +1173,7 @@ impl Runtime {
         if self.link.is_none()
             && self
                 .last_dial
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                .is_none_or(|t| t.elapsed() >= link_redial_backoff(self.hsr_active))
         {
             if let Err(e) = self.redial(app, c).await {
                 tracing::warn!("重拨失败，{e:#}")
@@ -1078,7 +1236,8 @@ impl Runtime {
                     && old.power == next.power
                     && old.screen.brightness_percent == next.screen.brightness_percent
                     && old.modem.apn == next.modem.apn
-                    && old.modem.roaming == next.modem.roaming),
+                    && old.modem.roaming == next.modem.roaming
+                    && old.modem.high_speed_rail == next.modem.high_speed_rail),
             "monitor 模式不接管网络、电源与屏幕"
         );
         if old == next && !force_save && ports.is_empty() {
@@ -1098,7 +1257,17 @@ impl Runtime {
             lan::dnsmasq(&next.lan)?;
         }
         proxy::config_path(&next.proxy)?;
-        let applied = self.apply(app, &old, &next).await;
+        // 自动档的生效态无法从磁盘配置推断，保存失败时要恢复原值和计时进度。
+        let old_active = self.hsr_active;
+        let new_active = match next.modem.high_speed_rail {
+            HighSpeedRailMode::Off => false,
+            // monitor 可保存屏幕设置，但不接管已保存的高铁配置。
+            HighSpeedRailMode::On => app.takeover(),
+            HighSpeedRailMode::Auto => {
+                old.modem.high_speed_rail == HighSpeedRailMode::Auto && old_active
+            }
+        };
+        let applied = self.apply(app, &old, &next, new_active).await;
         let mut charge = app.charging.lock().await;
         // 网络操作期间，采样任务可能已触发低电或过温关停。
         next.power.powerbank_enabled = ports
@@ -1111,6 +1280,9 @@ impl Runtime {
                 sync_charge(&*app.device, &mut charge, next.power.policy)?;
             }
             app.commit_settings(&next, ports).await?;
+            if old.modem.high_speed_rail != next.modem.high_speed_rail {
+                self.hsr_auto = HsrAutoTracker::default();
+            }
             // 手动切换成功后，取消尚未执行的启动恢复，包括重复指定同一模式。
             if !ports.is_empty() || old.power.usb_mode != next.power.usb_mode {
                 self.port_startup = PortStartup::Done;
@@ -1123,24 +1295,21 @@ impl Runtime {
                 let _ = sync_charge(&*app.device, &mut charge, old.power.policy);
             }
             drop(charge);
-            if let Err(e) = self.apply(app, &next, &old).await {
+            if let Err(e) = self.apply(app, &next, &old, old_active).await {
                 tracing::warn!("配置恢复失败，{e:#}")
             }
         }
         result
     }
-    async fn apply(&mut self, app: &App, old: &AppConfig, next: &AppConfig) -> Result<()> {
-        if old.modem.network_mode != next.modem.network_mode {
-            Nas::connect()
-                .await?
-                .set_mode(next.modem.network_mode)
-                .await?;
-            self.radio_changed = true;
-        }
-        if old.modem.bands != next.modem.bands {
-            Nas::connect().await?.lock_bands(&next.modem.bands).await?;
-            self.radio_changed = true;
-        }
+    async fn apply(
+        &mut self,
+        app: &App,
+        old: &AppConfig,
+        next: &AppConfig,
+        new_active: bool,
+    ) -> Result<()> {
+        self.sync_hsr_active(app, &old.modem, &next.modem, new_active)
+            .await?;
         if app.takeover() && !self.enforce_roaming(app, &next.modem).await? {
             let apn_changed = old.modem.apn != next.modem.apn;
             let roaming_enabled = !old.modem.roaming && next.modem.roaming;
@@ -1210,30 +1379,40 @@ impl Runtime {
         use IpcRequest::*;
         let mut c = app.config();
         let mut ports = PortChange::default();
-        let save_modem = matches!(req, SetApn { .. } | SetDataRoaming { .. });
+        let save_modem = matches!(
+            req,
+            SetApn { .. } | SetDataRoaming { .. } | SetHighSpeedRail { .. }
+        );
         match req {
             Redial => self.redial(app, &c.modem).await?,
             SetDataRoaming { enabled } => c.modem.roaming = enabled,
+            SetHighSpeedRail { mode } => c.modem.high_speed_rail = mode,
             SetApn { apn } => c.modem.apn = apn.filter(|s| !s.is_empty()),
             SetNetworkMode { mode } => {
-                if c.modem.network_mode == mode {
-                    Nas::connect().await?.set_mode(mode).await?;
+                if c.modem.high_speed_rail == HighSpeedRailMode::Off && c.modem.network_mode == mode
+                {
+                    app.radio_nas().await?.set_mode(mode).await?;
                     self.radio_changed = true
                 }
+                c.modem.high_speed_rail = HighSpeedRailMode::Off;
                 c.modem.network_mode = mode
             }
             LockBands { bands } => {
-                if c.modem.bands == bands {
-                    Nas::connect().await?.lock_bands(&bands).await?;
+                if c.modem.high_speed_rail == HighSpeedRailMode::Off && c.modem.bands == bands {
+                    app.radio_nas().await?.lock_bands(&bands).await?;
                     self.radio_changed = true;
                 }
+                c.modem.high_speed_rail = HighSpeedRailMode::Off;
                 c.modem.bands = bands;
             }
             UnlockBands => {
-                if c.modem.bands == BandSelection::default() {
-                    Nas::connect().await?.unlock_bands().await?;
+                if c.modem.high_speed_rail == HighSpeedRailMode::Off
+                    && c.modem.bands == BandSelection::default()
+                {
+                    app.radio_nas().await?.unlock_bands().await?;
                     self.radio_changed = true
                 }
+                c.modem.high_speed_rail = HighSpeedRailMode::Off;
                 c.modem.bands = BandSelection::default()
             }
             SetWifiEnabled { enabled } => c.wifi.enabled = enabled,
@@ -1379,6 +1558,78 @@ fn radio_changed(old: &WifiConfig, next: &WifiConfig) -> bool {
 #[cfg(test)]
 mod boot_tests {
     use super::*;
+
+    #[test]
+    fn hsr_auto_requires_both_dwell_time_and_movement_on_the_rail_network() {
+        use HighSpeedRailMode::Auto;
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut tracker = HsrAutoTracker::default();
+        // 路过高架时即使切换了两次小区，恢复普通驻网也会清空候选状态。
+        for (s, pci) in [(0, 1), (15, 2), (30, 3)] {
+            assert!(!tracker.update(Auto, true, true, Some(pci), at(s)));
+        }
+        assert!(!tracker.update(Auto, false, true, Some(4), at(31)));
+        // 静止候车及 PCI 缺报均不计为切换。
+        for (s, pci) in [
+            (40, None),
+            (50, Some(5)),
+            (80, None),
+            (160, Some(5)),
+            (161, Some(6)),
+        ] {
+            assert!(!tracker.update(Auto, true, true, pci, at(s)));
+        }
+        assert!(tracker.update(Auto, true, true, Some(7), at(162)));
+    }
+
+    #[test]
+    fn hsr_auto_preserves_entry_progress_and_restarts_exit_hold_after_tunnels() {
+        use HighSpeedRailMode::Auto;
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut tracker = HsrAutoTracker::default();
+        assert!(!tracker.update(Auto, true, true, Some(1), at(0)));
+        assert!(!tracker.update(Auto, true, true, Some(2), at(10)));
+        assert!(!tracker.update(Auto, false, false, None, at(20)));
+        assert!(!tracker.update(Auto, true, true, Some(3), at(59)));
+        assert!(tracker.update(Auto, true, true, Some(3), at(60)));
+        assert!(tracker.update(Auto, false, true, Some(4), at(61)));
+        assert!(tracker.update(Auto, false, false, None, at(150)));
+        assert!(tracker.update(Auto, false, false, None, at(330)));
+        assert!(tracker.update(Auto, false, true, Some(5), at(331)));
+        assert!(tracker.update(Auto, true, true, Some(6), at(550)));
+        assert!(tracker.update(Auto, false, true, Some(7), at(551)));
+        assert!(tracker.update(Auto, false, true, None, at(790)));
+        assert!(!tracker.update(Auto, false, true, None, at(791)));
+        assert!(!tracker.update(Auto, true, true, Some(8), at(792)));
+    }
+
+    #[test]
+    fn hsr_manual_modes_immediately_override_and_reset_auto() {
+        use HighSpeedRailMode::{Auto, Off, On};
+        for mode in [Off, On] {
+            let start = Instant::now();
+            let mut tracker = HsrAutoTracker::default();
+            for (s, pci) in [(0, 1), (30, 2), (60, 3)] {
+                assert_eq!(
+                    tracker.update(Auto, true, true, Some(pci), start + Duration::from_secs(s)),
+                    s == 60
+                );
+            }
+            let now = start + Duration::from_secs(61);
+            assert_eq!(tracker.update(mode, false, false, None, now), mode == On);
+            assert!(!tracker.update(Auto, true, true, Some(4), now));
+        }
+    }
+
+    #[test]
+    fn high_speed_rail_shortens_link_probe_and_redial_intervals() {
+        assert_eq!(link_probe_interval(false), Duration::from_secs(15));
+        assert_eq!(link_redial_backoff(false), Duration::from_secs(10));
+        assert_eq!(link_probe_interval(true), Duration::from_secs(5));
+        assert_eq!(link_redial_backoff(true), Duration::from_secs(3));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn clock_waits_for_wan_backs_off_then_runs_every_six_hours() {
@@ -1597,10 +1848,11 @@ mod boot_tests {
     }
 
     #[tokio::test]
-    async fn saving_screen_settings_preserves_promoted_boot_mode() {
+    async fn saving_screen_settings_preserves_promoted_boot_mode_and_leaves_radio_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut disk = AppConfig::default();
+        disk.modem.high_speed_rail = HighSpeedRailMode::On;
         let app = App::new(Mode::Monitor, path.clone(), disk.clone()).unwrap();
         std::fs::create_dir(dir.path().join("state")).unwrap();
         std::fs::File::create(dir.path().join("state/.lock")).unwrap();
@@ -1613,6 +1865,9 @@ mod boot_tests {
         assert_eq!(saved.screen.timeout_secs, 90);
         assert_eq!(saved.boot.mode, BootMode::Custom);
         assert_eq!(app.config().boot, saved.boot);
+        assert_eq!(saved.modem.high_speed_rail, HighSpeedRailMode::On);
+        let rt = app.state.lock().await;
+        assert!(!rt.hsr_active && !rt.radio_changed);
     }
 
     #[test]

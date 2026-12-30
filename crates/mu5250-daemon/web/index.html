@@ -2733,6 +2733,8 @@ html[data-polarity="light"] .px-delay-btn.slow {
                 </span>
                 <span class="hero-op-name" id="ovCarrier">未连接</span>
                 <span class="pill" id="ovSlotPill">卡槽 —</span>
+                <span class="pill ok" id="ovHsrBadge" hidden>高铁生效</span>
+                <span class="pill warn" id="ovHstBadge" hidden>高铁专网</span>
               </div>
               <button type="button" class="btn btn-ghost btn-compact" id="ovToModem">蜂窝 →</button>
             </div>
@@ -2959,6 +2961,8 @@ html[data-polarity="light"] .px-delay-btn.slow {
               <span class="pill accent mono" id="mdCaBadge" hidden>2CC</span>
               <span class="hero-op-name" id="mdCarrier">未连接</span>
               <span class="pill" id="mdSlotPill">卡槽 —</span>
+              <span class="pill ok" id="mdHsrBadge" hidden>高铁生效</span>
+              <span class="pill warn" id="mdHstBadge" hidden>高铁专网</span>
             </div>
             <span class="muted">实时蜂窝详参</span>
           </div>
@@ -3029,6 +3033,20 @@ html[data-polarity="light"] .px-delay-btn.slow {
             <button type="button" class="btn btn-primary" id="mRedialBtn">一键重拨 5G</button>
           </div>
           <div class="choice-grid" id="nmGrid"></div>
+        </article>
+
+        <article class="surface panel">
+          <div class="panel-head">
+            <div style="flex:1;min-width:240px">
+              <h2 class="panel-title">高铁模式</h2>
+              <p class="panel-sub">生效时自动切 5G/4G 融合 + 低中频（B1/B3/B8/B28 + n1/n3/n8/n28）、开启 3s 隧道快连、重拨自动清理僵死代理连接与 TCP 抗抖动；退出后 100% 还原原频段与制式。</p>
+            </div>
+            <div class="btn-row">
+              <span class="pill" id="hsrStatusPill">未开启</span>
+              <span class="pill warn" id="hstDetectPill" hidden>已识别高铁专网</span>
+            </div>
+          </div>
+          <div class="choice-grid" id="hsrGrid"></div>
         </article>
 
         <div class="grid-asymmetric">
@@ -4768,6 +4786,8 @@ html[data-polarity="light"] .px-delay-btn.slow {
     authenticated: false,
     pbBusy: false,
     cfgUsbMode: null,
+    cfgHsrMode: 'off',
+    cfgBands: null,
   };
 
   const modemDraft = { apn: false, roaming: false };
@@ -5598,6 +5618,26 @@ html[data-polarity="light"] .px-delay-btn.slow {
       }
     }
 
+    const hsrBadge = $(prefix + 'HsrBadge');
+    if (hsrBadge) {
+      if (m.high_speed_rail) {
+        hsrBadge.hidden = false;
+        hsrBadge.textContent = m.high_speed_rail_mode === 'auto' ? '高铁自动' : '高铁生效';
+        hsrBadge.className = 'pill ok';
+      } else if (m.hst_detected && m.high_speed_rail_mode === 'auto') {
+        hsrBadge.hidden = false;
+        hsrBadge.textContent = '高铁自动';
+        hsrBadge.className = 'pill accent';
+      } else {
+        hsrBadge.hidden = true;
+      }
+    }
+
+    const hstBadge = $(prefix + 'HstBadge');
+    if (hstBadge) {
+      hstBadge.hidden = !m.hst_detected;
+    }
+
     const rsrpVal = pr && pr.rsrp_dbm_x10 != null ? pr.rsrp_dbm_x10 / 10 : null;
     const rsrqVal = pr && pr.rsrq_db_x10 != null ? pr.rsrq_db_x10 / 10 : null;
     const sinrVal = pr && pr.sinr_db_x10 != null ? pr.sinr_db_x10 / 10 : null;
@@ -5639,6 +5679,12 @@ html[data-polarity="light"] .px-delay-btn.slow {
       'APN: ' + (m.apn || '自动'),
     ];
     if (m.active_esim_profile) subBits.push('eSIM: ' + m.active_esim_profile);
+    if (m.high_speed_rail) {
+      subBits.push(m.high_speed_rail_mode === 'auto' ? '高铁自动生效' : '高铁生效');
+    } else if (m.hst_detected && m.high_speed_rail_mode === 'auto') {
+      subBits.push('高铁自动');
+    }
+    if (m.hst_detected) subBits.push('高铁专网');
     txt(prefix + 'CarrierSub', subBits.join(' · '));
 
     const caBox = $(prefix + 'CaList');
@@ -5662,6 +5708,49 @@ html[data-polarity="light"] .px-delay-btn.slow {
       });
     } else if (showEmptyCaHint) {
       caBox.appendChild(el('div', { c: 'muted' }, '当前为单载波驻网，触发 2CC / 3CC 载波聚合时将自动显示各辅载波详参。'));
+    }
+  }
+
+  function renderHighSpeedRail() {
+    const m = (st.snap && st.snap.modem) || {};
+    const mode = m.high_speed_rail_mode || st.cfgHsrMode || 'off';
+    const active = m.high_speed_rail != null ? Boolean(m.high_speed_rail) : mode === 'on';
+    const hstDetected = Boolean(m.hst_detected);
+
+    qa('#hsrGrid .choice-card').forEach(b => b.classList.toggle('selected', b.dataset.hsr === mode));
+
+    const statusPill = $('hsrStatusPill');
+    if (statusPill) {
+      if (active) {
+        statusPill.textContent = mode === 'auto' ? '自动生效中' : '已生效';
+        statusPill.className = 'pill ok';
+      } else if (mode === 'auto') {
+        statusPill.textContent = '自动待命';
+        statusPill.className = 'pill accent';
+      } else {
+        statusPill.textContent = '未开启';
+        statusPill.className = 'pill';
+      }
+    }
+
+    const hstPill = $('hstDetectPill');
+    if (hstPill) {
+      hstPill.hidden = !hstDetected;
+    }
+  }
+
+  function renderLockInfo() {
+    const bands = st.cfgBands;
+    const lp = [];
+    if (bands && Array.isArray(bands.nr) && bands.nr.length) lp.push('NR: ' + bands.nr.map(x => 'n' + x).join(', '));
+    if (bands && Array.isArray(bands.lte) && bands.lte.length) lp.push('LTE: ' + bands.lte.map(x => 'B' + x).join(', '));
+    const hsrActive = Boolean(st.snap && st.snap.modem && st.snap.modem.high_speed_rail);
+    if (hsrActive) {
+      txt('lockInf', lp.length
+        ? '高铁模式接管中（B1/3/8/28 + n1/3/8/28）· 原锁频：' + lp.join(' | ')
+        : '高铁模式接管中（B1/3/8/28 + n1/3/8/28，关闭后自动还原）');
+    } else {
+      txt('lockInf', lp.length ? '已锁频 · ' + lp.join(' | ') : '未锁定（全频段）');
     }
   }
 
@@ -5734,8 +5823,11 @@ html[data-polarity="light"] .px-delay-btn.slow {
 
     // Overview & Modem: Cellular Signal + True 5G CA + Full Cell Details
     const pr = m.primary;
+    if (m.high_speed_rail_mode) st.cfgHsrMode = m.high_speed_rail_mode;
     renderCellularPanel('ov', m, false);
     renderCellularPanel('md', m, true);
+    renderHighSpeedRail();
+    renderLockInfo();
 
     // Overview Row 1 Right: System Health 2x3
     if (Array.isArray(sy.load_avg_x1000) && sy.load_avg_x1000.length >= 3) {
@@ -6044,15 +6136,25 @@ html[data-polarity="light"] .px-delay-btn.slow {
   async function loadCfg() {
     const c = await api('config');
     qa('#nmGrid .choice-card').forEach(b => b.classList.toggle('selected', b.dataset.nm === c.modem.network_mode));
+    st.cfgHsrMode = (c.modem && c.modem.high_speed_rail) || 'off';
+    st.cfgBands = c.modem && c.modem.bands ? {
+      nr: Array.isArray(c.modem.bands.nr) ? c.modem.bands.nr.slice() : [],
+      lte: Array.isArray(c.modem.bands.lte) ? c.modem.bands.lte.slice() : [],
+    } : { nr: [], lte: [] };
+    if (st.snap && st.snap.modem && st.snap.modem.high_speed_rail_mode !== st.cfgHsrMode) {
+      st.snap.modem.high_speed_rail_mode = st.cfgHsrMode;
+      if (st.cfgHsrMode === 'off') st.snap.modem.high_speed_rail = false;
+      else if (st.cfgHsrMode === 'on') st.snap.modem.high_speed_rail = true;
+      renderCellularPanel('ov', st.snap.modem, false);
+      renderCellularPanel('md', st.snap.modem, true);
+    }
     st.nr = new Set(c.modem.bands.nr.filter(b => NR_BANDS.includes(b)));
     st.lte = new Set(c.modem.bands.lte.filter(b => LTE_BANDS.includes(b)));
     $('exNr').value = c.modem.bands.nr.filter(b => !NR_BANDS.includes(b)).join(', ');
     $('exLte').value = c.modem.bands.lte.filter(b => !LTE_BANDS.includes(b)).join(', ');
     syncChips();
-    const lp = [];
-    if (c.modem.bands.nr.length) lp.push('NR: ' + c.modem.bands.nr.map(x => 'n' + x).join(', '));
-    if (c.modem.bands.lte.length) lp.push('LTE: ' + c.modem.bands.lte.map(x => 'B' + x).join(', '));
-    txt('lockInf', lp.length ? '已锁频 · ' + lp.join(' | ') : '未锁定（全频段）');
+    renderHighSpeedRail();
+    renderLockInfo();
 
     const ae = document.activeElement;
     syncModemFields(c.modem.apn, c.modem.roaming);
@@ -9026,6 +9128,35 @@ html[data-polarity="light"] .px-delay-btn.slow {
       await post('modem/redial');
       toast('5G 重拨指令已执行', 'ok');
     });
+
+    // Modem: High-Speed Rail 3-state control (off / auto / on)
+    const hsrOptions = [
+      ['off', '关闭', '常规全频段与默认参数', '已关闭高铁模式，已恢复原频段与制式'],
+      ['auto', '自动', '专网持续 60s 且 ≥2 次 PCI 切换激活，脱网不误退', '高铁模式已设为自动（识别专网+高速切站自动激活）'],
+      ['on', '开启', '立即强制开启高铁抗掉线', '已开启高铁模式（低中频防掉线 + 隧道速连）'],
+    ];
+    for (const [val, title, desc, okMsg] of hsrOptions) {
+      $('hsrGrid').appendChild(el('button', {
+        type: 'button',
+        c: 'choice-card',
+        'data-hsr': val,
+        onclick: e => {
+          if (st.healthMode !== 'takeover') {
+            toast('当前为原厂只读监测模式，无法切换高铁模式', 'warn');
+            return;
+          }
+          runAction(e.currentTarget, async () => {
+            await post('modem/high-speed-rail', { mode: val });
+            toast(okMsg, 'ok');
+            const [snap] = await Promise.all([
+              api('status').catch(() => null),
+              loadCfg().catch(() => {}),
+            ]);
+            if (snap) renderSnap(snap);
+          });
+        },
+      }, el('div', { c: 'choice-card-title' }, title), el('div', { c: 'choice-card-desc' }, desc)));
+    }
 
     // Modem: NR & LTE Band Chips
     for (const b of NR_BANDS) {

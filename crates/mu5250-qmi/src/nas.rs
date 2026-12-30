@@ -26,6 +26,26 @@ pub const DEFAULT_NR: &[u16] = &[
 const LTE: u8 = 8;
 const NR: u8 = 12;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HstInfo {
+    pub lte: bool,
+    pub nr5g: bool,
+}
+
+impl HstInfo {
+    pub fn active(self) -> bool {
+        self.lte || self.nr5g
+    }
+}
+
+pub fn parse_hst_info(r: &TlvReader) -> HstInfo {
+    let detected = |tag| r.get(tag).and_then(|v| v.first()).is_some_and(|&v| v != 0);
+    HstInfo {
+        lte: detected(0x10),
+        nr5g: detected(0x11),
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CellLocation {
     pub rat: Option<Rat>,
@@ -283,6 +303,13 @@ impl Nas {
     }
     pub async fn signal_info(&self) -> Result<Vec<CellTelemetry>> {
         parse_signal(&self.query(0x4f).await?)
+    }
+    pub async fn hst_info(&self) -> Result<HstInfo> {
+        let r = self
+            .request_raw_timeout(0x013a, TlvBuilder::new(), Duration::from_millis(500))
+            .await?;
+        r.check_result().context("QMI service 3 message 0x013a")?;
+        Ok(parse_hst_info(&r))
     }
     pub async fn cell_location(&self) -> Result<CellLocation> {
         let reply = self
@@ -718,6 +745,50 @@ pub fn china_operator(mcc: u16, mnc: u16) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use crate::mock::Mock;
+
+    #[test]
+    fn hst_flags_are_independent_and_use_the_first_byte() {
+        for (tlvs, lte, nr5g) in [
+            (TlvBuilder::new(), false, false),
+            (TlvBuilder::new().put(0x10, []).put(0x11, []), false, false),
+            (
+                TlvBuilder::new().put(0x10, [0]).put(0x11, [0]),
+                false,
+                false,
+            ),
+            (TlvBuilder::new().put(0x10, [2]), true, false),
+            (TlvBuilder::new().put(0x11, [255]), false, true),
+            (TlvBuilder::new().put(0x10, [1]).put(0x11, [1]), true, true),
+            (
+                TlvBuilder::new().put(0x10, [0, 1]).put(0x11, [1, 0]),
+                false,
+                true,
+            ),
+        ] {
+            let r = TlvReader::new(&tlvs.build().unwrap()).unwrap();
+            let info = parse_hst_info(&r);
+            assert_eq!(info, HstInfo { lte, nr5g });
+            assert_eq!(info.active(), lte || nr5g);
+        }
+    }
+
+    #[tokio::test]
+    async fn hst_uses_an_empty_request_and_requires_a_success_result() {
+        let (nas, mut io) = Mock::pair::<3>();
+        let (result, request) = tokio::join!(
+            nas.hst_info(),
+            io.reply(0x013a, TlvBuilder::new().put(0x11, [1]))
+        );
+        assert_eq!(request.tlvs, TlvReader::default());
+        assert!(result.unwrap().nr5g);
+        for reply in [TlvBuilder::new(), TlvBuilder::new().put(2, [1, 0, 94, 0])] {
+            let (result, ()) = tokio::join!(nas.hst_info(), async {
+                let request = io.next().await;
+                io.emit(2, request.txn_id, request.msg_id, reply.put(0x10, [1]));
+            });
+            assert!(result.is_err());
+        }
+    }
 
     async fn zlog_reply(io: &mut Mock, cmd: u32, prefix: &[u8], response: TlvBuilder) {
         let req = io.next().await;

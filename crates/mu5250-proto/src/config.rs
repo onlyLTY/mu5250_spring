@@ -102,6 +102,15 @@ pub enum NetworkMode {
     Prefer5g,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HighSpeedRailMode {
+    #[default]
+    Off,
+    Auto,
+    On,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BandSelection {
@@ -117,6 +126,32 @@ pub struct ModemConfig {
     pub apn: Option<String>,
     pub bands: BandSelection,
     pub roaming: bool,
+    #[serde(default)]
+    pub high_speed_rail: HighSpeedRailMode,
+}
+
+impl ModemConfig {
+    pub const HSR_LTE_BANDS: &'static [u16] = &[1, 3, 8, 28];
+    pub const HSR_NR_BANDS: &'static [u16] = &[1, 3, 8, 28];
+
+    pub fn effective_network_mode(&self, hsr_active: bool) -> NetworkMode {
+        if hsr_active {
+            NetworkMode::Auto
+        } else {
+            self.network_mode
+        }
+    }
+
+    pub fn effective_bands(&self, hsr_active: bool) -> BandSelection {
+        if hsr_active {
+            BandSelection {
+                lte: Self::HSR_LTE_BANDS.to_vec(),
+                nr: Self::HSR_NR_BANDS.to_vec(),
+            }
+        } else {
+            self.bands.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,6 +511,31 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn high_speed_rail_preserves_saved_radio_preferences() {
+        let mut modem: ModemConfig = toml::from_str(
+            r#"network_mode = "5g"
+               bands = { lte = [3], nr = [41, 78] }"#,
+        )
+        .unwrap();
+        let saved = modem.clone();
+        assert_eq!(modem.high_speed_rail, HighSpeedRailMode::Off);
+        for mode in [
+            HighSpeedRailMode::Off,
+            HighSpeedRailMode::Auto,
+            HighSpeedRailMode::On,
+        ] {
+            modem.high_speed_rail = mode;
+            modem = toml::from_str(&toml::to_string(&modem).unwrap()).unwrap();
+            assert_eq!(modem.high_speed_rail, mode);
+            assert_eq!(modem.effective_network_mode(true), NetworkMode::Auto);
+            assert_eq!(modem.effective_bands(true).lte, [1, 3, 8, 28]);
+            assert_eq!(modem.effective_bands(true).nr, [1, 3, 8, 28]);
+            assert_eq!(modem.effective_network_mode(false), saved.network_mode);
+            assert_eq!(modem.effective_bands(false), saved.bands);
+        }
+    }
+
     #[test]
     fn lan_requires_usable_unicast_host() {
         let mut c = AppConfig::default();

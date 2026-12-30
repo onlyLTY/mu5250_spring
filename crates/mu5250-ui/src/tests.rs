@@ -6,7 +6,10 @@ use crate::wallpaper::{
     self, WaveformHistory, WALLPAPER_COUNT, WAVEFORM_CAPACITY, WAVEFORM_HEIGHT, WAVEFORM_WIDTH,
 };
 use mu5250_proto::{
-    config::{ChargePolicy, NetworkMode, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth},
+    config::{
+        ChargePolicy, HighSpeedRailMode, NetworkMode, ProxyEngine, ProxyMode, UsbMode, WifiBand,
+        WifiBandwidth,
+    },
     esim::{EsimProfile, ProfileClass, ProfileState, SimKind, SimSlot, SimSlotInfo},
     ipc::{ErrorCode, ProxyGroupInfo, ProxyNodeItem},
     sms::{SmsDirection, SmsMessage},
@@ -989,6 +992,7 @@ fn quick_screen_tiles_only_navigate_to_subpages_without_direct_toggles() {
         "Action.wifi",
         "Action.roaming",
         "Action.bands",
+        "Action.high-speed-rail",
         "Action.charge",
         "Action.apn",
         "Action.proxy",
@@ -1053,9 +1057,9 @@ fn quick_screen_tiles_only_navigate_to_subpages_without_direct_toggles() {
     requests.borrow_mut().clear();
     tap_at(&mut screen, 83, 204); // APN 与漫游 -> subpage 6
     assert_eq!(screen.ui.get_subpage(), 6);
-    // Scroll down to bottom of Flickable (viewport_height=516, height=432, max scroll=84)
-    drag(&mut screen, (160, 390), (160, 260), 8);
-    // After scrolling down 84px, APN & Roaming SubCard (y=360..452 in viewport) sits at screen y=48+360-84=324..416
+    // Scroll down to bottom of Flickable (viewport_height=626, height=432, max scroll=194)
+    drag(&mut screen, (160, 420), (160, 160), 10);
+    // After scrolling down 194px, APN & Roaming SubCard (y=470..562 in viewport) sits at screen y=48+470-194=324..416
     // Row 1 (运营商与拨号 APN): screen y=324..370
     tap_at(&mut screen, 160, 346);
     assert!(
@@ -1876,6 +1880,27 @@ fn quick_and_system_actions_match_the_protocol() {
             },
         ),
         (Action::Bands, 0, UnlockBands),
+        (
+            Action::HighSpeedRail,
+            0,
+            SetHighSpeedRail {
+                mode: HighSpeedRailMode::Off,
+            },
+        ),
+        (
+            Action::HighSpeedRail,
+            1,
+            SetHighSpeedRail {
+                mode: HighSpeedRailMode::Auto,
+            },
+        ),
+        (
+            Action::HighSpeedRail,
+            2,
+            SetHighSpeedRail {
+                mode: HighSpeedRailMode::On,
+            },
+        ),
         (Action::Roaming, 1, SetDataRoaming { enabled: true }),
         (Action::Apn, 0, SetApn { apn: None }),
         (
@@ -3425,4 +3450,219 @@ fn sim_summary_prefers_formatted_msisdn_and_falls_back_to_iccid() {
     assert_eq!(screen.draw(true), [Clip::FULL]);
     export_frame_if_requested(&screen.frame, "sub8_sms_msisdn");
     assert!(ink(&screen.frame, (24, 54, 272, 40)) > 60);
+}
+
+#[test]
+fn high_speed_rail_modes_telemetry_ipc_monitor_guard_and_subpage6_render() {
+    // 1. Pure status label mapping across all states
+    assert_eq!(
+        model::hsr_status_label(HighSpeedRailMode::Off, false, false),
+        "未开启"
+    );
+    assert_eq!(
+        model::hsr_status_label(HighSpeedRailMode::Off, false, true),
+        "已识别高铁专网"
+    );
+    assert_eq!(
+        model::hsr_status_label(HighSpeedRailMode::Auto, false, false),
+        "自动待命"
+    );
+    assert_eq!(
+        model::hsr_status_label(HighSpeedRailMode::Auto, false, true),
+        "自动待命 · 专网已识别"
+    );
+    assert_eq!(
+        model::hsr_status_label(HighSpeedRailMode::Auto, true, true),
+        "自动生效中"
+    );
+    assert_eq!(
+        model::hsr_status_label(HighSpeedRailMode::On, true, false),
+        "已生效 · 低中频防掉线"
+    );
+    assert_eq!(
+        model::hsr_status_label(HighSpeedRailMode::On, true, true),
+        "已生效 · 低中频防掉线"
+    );
+
+    let mut screen = Screen::new().unwrap();
+    model::sample(&screen.ui);
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    let make_snap = |mode: HighSpeedRailMode, active: bool, detected: bool| {
+        let mut s = TelemetrySnapshot::default();
+        s.modem.connected = true;
+        s.modem.carrier = Some("中国联通".into());
+        s.modem.plmn = Some("460-01".into());
+        s.modem.apn = Some("3gnet".into());
+        s.modem.qos_5qi = Some(8);
+        s.modem.ambr_dl_kbps = Some(500_000);
+        s.modem.ambr_ul_kbps = Some(100_000);
+        s.modem.roaming_enabled = true;
+        s.modem.roaming = Some(false);
+        s.modem.ipv4 = Some("100.64.12.88".parse().unwrap());
+        s.modem.ipv6 = Some("2408:8207::1".parse().unwrap());
+        s.modem.sim_slot = Some(SimSlot::Slot1);
+        s.modem.high_speed_rail_mode = mode;
+        s.modem.high_speed_rail = active;
+        s.modem.hst_detected = detected;
+        s.modem.primary = Some(CellTelemetry {
+            rat: Some(Rat::NrSa),
+            band: Some(78),
+            bandwidth_khz: Some(100_000),
+            pci: Some(282),
+            arfcn: Some(627_264),
+            rsrp_dbm_x10: Some(-840),
+            rsrq_db_x10: Some(-100),
+            sinr_db_x10: Some(185),
+            rssi_dbm_x10: Some(-560),
+        });
+        s.wifi.enabled = true;
+        s.wifi.ssid = Some("MU5250_5G".into());
+        s.system.boot_mode = RunningMode::Custom;
+        s
+    };
+
+    // 2. Telemetry sync across Off / Auto(待命/识别/生效) / On
+    for (mode, active, detected, expected_idx, expected_label, expected_suffix) in [
+        (HighSpeedRailMode::Off, false, false, 0, "未开启", ""),
+        (HighSpeedRailMode::Off, false, true, 0, "已识别高铁专网", " · 高铁专网"),
+        (HighSpeedRailMode::Auto, false, false, 1, "自动待命", ""),
+        (
+            HighSpeedRailMode::Auto,
+            false,
+            true,
+            1,
+            "自动待命 · 专网已识别",
+            " · 高铁专网",
+        ),
+        (HighSpeedRailMode::Auto, true, true, 1, "自动生效中", " · 高铁生效"),
+        (
+            HighSpeedRailMode::On,
+            true,
+            false,
+            2,
+            "已生效 · 低中频防掉线",
+            " · 高铁生效",
+        ),
+    ] {
+        let snap = make_snap(mode, active, detected);
+        c.update(
+            &screen.ui,
+            Update::Event(IpcEvent::Telemetry {
+                snapshot: Box::new(snap),
+            }),
+        );
+        assert_eq!(screen.ui.get_hsr_mode(), expected_idx);
+        assert_eq!(screen.ui.get_hsr_active(), active);
+        assert_eq!(screen.ui.get_hst_detected(), detected);
+        assert_eq!(screen.ui.get_hsr_status_label(), expected_label);
+        if expected_suffix.is_empty() {
+            assert!(!screen.ui.get_diag_meta_line().contains("高铁"));
+            assert!(!screen.ui.get_status_subtitle().contains("高铁"));
+        } else {
+            assert!(
+                screen.ui.get_diag_meta_line().ends_with(expected_suffix),
+                "unexpected diag_meta_line: {}",
+                screen.ui.get_diag_meta_line()
+            );
+            assert!(
+                screen.ui.get_status_subtitle().ends_with(expected_suffix),
+                "unexpected status_subtitle: {}",
+                screen.ui.get_status_subtitle()
+            );
+        }
+    }
+
+    // 3. Tapping 关闭 / 自动 / 开启 on subpage 6 emits Action::HighSpeedRail(0/1/2) and sends IPC
+    screen.ui.set_screen(0);
+    screen.ui.set_subpage(6);
+    screen.ui.set_bands_expanded(false);
+    screen.ui.set_toast("".into());
+    screen.draw(true);
+
+    // HSR card is at viewport y=302..402 -> screen y=48+302..48+402 = 350..450
+    // Segmented buttons are at card y=48..88 (screen y=398..438), card x=12/104/196 + 14 => centers x=68, 160, 252
+    for (idx, tap_x, expected_mode, expected_toast, expected_active) in [
+        (0, 68, HighSpeedRailMode::Off, "已关闭高铁模式", false),
+        (1, 160, HighSpeedRailMode::Auto, "高铁模式：自动待命", false),
+        (2, 252, HighSpeedRailMode::On, "已开启高铁模式", true),
+    ] {
+        emitted.borrow_mut().clear();
+        tap_at(&mut screen, tap_x, 418);
+        assert_eq!(*emitted.borrow(), vec![(Action::HighSpeedRail, idx)]);
+
+        let req = c.action(&screen.ui, Action::HighSpeedRail, idx);
+        assert_eq!(
+            req,
+            Some(IpcRequest::SetHighSpeedRail {
+                mode: expected_mode,
+            })
+        );
+        assert_eq!(screen.ui.get_hsr_mode(), idx);
+        assert_eq!(screen.ui.get_hsr_active(), expected_active);
+        assert_eq!(screen.ui.get_toast(), expected_toast);
+        assert!(!screen.ui.get_failed());
+
+        let follow = c.update(&screen.ui, Update::Reply(req.unwrap(), IpcResponse::Ok));
+        assert_eq!(follow, vec![IpcRequest::GetStatus]);
+        assert_eq!(screen.ui.get_toast(), expected_toast);
+    }
+
+    // 4. Monitor (stock) mode intercepts Action::HighSpeedRail with read-only toast and no IPC
+    screen.ui.set_stock_mode(true);
+    let mode_before = screen.ui.get_hsr_mode();
+    assert_eq!(c.action(&screen.ui, Action::HighSpeedRail, 0), None);
+    assert_eq!(screen.ui.get_hsr_mode(), mode_before);
+    assert!(screen.ui.get_failed());
+    assert!(screen.ui.get_toast().contains("只读"));
+    screen.ui.set_stock_mode(false);
+
+    // 5. Render & export subpage 6 in Auto + hst_detected + hsr_active (bands_expanded = false)
+    let active_snap = make_snap(HighSpeedRailMode::Auto, true, true);
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(active_snap),
+        }),
+    );
+    screen.ui.set_network(0);
+    screen.ui.set_bands(0);
+    screen.ui.set_subpage(6);
+    screen.ui.set_bands_expanded(false);
+    screen.ui.set_toast("".into());
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    export_frame_if_requested(&screen.frame, "sub6_hsr_active");
+    // Cellular summary card + HSR card (screen y=350..450) must render cleanly
+    assert!(ink(&screen.frame, (24, 134, 272, 96)) > 120);
+    assert!(ink(&screen.frame, (24, 354, 272, 92)) > 160);
+
+    // 6. Render & export subpage 6 in Off + hst_detected + bands_expanded = true (scrolled to show expanded bands & bottom)
+    let off_snap = make_snap(HighSpeedRailMode::Off, false, true);
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(off_snap),
+        }),
+    );
+    screen.ui.set_bands_expanded(true);
+    screen.ui.set_toast("".into());
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    // Scroll to bottom of Flickable (viewport_height=680, height=432, max scroll=248)
+    for _ in 0..2 {
+        drag(&mut screen, (160, 420), (160, 140), 10);
+    }
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    export_frame_if_requested(&screen.frame, "sub6_hsr_off");
+    // HSR card (screen y=102..202), expanded bands card (212..314), APN/roaming (324..416), bottom button (424..468)
+    assert!(ink(&screen.frame, (24, 106, 272, 92)) > 160);
+    assert!(ink(&screen.frame, (24, 216, 272, 96)) > 160);
+    assert!(ink(&screen.frame, (24, 328, 272, 86)) > 120);
+    assert!(ink(&screen.frame, (24, 428, 272, 38)) > 60);
 }

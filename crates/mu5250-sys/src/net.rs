@@ -49,6 +49,27 @@ pub(crate) fn tune_queues(d: &dyn Device, iface: &str, rps_cpus: &str, replace_q
     }
 }
 
+/// 缩短切站时的重试和保活周期，关闭后恢复设备 5.15 内核的常规参数。
+pub fn set_high_speed_rail(d: &dyn Device, enabled: bool) {
+    for (name, rail, normal) in [
+        ("tcp_early_retrans", "3", "3"),
+        ("tcp_recovery", "1", "1"),
+        ("tcp_thin_linear_timeouts", "1", "0"),
+        ("tcp_mtu_probing", "1", "1"),
+        ("tcp_frto", "2", "2"),
+        ("tcp_retries2", "8", "15"),
+        ("tcp_syn_retries", "4", "6"),
+        ("tcp_keepalive_time", "45", "120"),
+        ("tcp_keepalive_intvl", "10", "75"),
+        ("tcp_keepalive_probes", "3", "9"),
+    ] {
+        let _ = d.set(
+            &format!("/proc/sys/net/ipv4/{name}"),
+            if enabled { rail } else { normal },
+        );
+    }
+}
+
 /// 每次网络接口就绪后重新应用，内核缺少某项支持时继续设置其余项。
 pub fn tune(d: &dyn Device) {
     let _ = d.set("/proc/sys/net/core/rmem_max", "8388608");
@@ -447,6 +468,48 @@ pub fn probe(d: &dyn Device, c: Counters, settings: &[Settings; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_speed_rail_tunes_and_restores_all_tcp_settings() {
+        let d = crate::mock::Fake::default();
+        let keys = [
+            "tcp_early_retrans",
+            "tcp_recovery",
+            "tcp_thin_linear_timeouts",
+            "tcp_mtu_probing",
+            "tcp_frto",
+            "tcp_retries2",
+            "tcp_syn_retries",
+            "tcp_keepalive_time",
+            "tcp_keepalive_intvl",
+            "tcp_keepalive_probes",
+        ];
+        for (enabled, values) in [
+            (true, [3, 1, 1, 1, 2, 8, 4, 45, 10, 3]),
+            (false, [3, 1, 0, 1, 2, 15, 6, 120, 75, 9]),
+        ] {
+            set_high_speed_rail(&d, enabled);
+            assert_eq!(d.take().len(), keys.len());
+            for (key, expected) in keys.into_iter().zip(values) {
+                assert_eq!(
+                    d.number(&format!("/proc/sys/net/ipv4/{key}")),
+                    Some(expected),
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn high_speed_rail_continues_after_a_missing_sysctl() {
+        let d = crate::mock::Fake::default();
+        let missing = "/proc/sys/net/ipv4/tcp_thin_linear_timeouts";
+        d.fail_next_write(missing, libc::ENOENT);
+        set_high_speed_rail(&d, true);
+        assert_eq!(d.take().len(), 10);
+        assert!(!d.exists(missing));
+        assert_eq!(d.number("/proc/sys/net/ipv4/tcp_keepalive_probes"), Some(3));
+    }
 
     const SYSCTLS: [(&str, &str); 17] = [
         ("core/rmem_max", "8388608"),

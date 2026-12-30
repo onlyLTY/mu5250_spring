@@ -27,6 +27,7 @@ use tower::ServiceExt;
 const POSTS: &[(&str, &str)] = &[
     ("/api/modem/redial", "redial"),
     ("/api/modem/roaming", "set_data_roaming"),
+    ("/api/modem/high-speed-rail", "set_high_speed_rail"),
     ("/api/modem/apn", "set_apn"),
     ("/api/modem/mode", "set_network_mode"),
     ("/api/modem/bands", "lock_bands"),
@@ -1059,6 +1060,229 @@ mod tests {
             .is_none());
     }
 
+    async fn expect_radio(io: &mut mu5250_qmi::mock::Mock, mode: u16, lte: &[u16], nr: &[u16]) {
+        use mu5250_qmi::codec::TlvBuilder;
+
+        let pref = io.reply(0x33, TlvBuilder::new()).await;
+        assert_eq!(pref.tlvs.u16(0x11).unwrap(), mode);
+        let bands = io.reply(0x33, TlvBuilder::new()).await;
+        for (tag, expected) in [(0x24, lte), (0x2f, nr), (0x30, nr)] {
+            let mask = bands.tlvs.require(tag).unwrap();
+            let actual: Vec<_> = (0..mask.len() * 8)
+                .filter(|i| mask[i / 8] & (1 << (i % 8)) != 0)
+                .map(|i| i as u16 + 1)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn high_speed_rail_restores_bands_and_yields_to_manual_radio_changes() {
+        use mu5250_qmi::{
+            mock::Mock,
+            nas::{DEFAULT_LTE, DEFAULT_NR},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.modem.network_mode = NetworkMode::LteOnly;
+        let (mut app, device) =
+            power_control::tests::fixture(dir.path().join("config.toml"), config);
+        let (nas, mut io) = Mock::pair::<3>();
+        Arc::get_mut(&mut app.0).unwrap().radio_client = Some(nas);
+        let token = app.auth.login("mu5250".into()).await.unwrap();
+        let routes = router(app.clone());
+        let rail = "high-speed-rail";
+        let enable = || {
+            (
+                rail,
+                json!({"mode": "on"}),
+                0x58,
+                ModemConfig::HSR_LTE_BANDS,
+                ModemConfig::HSR_NR_BANDS,
+            )
+        };
+        for (op, body, mode, lte, nr) in [
+            enable(),
+            (rail, json!({"mode": "off"}), 0x10, DEFAULT_LTE, DEFAULT_NR),
+            enable(),
+            (rail, json!({"mode": "auto"}), 0x10, DEFAULT_LTE, DEFAULT_NR),
+            enable(),
+            ("mode", json!({"mode": "5g"}), 0x40, DEFAULT_LTE, DEFAULT_NR),
+            enable(),
+            ("bands", json!({"lte": [3], "nr": [78]}), 0x40, &[3], &[78]),
+            enable(),
+            ("unlock-bands", json!({}), 0x40, DEFAULT_LTE, DEFAULT_NR),
+        ] {
+            let before = app.config().modem;
+            let request = axum::extract::Request::builder()
+                .method("POST")
+                .uri(format!("/api/modem/{op}"))
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let radio = expect_radio(&mut io, mode, lte, nr);
+            let (response, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(routes.clone().oneshot(request), radio)
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.unwrap().status(), 200, "{op}");
+            let enabled = mode == 0x58;
+            let saved = AppConfig::load(&app.path).unwrap().modem;
+            assert_eq!(saved, app.config().modem);
+            let expected = if enabled {
+                HighSpeedRailMode::On
+            } else if body["mode"] == "auto" {
+                HighSpeedRailMode::Auto
+            } else {
+                HighSpeedRailMode::Off
+            };
+            assert_eq!(saved.high_speed_rail, expected);
+            assert_eq!(app.status().modem.high_speed_rail_mode, expected);
+            assert_eq!(app.status().modem.high_speed_rail, enabled);
+            assert_eq!(
+                device.number("/proc/sys/net/ipv4/tcp_keepalive_time"),
+                Some(if enabled { 45 } else { 120 })
+            );
+            assert_eq!(
+                device.number("/proc/sys/net/ipv4/tcp_retries2"),
+                Some(if enabled { 8 } else { 15 })
+            );
+            if op == rail {
+                assert_eq!(saved.network_mode, before.network_mode);
+                assert_eq!(saved.bands, before.bands);
+                let (restarted, _) = power_control::tests::fixture(
+                    app.path.clone(),
+                    AppConfig::load(&app.path).unwrap(),
+                );
+                assert_eq!(restarted.status().modem.high_speed_rail_mode, expected);
+                assert_eq!(restarted.status().modem.high_speed_rail, enabled);
+            }
+        }
+        assert_eq!(app.config().modem.network_mode, NetworkMode::NrOnly);
+        assert_eq!(app.config().modem.bands, BandSelection::default());
+    }
+
+    #[tokio::test]
+    async fn hsr_auto_retries_nas_and_restores_active_state_after_failed_save() {
+        use mu5250_proto::telemetry::CellTelemetry;
+        use mu5250_qmi::{codec::TlvBuilder, mock::Mock};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.modem.network_mode = NetworkMode::LteOnly;
+        config.modem.bands = BandSelection {
+            lte: vec![3],
+            nr: vec![78],
+        };
+        let (mut app, device) =
+            power_control::tests::fixture(dir.path().join("config.toml"), config);
+        let (nas, mut io) = Mock::pair::<3>();
+        Arc::get_mut(&mut app.0).unwrap().radio_client = Some(nas);
+        let token = app.auth.login("mu5250".into()).await.unwrap();
+        let routes = router(app.clone());
+        let post = |mode: &str| {
+            let request = axum::extract::Request::builder()
+                .method("POST")
+                .uri("/api/modem/high-speed-rail")
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(json!({"mode":mode}).to_string()))
+                .unwrap();
+            routes.clone().oneshot(request)
+        };
+        assert_eq!(post("auto").await.unwrap().status(), 200);
+        let c = app.config().modem;
+        let start = Instant::now();
+        let tick = async |s, hst, pci| {
+            app.snapshot.send_modify(|snapshot| {
+                snapshot.modem.hst_detected = hst;
+                snapshot.modem.primary = Some(CellTelemetry {
+                    pci: Some(pci),
+                    ..Default::default()
+                });
+            });
+            app.state
+                .lock()
+                .await
+                .tick_hsr(&app, &c, start + Duration::from_secs(s))
+                .await;
+        };
+        let check = |active| {
+            let modem = app.status().modem;
+            assert_eq!(modem.high_speed_rail_mode, HighSpeedRailMode::Auto);
+            assert_eq!(modem.high_speed_rail, active);
+            assert_eq!(app.config().modem, c);
+            assert_eq!(
+                device.number("/proc/sys/net/ipv4/tcp_retries2"),
+                Some(if active { 8 } else { 15 })
+            );
+        };
+        let rail = ModemConfig::HSR_LTE_BANDS;
+        let nr = ModemConfig::HSR_NR_BANDS;
+        timeout(Duration::from_secs(5), async {
+            tick(0, true, 1).await;
+            tick(30, true, 2).await;
+            // 频段下发失败时先恢复制式，下一轮继续重试。
+            tokio::join!(tick(60, true, 3), async {
+                let pref = io.reply(0x33, TlvBuilder::new()).await;
+                assert_eq!(pref.tlvs.u16(0x11).unwrap(), 0x58);
+                let bands = io.next().await;
+                io.emit(
+                    2,
+                    bands.txn_id,
+                    bands.msg_id,
+                    TlvBuilder::new().put(2, [1, 0, 3, 0]),
+                );
+                let restored = io.reply(0x33, TlvBuilder::new()).await;
+                assert_eq!(restored.tlvs.u16(0x11).unwrap(), 0x10);
+            });
+            assert!(!app.status().modem.high_speed_rail);
+            assert_eq!(device.number("/proc/sys/net/ipv4/tcp_retries2"), None);
+            tokio::join!(tick(62, true, 3), expect_radio(&mut io, 0x58, rail, nr));
+            assert_eq!(post("auto").await.unwrap().status(), 200);
+            check(true);
+            tick(70, false, 4).await;
+            std::fs::write(&app.path, "[invalid").unwrap();
+            let (response, ()) = tokio::join!(post("off"), async {
+                expect_radio(&mut io, 0x10, &[3], &[78]).await;
+                expect_radio(&mut io, 0x58, rail, nr).await;
+            });
+            assert_eq!(response.unwrap().status(), 502);
+            check(true);
+            tick(309, false, 4).await;
+            check(true);
+            tokio::join!(
+                tick(310, false, 4),
+                expect_radio(&mut io, 0x10, &[3], &[78])
+            );
+            check(false);
+            app.config().save(&app.path).unwrap();
+            assert_eq!(
+                app.dispatch(
+                    1,
+                    IpcRequest::SetNetworkMode {
+                        mode: c.network_mode
+                    }
+                )
+                .await,
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                app.status().modem.high_speed_rail_mode,
+                HighSpeedRailMode::Off
+            );
+            assert_eq!(
+                AppConfig::load(&app.path).unwrap().modem.high_speed_rail,
+                HighSpeedRailMode::Off
+            );
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn modem_settings_are_saved_and_published_while_roaming_is_blocked() {
         let dir = tempfile::tempdir().unwrap();
@@ -1202,6 +1426,13 @@ mod tests {
             ("/api/modem/redial", json!({}), 409),
             ("/api/modem/roaming", json!({"enabled":true}), 409),
             ("/api/modem/roaming", json!({"enabled":"on"}), 400),
+            ("/api/modem/high-speed-rail", json!({"mode":"on"}), 409),
+            ("/api/modem/high-speed-rail", json!({"mode":"auto"}), 409),
+            ("/api/modem/high-speed-rail", json!({"mode":"off"}), 409),
+            ("/api/modem/high-speed-rail", json!({"mode":"other"}), 400),
+            ("/api/modem/high-speed-rail", json!({"mode":true}), 400),
+            ("/api/modem/high-speed-rail", json!({"enabled":true}), 400),
+            ("/api/modem/high-speed-rail", json!({}), 400),
             ("/api/modem/apn", json!({"apn":null}), 409),
             ("/api/modem/apn", json!({"apn":"bad apn"}), 400),
         ] {
