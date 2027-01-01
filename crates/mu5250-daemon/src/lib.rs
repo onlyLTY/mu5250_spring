@@ -225,7 +225,13 @@ impl App {
             traffic: Mutex::new(traffic::Ledger::open(
                 path.with_file_name("state").join("traffic_history.json"),
             )?),
-            sms: modem::Sms::open(path.with_file_name("state").join("sms_read.json"))?,
+            sms: {
+                let read = path.with_file_name("state").join("sms_read.json");
+                match mode {
+                    Mode::Takeover => modem::Sms::open(read)?,
+                    Mode::Monitor => modem::Sms::open_monitor(read)?,
+                }
+            },
             sms_forward: sms_forward::ServerChanForwarder::new()?,
             device,
             controller: proxy::Controller::new()?,

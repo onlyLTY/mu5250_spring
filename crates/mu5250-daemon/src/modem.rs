@@ -2,7 +2,7 @@ use super::*;
 use mu5250_proto::{
     esim::{ProfileState, SimKind, SimSlot, SimSlotInfo},
     ipc::DownloadStage,
-    sms::SmsMessage,
+    sms::{SmsDirection, SmsMessage},
     telemetry::{CellTelemetry, DeviceIdentity, ModemTelemetry, Rat},
 };
 use mu5250_qmi::{
@@ -149,10 +149,6 @@ pub async fn device_identity(d: &dyn Device) -> DeviceIdentity {
     identity.iccid = sim.ok().and_then(Result::ok);
     identity
 }
-async fn require_active(slot: SimSlot) -> Result<Wms> {
-    ensure!(slot == active().await?, "请先切换到目标 SIM 卡");
-    Wms::connect().await
-}
 pub async fn slots() -> Result<Vec<SimSlotInfo>> {
     let uim = Uim::connect().await?;
     let status = uim.card_status().await?;
@@ -213,23 +209,50 @@ pub async fn command(app: &App, id: u64, req: IpcRequest) -> Result<IpcResponse>
     use IpcRequest::*;
     let slot = match &req {
         ListSms { slot } => {
-            let (_, records) = app.sms.list_sms(*slot).await?;
-            return Ok(IpcResponse::SmsList {
-                messages: records.into_iter().map(|r| r.message).collect(),
-            });
+            let messages = if app.takeover() {
+                app.sms.list_stored(*slot).await
+            } else {
+                let (_, records) = app.sms.list_sms(*slot).await?;
+                records.into_iter().map(|r| r.message).collect()
+            };
+            return Ok(IpcResponse::SmsList { messages });
         }
         MarkSmsRead { slot, ids } => {
             app.mark_inbox_read(*slot, ids).await?;
             return Ok(IpcResponse::Ok);
         }
         SendSms { message } => {
-            let ids = require_active(message.slot).await?.send(message).await?;
+            let wms = app.sms.connect(message.slot).await?;
+            let ids = wms.send(message).await?;
+            if app.takeover() {
+                let sent = SmsMessage {
+                    id: 0,
+                    slot: message.slot,
+                    direction: SmsDirection::Outgoing,
+                    number: message.to.clone(),
+                    text: message.text.clone(),
+                    timestamp_ms: Some(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64,
+                    ),
+                    read: true,
+                };
+                if let Err(e) = app.sms.store_local(sent).await {
+                    tracing::warn!("短信已发送，保存发件记录失败，{e:#}");
+                }
+            }
             return Ok(IpcResponse::SmsSent {
                 id: ids.first().copied().map(u32::from),
             });
         }
         DeleteSms { slot, id } => {
-            app.sms.delete_sms(*slot, *id).await?;
+            if app.takeover() {
+                app.sms.delete_stored(*slot, *id).await?;
+            } else {
+                app.sms.delete_sms(*slot, *id).await?;
+            }
             return Ok(IpcResponse::Ok);
         }
         ListSimSlots => {
@@ -346,6 +369,18 @@ enum SmsArrival {
     Transfer(Part),
 }
 
+struct CompletedSms {
+    message: SmsMessage,
+    modem_ids: Vec<u32>,
+}
+
+impl CompletedSms {
+    fn single(message: SmsMessage, stored: bool) -> Self {
+        let modem_ids = if stored { vec![message.id] } else { vec![] };
+        Self { message, modem_ids }
+    }
+}
+
 struct PendingConcat {
     deadline: Instant,
     stored: bool,
@@ -360,9 +395,12 @@ struct PendingSms {
 }
 
 impl PendingSms {
-    fn complete_stored(&mut self, r: SmsRecord) -> Option<SmsMessage> {
+    fn complete_stored(&mut self, r: SmsRecord) -> Option<CompletedSms> {
         if r.ids.len() == 1 {
-            return Some(r.message);
+            return Some(CompletedSms {
+                message: r.message,
+                modem_ids: r.ids,
+            });
         }
         self.groups.retain(|group| {
             !group.stored
@@ -380,12 +418,15 @@ impl PendingSms {
         }) {
             return None;
         }
-        let message = r.message.clone();
+        let completed = CompletedSms {
+            message: r.message.clone(),
+            modem_ids: r.ids.clone(),
+        };
         self.recent.push_back((now + CONCAT_WAIT, r));
-        Some(message)
+        Some(completed)
     }
 
-    fn push(&mut self, arrival: SmsArrival) -> Option<SmsMessage> {
+    fn push(&mut self, arrival: SmsArrival) -> Option<CompletedSms> {
         let stored = matches!(arrival, SmsArrival::Stored(_));
         let part = match arrival {
             SmsArrival::Stored(r) if r.complete => return self.complete_stored(r),
@@ -396,7 +437,7 @@ impl PendingSms {
             SmsArrival::Transfer(p) => p,
         };
         let Some(concat) = part.concat.filter(|c| c.total > 1) else {
-            return Some(part.message);
+            return Some(CompletedSms::single(part.message, stored));
         };
         let Some(index) = self
             .groups
@@ -419,14 +460,17 @@ impl PendingSms {
             return None;
         }
         let group = self.groups.remove(index).unwrap();
-        assemble(group.parts).pop().map(|r| r.message)
+        assemble(group.parts).pop().map(|r| CompletedSms {
+            message: r.message,
+            modem_ids: if stored { r.ids } else { vec![] },
+        })
     }
 
     // 等待 QMI 和重连时继续处理超时，避免取消正在进行的读取或丢弃暂存分片。
-    async fn wait_for<T>(
+    async fn wait_for<T, F: std::future::Future<Output = ()>>(
         &mut self,
         future: impl std::future::Future<Output = T>,
-        mut emit: impl FnMut(SmsMessage),
+        mut emit: impl FnMut(CompletedSms) -> F,
     ) -> T {
         tokio::pin!(future);
         while let Some(deadline) = self
@@ -453,43 +497,63 @@ impl PendingSms {
             let mut group = self.groups.pop_front().unwrap();
             group.parts.sort_by_key(|p| p.concat.unwrap().part);
             for part in group.parts {
-                emit(part.message);
+                emit(CompletedSms::single(part.message, group.stored)).await;
             }
         }
         future.await
     }
 }
 
-async fn next_sms(wms: &Wms, events: &mut broadcast::Receiver<Frame>) -> Result<SmsArrival> {
+async fn next_sms(events: &mut broadcast::Receiver<Frame>) -> Result<Incoming> {
     loop {
-        let frame = events.recv().await?;
-        let Ok(event) = Incoming::parse(&frame) else {
-            continue;
-        };
-        let slot = active().await?;
-        match event {
-            Incoming::Stored(id) => {
-                if let Some(r) = wms
-                    .list(slot)
-                    .await?
-                    .into_iter()
-                    .find(|r| r.ids.contains(&id))
-                {
-                    return Ok(SmsArrival::Stored(r));
-                }
-            }
-            Incoming::Transfer {
-                transaction, pdu, ..
-            } => {
-                return Ok(SmsArrival::Transfer(Part::from_decoded(
-                    slot,
-                    transaction,
-                    pdu::decode(&pdu)?,
-                    false,
-                )));
-            }
+        if let Ok(event) = Incoming::parse(&events.recv().await?) {
+            return Ok(event);
         }
     }
+}
+
+async fn deliver_sms(app: &App, wms: &Wms, completed: CompletedSms) -> Result<()> {
+    if !app.takeover() {
+        app.received_sms(completed.message);
+        return Ok(());
+    }
+    let transfer = completed
+        .modem_ids
+        .is_empty()
+        .then(|| completed.message.clone());
+    match app
+        .sms
+        .ingest_incoming(wms, completed.message, completed.modem_ids)
+        .await
+    {
+        Ok(persisted) => app.report_stored(persisted),
+        Err(e) => {
+            if let Some(message) = transfer {
+                app.retry_transfer(message);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+async fn expire_sms(app: &App, wms: &Wms, completed: CompletedSms) -> Result<()> {
+    if !app.takeover() || completed.modem_ids.is_empty() {
+        return deliver_sms(app, wms, completed).await;
+    }
+    // 等待期间可能已切卡、手动删除、同步腾槽或拼齐。只处理仍在原位的残片。
+    let _state = app.state.lock().await;
+    let slot = completed.message.slot;
+    if app.sms.active_slot().await? == slot
+        && wms
+            .list(slot)
+            .await?
+            .iter()
+            .any(|r| !r.complete && r.ids == completed.modem_ids && r.message == completed.message)
+    {
+        deliver_sms(app, wms, completed).await?;
+    }
+    Ok(())
 }
 
 async fn incoming(app: &App, pending: &mut PendingSms) -> Result<()> {
@@ -499,12 +563,59 @@ async fn incoming(app: &App, pending: &mut PendingSms) -> Result<()> {
         wms.set_routes().await?
     }
     wms.set_event_report(true).await?;
+    if app.takeover() {
+        let _state = app.state.lock().await;
+        let sync = async {
+            let slot = active().await?;
+            app.sms.sync_slot_with_wms(&wms, slot, true).await
+        };
+        if let Err(e) = sync.await {
+            tracing::warn!("启动同步基带短信失败，{e:#}");
+        }
+    }
     loop {
-        let arrival = pending
-            .wait_for(next_sms(&wms, &mut events), |m| app.received_sms(m))
+        let event = pending
+            .wait_for(next_sms(&mut events), |completed| {
+                let wms = &wms;
+                async move {
+                    if let Err(e) = expire_sms(app, wms, completed).await {
+                        tracing::warn!("处理超时短信分片失败，{e:#}");
+                    }
+                }
+            })
             .await?;
-        if let Some(message) = pending.push(arrival) {
-            app.received_sms(message);
+        // 与 IPC 的切卡和 ListSms 串行，避免读完 Stored 到腾槽之间下标被复用。
+        let _state = if app.takeover() {
+            Some(app.state.lock().await)
+        } else {
+            None
+        };
+        let slot = active().await?;
+        let arrival = match event {
+            Incoming::Stored(id) => {
+                let Some(r) = wms
+                    .list(slot)
+                    .await?
+                    .into_iter()
+                    .find(|r| r.ids.contains(&id))
+                else {
+                    continue;
+                };
+                SmsArrival::Stored(r)
+            }
+            Incoming::Transfer {
+                transaction, pdu, ..
+            } => SmsArrival::Transfer(Part::from_decoded(
+                slot,
+                transaction,
+                pdu::decode(&pdu)?,
+                false,
+            )),
+        };
+        if let Some(completed) = pending.push(arrival) {
+            if let Err(e) = deliver_sms(app, &wms, completed).await {
+                tracing::warn!("短信入库失败，{e:#}");
+            }
         }
     }
 }
@@ -514,11 +625,17 @@ pub async fn sms_events(app: App) {
         if let Err(e) = incoming(&app, &mut pending).await {
             tracing::warn!("WMS 短信监听重连，{e:#}");
         }
-        pending
-            .wait_for(tokio::time::sleep(Duration::from_secs(5)), |m| {
-                app.received_sms(m)
-            })
-            .await;
+        if app.takeover() {
+            // 保留暂存分片，重连后在新的 WMS 会话中处理超时。
+            tokio::time::sleep(CONCAT_WAIT).await;
+        } else {
+            pending
+                .wait_for(tokio::time::sleep(CONCAT_WAIT), |m| {
+                    app.received_sms(m.message);
+                    std::future::ready(())
+                })
+                .await;
+        }
     }
 }
 
@@ -829,16 +946,20 @@ mod tests {
             let single = delivery("验证码", 8);
             let start = Instant::now();
             let ready = pending
-                .wait_for(async { arrival(stored, &single, &[0]) }, |_| panic!())
+                .wait_for(async { arrival(stored, &single, &[0]) }, async |_| panic!())
                 .await;
-            assert_eq!(pending.push(ready).unwrap().text, "验证码");
+            assert_eq!(pending.push(ready).unwrap().message.text, "验证码");
             assert_eq!(start.elapsed(), Duration::ZERO);
             assert_eq!(
-                pending.push(arrival(stored, &long, &[0, 1])).unwrap().text,
+                pending
+                    .push(arrival(stored, &long, &[0, 1]))
+                    .unwrap()
+                    .message
+                    .text,
                 "甲".repeat(72)
             );
             pending
-                .wait_for(tokio::time::sleep(CONCAT_WAIT), |_| panic!())
+                .wait_for(tokio::time::sleep(CONCAT_WAIT), async |_| panic!())
                 .await;
         }
     }
@@ -857,7 +978,12 @@ mod tests {
                     assert!(pending.push(arrival(stored, &pdus, &order[..n])).is_none());
                     tokio::time::advance(Duration::from_millis(500)).await;
                 }
-                let message = pending.push(arrival(stored, &pdus, order)).unwrap();
+                let completed = pending.push(arrival(stored, &pdus, order)).unwrap();
+                assert_eq!(
+                    completed.modem_ids.len(),
+                    if stored { order.len() } else { 0 }
+                );
+                let message = completed.message;
                 assert_eq!(message.text, text);
                 assert_eq!(message.id, 2147483652);
                 if stored {
@@ -865,7 +991,7 @@ mod tests {
                     assert!(pending.push(arrival(true, &pdus, order)).is_none());
                 }
                 pending
-                    .wait_for(tokio::time::sleep(CONCAT_WAIT * 2), |_| panic!())
+                    .wait_for(tokio::time::sleep(CONCAT_WAIT * 2), async |_| panic!())
                     .await;
                 assert!(pending.recent.is_empty());
             }
@@ -882,14 +1008,16 @@ mod tests {
             pending
                 .wait_for(
                     tokio::time::sleep(Duration::from_millis(4999)),
-                    |_| panic!(),
+                    async |_| panic!(),
                 )
                 .await;
             assert!(pending.push(arrival(stored, &pdus, &[0])).is_none());
             let mut sent = Vec::new();
             pending
                 .wait_for(tokio::time::sleep(CONCAT_WAIT), |m| {
-                    sent.push((start.elapsed(), m.text))
+                    assert_eq!(m.modem_ids.len(), usize::from(stored));
+                    sent.push((start.elapsed(), m.message.text));
+                    std::future::ready(())
                 })
                 .await;
             assert_eq!(sent, [(Duration::from_secs(5), "甲".repeat(67))]);
@@ -909,16 +1037,17 @@ mod tests {
         let mut sent = Vec::new();
         pending
             .wait_for(tokio::time::sleep(Duration::from_millis(4500)), |m| {
-                sent.push(m.text)
+                sent.push(m.message.text);
+                std::future::ready(())
             })
             .await;
         assert_eq!(sent, ["甲".repeat(67), "尾".into()]);
         assert_eq!(
-            pending.push(arrival(false, &b, &[1])).unwrap().text,
+            pending.push(arrival(false, &b, &[1])).unwrap().message.text,
             "乙".repeat(134) + "结尾部分"
         );
         pending
-            .wait_for(tokio::time::sleep(CONCAT_WAIT), |_| panic!())
+            .wait_for(tokio::time::sleep(CONCAT_WAIT), async |_| panic!())
             .await;
     }
 
