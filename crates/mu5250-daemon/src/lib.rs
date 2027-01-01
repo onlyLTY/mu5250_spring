@@ -967,6 +967,12 @@ impl Runtime {
             net::clear_wan(&Linux);
             return Err(e);
         }
+        let proxy_cfg = if app.snapshot.borrow().proxy.running {
+            app.config.borrow().proxy.clone()
+        } else {
+            ProxyConfig::default()
+        };
+        let _ = self.firewall.sync_wan_mtu(&*app.device, &proxy_cfg);
         app.snapshot.send_modify(|s| {
             s.modem.connected = true;
             s.modem.ipv4 = link.settings[0].ipv4;

@@ -112,8 +112,9 @@ pub fn tune(d: &dyn Device) {
         );
     }
 
-    // rmnet 收包避开处理 IPA IRQ 32 的 CPU 2。
-    tune_queues(d, "rmnet_data0", "b", true);
+    // 蜂窝收包使用 CPU3 和 CPU0，避开 CPU1 的 Wi-Fi MSI 和 CPU2 的 GSI。
+    tune_queues(d, "rmnet_ipa0", "8", false);
+    tune_queues(d, "rmnet_data0", "9", true);
     tune_queues(d, "br-lan", "e", false);
 }
 
@@ -534,7 +535,7 @@ mod tests {
     #[test]
     fn tune_applies_sysctls_and_interface_specific_queues() {
         let d = crate::mock::Fake::default();
-        for iface in ["rmnet_data0", "br-lan"] {
+        for iface in ["rmnet_ipa0", "rmnet_data0", "br-lan"] {
             d.put(&format!("/sys/class/net/{iface}"), "");
             for q in ["rx-1", "tx-0", "rx-0"] {
                 d.put(&format!("/sys/class/net/{iface}/queues/{q}/rps_cpus"), "0");
@@ -549,15 +550,22 @@ mod tests {
             assert_eq!(
                 &d.take()[SYSCTLS.len()..],
                 [
+                    "tc qdisc show dev rmnet_ipa0",
+                    "rps_cpus=8",
+                    "rps_cpus=8",
                     "tc qdisc replace dev rmnet_data0 root fq_codel",
-                    "rps_cpus=b",
-                    "rps_cpus=b",
+                    "rps_cpus=9",
+                    "rps_cpus=9",
                     "rps_cpus=e",
                     "rps_cpus=e",
                 ]
             );
         }
-        for (iface, mask) in [("rmnet_data0", "b\n"), ("br-lan", "e\n")] {
+        for (iface, mask) in [
+            ("rmnet_ipa0", "8\n"),
+            ("rmnet_data0", "9\n"),
+            ("br-lan", "e\n"),
+        ] {
             for q in ["rx-0", "rx-1"] {
                 let path = format!("/sys/class/net/{iface}/queues/{q}/rps_cpus");
                 assert_eq!(d.read(&path).as_deref(), Some(mask));
@@ -590,7 +598,7 @@ mod tests {
         let path = "/sys/class/net/rmnet_data0/queues/rx-0/rps_cpus";
         d.put(path, "0");
         tune(&d);
-        assert_eq!(d.read(path).as_deref(), Some("b\n"));
+        assert_eq!(d.read(path).as_deref(), Some("9\n"));
     }
 
     #[test]

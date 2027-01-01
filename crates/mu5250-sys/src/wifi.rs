@@ -355,12 +355,14 @@ pub fn tune_runtime(d: &dyn Device, iface: &str) {
         if irq.is_empty() || !irq.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let cpu = match fields.split_ascii_whitespace().next_back() {
-            Some("pci0_wlan_grp_dp_0" | "pci0_wlan_ce_2") => "1",
-            Some("pci0_wlan_ce_7" | "pci0_wlan_ce_3") => "3",
-            _ => continue,
-        };
-        let _ = d.set(&format!("/proc/irq/{irq}/smp_affinity_list"), cpu);
+        // 四个 MSI 共享 qcom,pcie0_msi Bank 0 父中断，统一固定在 CPU1，
+        // 与 CPU2 的 GSI 和 CPU0/3 的蜂窝 RPS 隔离。
+        if matches!(
+            fields.split_ascii_whitespace().next_back(),
+            Some("pci0_wlan_grp_dp_0" | "pci0_wlan_ce_2" | "pci0_wlan_ce_3" | "pci0_wlan_ce_7")
+        ) {
+            let _ = d.set(&format!("/proc/irq/{irq}/smp_affinity_list"), "1");
+        }
     }
 }
 
@@ -768,9 +770,9 @@ mod tests {
                     "rps_cpus=e",
                     "rps_cpus=e",
                     "smp_affinity_list=1",
-                    "smp_affinity_list=3",
                     "smp_affinity_list=1",
-                    "smp_affinity_list=3",
+                    "smp_affinity_list=1",
+                    "smp_affinity_list=1",
                 ]
             );
         }
@@ -778,10 +780,10 @@ mod tests {
             let path = format!("/sys/class/net/wlan2/queues/rx-{q}/rps_cpus");
             assert_eq!(d.read(&path).as_deref(), Some("e\n"));
         }
-        for (irq, cpu) in [(124, 1), (87, 3), (256, 1), (301, 3)] {
+        for irq in [124, 87, 256, 301] {
             assert_eq!(
                 d.number(&format!("/proc/irq/{irq}/smp_affinity_list")),
-                Some(cpu)
+                Some(1)
             );
         }
     }
@@ -797,7 +799,7 @@ mod tests {
         );
         d.fail_next_write("/proc/irq/8/smp_affinity_list", 2);
         tune_runtime(&d, "wlan0");
-        assert_eq!(d.number("/proc/irq/9/smp_affinity_list"), Some(3));
+        assert_eq!(d.number("/proc/irq/9/smp_affinity_list"), Some(1));
     }
 
     #[test]

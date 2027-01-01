@@ -90,7 +90,7 @@ pub fn start(d: &dyn Device, s: &mut Services, c: &ProxyConfig) -> Result<()> {
                 "proxy",
                 MIHOMO,
                 &["-d", DIR, "-f", &path, "-ext-ctl", "127.0.0.1:9090"],
-                &[("GOMEMLIMIT", "96MiB"), ("GOGC", "50")],
+                &[("GOMEMLIMIT", "192MiB"), ("GOGC", "100")],
             )
         }
         ProxyEngine::SingBox => s.start(d, "proxy", SING, &["run", "-D", DIR, "-c", &path], &[]),
@@ -1070,7 +1070,7 @@ mod tests {
         assert_eq!(cfg["sniffer"]["sniff"]["TLS"]["ports"], json!([443, 8443]));
         assert!(services.running("proxy"));
         let expected = [format!(
-            r#"spawn {MIHOMO} ["-d", "{DIR}", "-f", "{path}", "-ext-ctl", "127.0.0.1:9090"] [("GOMEMLIMIT", "96MiB"), ("GOGC", "50")]"#
+            r#"spawn {MIHOMO} ["-d", "{DIR}", "-f", "{path}", "-ext-ctl", "127.0.0.1:9090"] [("GOMEMLIMIT", "192MiB"), ("GOGC", "100")]"#
         )];
         assert_eq!(d.inner.take(), expected);
 

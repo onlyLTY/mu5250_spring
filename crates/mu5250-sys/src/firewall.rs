@@ -5,6 +5,8 @@ use mu5250_proto::config::{ProxyConfig, ProxyEngine, ProxyMode};
 use std::{fmt::Write, net::IpAddr};
 
 const FILE: &str = "/tmp/mu5250/mu5250.nft";
+const WAN_MTU: &str = "/sys/class/net/rmnet_data0/mtu";
+const DEFAULT_MTU: u16 = 1400;
 const TABLE_FAMILIES: [&str; 3] = ["inet", "ip", "ip6"];
 pub const CN4: &str = "/data/mu5250_spring/proxy/chnroute.txt";
 pub const CN6: &str = "/data/mu5250_spring/proxy/chnroute6.txt";
@@ -33,7 +35,19 @@ fn cidrs(text: &str, v6: bool) -> Result<String> {
 pub fn active(c: &ProxyConfig) -> bool {
     c.enabled && c.mode != ProxyMode::Direct
 }
+
+fn wan_mtu(d: &dyn Device) -> u16 {
+    match d.number(WAN_MTU) {
+        Some(mtu @ 1280..=1500) => mtu as u16,
+        _ => DEFAULT_MTU,
+    }
+}
+
 pub fn rules(c: &ProxyConfig, china4: &str, china6: &str) -> Result<String> {
+    rules_with_mtu(c, china4, china6, DEFAULT_MTU)
+}
+
+pub fn rules_with_mtu(c: &ProxyConfig, china4: &str, china6: &str, wan_mtu: u16) -> Result<String> {
     let mut text = String::new();
     for family in TABLE_FAMILIES {
         writeln!(text, "add table {family} mu5250")?;
@@ -62,10 +76,12 @@ pub fn rules(c: &ProxyConfig, china4: &str, china6: &str) -> Result<String> {
     );
     let wan = r#"{ "rmnet_data0", "rmnet_eth0" }"#;
     let syn = "tcp flags & (fin | syn | rst) == syn";
+    let mss4 = wan_mtu.saturating_sub(40).clamp(536, 1460);
+    let mss6 = wan_mtu.saturating_sub(60).clamp(1220, 1440);
     for hook in ["forward", "postrouting"] {
         writeln!(text," chain mss_{hook} {{\n  type filter hook {hook} priority mangle + 1; policy accept;\n  oifname {wan} {syn} tcp option maxseg size set rt mtu")?;
         if hook == "forward" {
-            for (family, mss) in [("ipv4", 1360), ("ipv6", 1340)] {
+            for (family, mss) in [("ipv4", mss4), ("ipv6", mss6)] {
                 writeln!(text,"  iifname {wan} meta nfproto {family} {syn} tcp option maxseg size {}-65535 tcp option maxseg size set {mss}",mss+1)?;
             }
         }
@@ -197,6 +213,7 @@ fn route(d: &dyn Device) -> Result<()> {
 #[derive(Default)]
 pub struct Firewall {
     routed: bool,
+    wan_mtu: Option<u16>,
 }
 impl Firewall {
     pub fn apply(&mut self, d: &dyn Device, c: &ProxyConfig) -> Result<()> {
@@ -207,7 +224,8 @@ impl Firewall {
                 String::new()
             }
         };
-        let text = rules(c, &routes(CN4), &routes(CN6))?;
+        let mtu = wan_mtu(d);
+        let text = rules_with_mtu(c, &routes(CN4), &routes(CN6), mtu)?;
         d.save(FILE, text.as_bytes())?;
         let enable = active(c);
         let result = (|| -> Result<()> {
@@ -227,6 +245,13 @@ impl Firewall {
             unroute(d)
         }
         self.routed = enable;
+        self.wan_mtu = Some(mtu);
+        Ok(())
+    }
+    pub fn sync_wan_mtu(&mut self, d: &dyn Device, c: &ProxyConfig) -> Result<()> {
+        if self.wan_mtu != Some(wan_mtu(d)) {
+            self.apply(d, c)?;
+        }
         Ok(())
     }
     pub fn clear(&mut self, d: &dyn Device) {
@@ -234,12 +259,81 @@ impl Firewall {
             unroute(d)
         }
         self.routed = false;
+        self.wan_mtu = None;
         clear_tables(d);
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbound_mss_tracks_valid_wan_mtu_and_defaults_to_1400() {
+        let d = crate::mock::Fake::default();
+        let mut f = Firewall::default();
+        let c = ProxyConfig::default();
+        let default_rules = rules(&c, "", "").unwrap();
+        for raw in [
+            None,
+            Some("invalid"),
+            Some("1279"),
+            Some("1501"),
+            Some("1400"),
+        ] {
+            if let Some(value) = raw {
+                d.put(WAN_MTU, value);
+            }
+            f.apply(&d, &c).unwrap();
+            assert_eq!(d.read(FILE).unwrap(), default_rules, "{raw:?}");
+        }
+
+        for (mtu, mss4, mss6) in [
+            ("1400", 1360, 1340),
+            ("1500\n", 1460, 1440),
+            ("1280", 1240, 1220),
+        ] {
+            d.put(WAN_MTU, mtu);
+            f.apply(&d, &c).unwrap();
+            let text = d.read(FILE).unwrap();
+            for (family, mss) in [("ipv4", mss4), ("ipv6", mss6)] {
+                assert!(text.lines().any(|line| {
+                    line.contains(&format!("meta nfproto {family}"))
+                        && line.ends_with(&format!(
+                            "{}-65535 tcp option maxseg size set {mss}",
+                            mss + 1
+                        ))
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn sync_wan_mtu_reloads_only_on_change_and_retries_failed_batches() {
+        let d = crate::mock::Fake::default();
+        let mut f = Firewall::default();
+        let c = ProxyConfig::default();
+        let nft = format!("nft -f {FILE}");
+        f.apply(&d, &c).unwrap();
+        d.take();
+        d.put(WAN_MTU, "1400");
+        f.sync_wan_mtu(&d, &c).unwrap();
+        assert!(d.take().is_empty());
+
+        d.put(WAN_MTU, "1500");
+        d.put("fail:nft", "");
+        assert!(f.sync_wan_mtu(&d, &c).is_err());
+        d.take();
+        d.remove("fail:nft");
+        f.sync_wan_mtu(&d, &c).unwrap();
+        assert_eq!(d.take(), [nft]);
+        assert_eq!(
+            d.read(FILE).unwrap(),
+            rules_with_mtu(&c, "", "", 1500).unwrap()
+        );
+        f.sync_wan_mtu(&d, &c).unwrap();
+        assert!(d.take().is_empty());
+    }
+
     #[test]
     fn route_order_and_failed_batch_rollback() {
         let d = crate::mock::Fake::default();

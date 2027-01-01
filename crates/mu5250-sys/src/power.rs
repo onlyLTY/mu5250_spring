@@ -390,7 +390,6 @@ pub fn reset_charging_for_shutdown() -> Result<()> {
 
 const DDR: &str = "/sys/devices/system/cpu/bus_dcvs/DDR";
 const DDR_TYPE: &str = "/proc/device-tree/memory/ddr_device_type";
-const THERMAL: &str = "/sys/class/thermal";
 const ZRAM_DEV: &str = "/dev/zram0";
 const ZRAM_DISKSIZE: &str = "/sys/block/zram0/disksize";
 const ZRAM_COMP: &str = "/sys/block/zram0/comp_algorithm";
@@ -432,7 +431,6 @@ impl Tuning {
             self.change(d, &format!("/proc/irq/{id}/smp_affinity"), mask);
         }
         self.prepare_ddr(d);
-        self.prepare_thermal(d);
         self.prepare_zram(d);
     }
 
@@ -462,29 +460,6 @@ impl Tuning {
             }
             if let Some(zones) = zones {
                 self.change(d, &format!("{dir}/mbps_zones"), zones);
-            }
-        }
-    }
-
-    fn prepare_thermal(&mut self, d: &dyn Device) {
-        let mut dirs = d.list(THERMAL);
-        dirs.sort_unstable();
-        dirs.dedup();
-        for name in dirs.iter().filter(|s| s.starts_with("thermal_zone")) {
-            let dir = format!("{THERMAL}/{name}");
-            let kind = d.read(&format!("{dir}/type"));
-            if !matches!(
-                kind.as_deref().map(str::trim),
-                Some("sys-therm-1" | "sys-therm-2" | "sys-therm-4")
-            ) {
-                continue;
-            }
-            // 仅提高壳温区前三档，保留原厂紧急阈值。
-            for (idx, target) in [(0, 66000), (1, 70000), (2, 74000)] {
-                let path = format!("{dir}/trip_point_{idx}_temp");
-                if d.number(&path).is_some_and(|temp| temp < target) {
-                    self.change(d, &path, &target.to_string());
-                }
             }
         }
     }
@@ -965,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_raises_only_lower_shell_trips_and_restores_every_change() {
+    fn prepare_preserves_factory_thermal_trips() {
         let d = Fake::default();
         let zones = [
             "sys-therm-1",
@@ -977,38 +952,19 @@ mod tests {
             "cpuss-0",
             "sdr0_pa",
         ];
-        let trip = |zone, idx| format!("{THERMAL}/thermal_zone{zone}/trip_point_{idx}_temp");
         for (zone, name) in zones.iter().enumerate() {
-            d.put(
-                &format!("{THERMAL}/thermal_zone{zone}/type"),
-                &format!("{name}\n"),
-            );
+            let dir = format!("/sys/class/thermal/thermal_zone{zone}");
+            d.put(&format!("{dir}/type"), &format!("{name}\n"));
             for (idx, temp) in ["60000", "64000", "68000", "80000"].iter().enumerate() {
-                d.put(&trip(zone, idx), temp);
+                d.put(&format!("{dir}/trip_point_{idx}_temp"), temp);
             }
         }
-        d.put(&trip(1, 1), "70000");
-        d.put(&trip(1, 2), "75000");
-        d.put(&trip(2, 1), "invalid");
-        d.remove(&trip(2, 0));
-        d.put("/sys/power/wake_unlock", "dummy_vote_for_reboot\n");
         let original = d.files.lock().unwrap().clone();
-        let mut expected = original.clone();
-        for (zone, idx, value) in [
-            (0, 0, 66000),
-            (0, 1, 70000),
-            (0, 2, 74000),
-            (1, 0, 66000),
-            (2, 2, 74000),
-        ] {
-            expected.insert(trip(zone, idx), format!("{value}\n"));
+        Tuning::default().prepare(&d);
+        for (path, value) in original {
+            assert_eq!(d.read(&path), Some(value), "{path}");
         }
-        let mut t = Tuning::default();
-        t.prepare(&d);
-        assert_eq!(*d.files.lock().unwrap(), expected);
-        assert_eq!(d.take().len(), 6);
-        t.restore(&d);
-        assert_eq!(*d.files.lock().unwrap(), original);
+        assert!(!d.take().iter().any(|cmd| cmd.starts_with("trip_point_")));
     }
 
     #[test]
