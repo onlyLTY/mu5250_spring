@@ -6,7 +6,10 @@ use crate::{
     Client,
 };
 use anyhow::{ensure, Context, Result};
-use mu5250_proto::esim::SimSlot;
+use mu5250_proto::{
+    config::{valid_apn_credential, ApnAuth, ApnIpType},
+    esim::SimSlot,
+};
 use serde::Serialize;
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
@@ -15,12 +18,50 @@ use std::{
 use tokio::sync::broadcast;
 
 pub type Wds = Client<1>;
-#[derive(Default, Debug, Clone)]
+/// 保留 CLI 使用的三字段构造方式。
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct DialOptions {
     pub subscription: Option<SimSlot>,
     pub apn: Option<String>,
     pub profile: Option<u8>,
 }
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct ProfileDialOptions {
+    pub subscription: Option<SimSlot>,
+    pub apn: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub auth: ApnAuth,
+    pub ip_type: ApnIpType,
+    pub profile: Option<u8>,
+}
+
+impl From<&DialOptions> for ProfileDialOptions {
+    fn from(opt: &DialOptions) -> Self {
+        Self {
+            subscription: opt.subscription,
+            apn: opt.apn.clone(),
+            profile: opt.profile,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::fmt::Debug for ProfileDialOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileDialOptions")
+            .field("subscription", &self.subscription)
+            .field("apn", &self.apn)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("auth", &self.auth)
+            .field("ip_type", &self.ip_type)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
 #[derive(Debug, Serialize, Default, Clone)]
 pub struct Settings {
     pub apn: Option<String>,
@@ -88,7 +129,7 @@ impl PacketStatus {
     }
 }
 impl Wds {
-    async fn start(&self, ep: u32, family: u8, opt: &DialOptions) -> Result<u32> {
+    async fn start(&self, ep: u32, family: u8, opt: &ProfileDialOptions) -> Result<u32> {
         let mut start = TlvBuilder::new().put(0x19, [family]);
         if let Some(apn) = &opt.apn {
             ensure!(
@@ -96,6 +137,21 @@ impl Wds {
                 "APN 无效"
             );
             start = start.put(0x14, apn);
+        }
+        let auth = match opt.auth {
+            ApnAuth::None => 0u8,
+            ApnAuth::Pap => 1,
+            ApnAuth::Chap => 2,
+            ApnAuth::Both => 3,
+        };
+        if auth != 0 {
+            start = start.put(0x16, [auth]);
+        }
+        for (tag, value) in [(0x17, &opt.username), (0x18, &opt.password)] {
+            if let Some(value) = value.as_deref().filter(|s| !s.is_empty()) {
+                ensure!(valid_apn_credential(value), "APN 用户名或密码无效");
+                start = start.put(tag, value);
+            }
         }
         if let Some(index) = opt.profile {
             ensure!(index > 0, "Profile 编号须大于零");
@@ -175,7 +231,7 @@ impl WdsDialer {
     pub fn subscribe(&self) -> [broadcast::Receiver<Frame>; 2] {
         [self.v4.subscribe(), self.v6.subscribe()]
     }
-    async fn family(&mut self, index: usize, opt: &DialOptions) -> Result<Settings> {
+    async fn family(&mut self, index: usize, opt: &ProfileDialOptions) -> Result<Settings> {
         let (client, family) = if index == 0 {
             (&self.v4, 4)
         } else {
@@ -205,10 +261,26 @@ impl WdsDialer {
         settings
     }
 
-    pub async fn dial(&mut self, opt: &DialOptions) -> Result<DialSettings> {
+    pub async fn dial(&mut self, opt: impl Into<ProfileDialOptions>) -> Result<DialSettings> {
         ensure!(self.handles == [None; 2], "请先停止现有数据会话");
-        let ipv4 = self.family(0, opt).await;
-        let ipv6 = self.family(1, opt).await;
+        let opt = opt.into();
+        match opt.ip_type {
+            ApnIpType::Ipv4 => {
+                return Ok(DialSettings {
+                    ipv4: Some(self.family(0, &opt).await?),
+                    ipv6: None,
+                })
+            }
+            ApnIpType::Ipv6 => {
+                return Ok(DialSettings {
+                    ipv4: None,
+                    ipv6: Some(self.family(1, &opt).await?),
+                })
+            }
+            ApnIpType::Ipv4v6 => {}
+        }
+        let ipv4 = self.family(0, &opt).await;
+        let ipv6 = self.family(1, &opt).await;
         if let (Err(v4), Err(v6)) = (&ipv4, &ipv6) {
             anyhow::bail!("双栈拨号失败，IPv4 {v4:#}，IPv6 {v6:#}");
         }
@@ -252,7 +324,7 @@ impl Drop for WdsDialer {
 mod tests {
     use super::*;
     use crate::mock::Mock;
-    async fn session(mut io: Mock, family: u8) {
+    async fn session(mut io: Mock, family: u8, auth: Option<u8>) {
         let reply = TlvBuilder::new;
         let r = io.reply(0xaf, reply()).await;
         assert_eq!(r.tlvs.u32(1).unwrap(), 2);
@@ -269,6 +341,12 @@ mod tests {
         assert_eq!(r.tlvs.u8(0x19).unwrap(), family);
         assert_eq!(r.tlvs.string(0x14).unwrap(), "cmnet");
         assert_eq!(r.tlvs.u8(0x31).unwrap(), 3);
+        assert_eq!(
+            r.tlvs.get(0x16),
+            auth.map(|n| [n]).as_ref().map(|v| v.as_slice())
+        );
+        assert_eq!(r.tlvs.get(0x17), auth.map(|_| b"user".as_slice()));
+        assert_eq!(r.tlvs.get(0x18), auth.map(|_| b"test pass".as_slice()));
         let mut v6 = Ipv6Addr::LOCALHOST.octets().to_vec();
         v6.push(64);
         io.reply(0x2d, reply().put(0x1e, [4, 3, 2, 1]).put(0x25, v6))
@@ -320,7 +398,7 @@ mod tests {
         let (b, y) = Mock::pair();
         assert!(WdsDialer::new(7, a.clone(), a.clone()).is_err());
         let mut dialer = WdsDialer::new(7, a, b).unwrap();
-        tokio::join!(session(x, 4), session(y, 6), async {
+        tokio::join!(session(x, 4, None), session(y, 6, None), async {
             let settings = dialer
                 .dial(&DialOptions {
                     apn: Some("cmnet".into()),
@@ -333,6 +411,49 @@ mod tests {
             assert_eq!(settings.ipv6.unwrap().ipv6, Some((Ipv6Addr::LOCALHOST, 64)));
             dialer.stop().await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn profiles_select_ip_families_and_encode_authentication() {
+        for (ip_type, auth, mask) in [
+            (ApnIpType::Ipv4, ApnAuth::Pap, 1),
+            (ApnIpType::Ipv6, ApnAuth::Chap, 2),
+            (ApnIpType::Ipv4v6, ApnAuth::Both, 3),
+        ] {
+            let (a, x) = Mock::pair();
+            let (b, y) = Mock::pair();
+            let mut dialer = WdsDialer::new(7, a, b).unwrap();
+            let v4 = ip_type != ApnIpType::Ipv6;
+            let v6 = ip_type != ApnIpType::Ipv4;
+            tokio::join!(
+                async {
+                    if v4 {
+                        session(x, 4, Some(mask)).await
+                    }
+                },
+                async {
+                    if v6 {
+                        session(y, 6, Some(mask)).await
+                    }
+                },
+                async {
+                    let opts = ProfileDialOptions {
+                        subscription: Some(SimSlot::Slot2),
+                        apn: Some("cmnet".into()),
+                        username: Some("user".into()),
+                        password: Some("test pass".into()),
+                        auth,
+                        ip_type,
+                        profile: Some(3),
+                    };
+                    assert!(!format!("{opts:?}").contains("test pass"));
+                    let s = dialer.dial(opts).await.unwrap();
+                    assert_eq!((s.ipv4.is_some(), s.ipv6.is_some()), (v4, v6));
+                    assert_eq!(dialer.handles, [v4.then_some(4), v6.then_some(6)]);
+                    dialer.stop().await.unwrap();
+                }
+            );
+        }
     }
 
     #[tokio::test]

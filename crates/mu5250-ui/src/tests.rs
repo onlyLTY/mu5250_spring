@@ -14,8 +14,8 @@ use mu5250_proto::{
     ipc::{ErrorCode, ProxyGroupInfo, ProxyNodeItem},
     sms::{SmsDirection, SmsMessage},
     telemetry::{
-        CellTelemetry, DailyTraffic, DeviceIdentity, Rat, RunningMode, TelemetrySnapshot,
-        TrafficHistory, TypecPowerRole, WifiClient,
+        ApnProfileSummary, CellTelemetry, DailyTraffic, DeviceIdentity, Rat, RunningMode,
+        TelemetrySnapshot, TrafficHistory, TypecPowerRole, WifiClient,
     },
     IpcEvent, IpcRequest, IpcResponse,
 };
@@ -1235,6 +1235,7 @@ fn roaming_and_apn_controls_send_protocol_requests() {
     c.update(ui, Update::Connected(true));
 
     let mut snap = TelemetrySnapshot::default();
+    snap.system.boot_mode = RunningMode::Custom;
     snap.modem.roaming_enabled = false;
     snap.modem.roaming = Some(true);
     snap.modem.apn = None;
@@ -1267,7 +1268,7 @@ fn roaming_and_apn_controls_send_protocol_requests() {
     assert_eq!(ui.get_apn_selected(), 1);
 
     let req = c.action(ui, Action::Apn, 0).unwrap();
-    assert_eq!(req, IpcRequest::SetApn { apn: None });
+    assert_eq!(req, IpcRequest::SelectApnProfile { id: None });
     c.update(ui, Update::Reply(req, IpcResponse::Ok));
     assert_eq!(ui.get_apn_label(), "自动");
     assert_eq!(ui.get_apn_selected(), 0);
@@ -1902,7 +1903,7 @@ fn quick_and_system_actions_match_the_protocol() {
             },
         ),
         (Action::Roaming, 1, SetDataRoaming { enabled: true }),
-        (Action::Apn, 0, SetApn { apn: None }),
+        (Action::Apn, 0, SelectApnProfile { id: None }),
         (
             Action::Apn,
             2,
@@ -3665,4 +3666,272 @@ fn high_speed_rail_modes_telemetry_ipc_monitor_guard_and_subpage6_render() {
     assert!(ink(&screen.frame, (24, 216, 272, 96)) > 160);
     assert!(ink(&screen.frame, (24, 328, 272, 86)) > 120);
     assert!(ink(&screen.frame, (24, 428, 272, 38)) > 60);
+}
+
+#[test]
+fn custom_apn_profiles_sync_ipc_monitor_guard_and_scrollable_picker() {
+    let mut screen = Screen::new().unwrap();
+    model::sample(&screen.ui);
+    let mut c = Controller::default();
+    c.update(&screen.ui, Update::Connected(true));
+
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = emitted.clone();
+    screen
+        .ui
+        .on_action(move |a, n| sink.borrow_mut().push((a, n)));
+
+    let custom_profiles = vec![
+        ApnProfileSummary {
+            id: "jp-roam".into(),
+            name: "🚀 日本漫游".into(),
+            apn: "jp.roam.net".into(),
+        },
+        ApnProfileSummary {
+            id: "pure-emoji".into(),
+            name: "🔥⚡".into(),
+            apn: "iot.custom.apn".into(),
+        },
+        ApnProfileSummary {
+            id: "corp-vpdn".into(),
+            name: "公司专网".into(),
+            apn: "vpdn.corp".into(),
+        },
+        ApnProfileSummary {
+            id: "hk-travel".into(),
+            name: "香港漫游".into(),
+            apn: "hk.travel.net".into(),
+        },
+        ApnProfileSummary {
+            id: "us-roam".into(),
+            name: "美国漫游".into(),
+            apn: "us.fast.net".into(),
+        },
+        ApnProfileSummary {
+            id: "sg-roam".into(),
+            name: "新加坡专网".into(),
+            apn: "sg.work.net".into(),
+        },
+        ApnProfileSummary {
+            id: "lab-1".into(),
+            name: "实验专网 1".into(),
+            apn: "lab1.apn".into(),
+        },
+        ApnProfileSummary {
+            id: "lab-2".into(),
+            name: "实验专网 2".into(),
+            apn: "lab2.apn".into(),
+        },
+    ];
+
+    let make_snap = |active_id: Option<&str>, active_name: Option<&str>, apn: Option<&str>| {
+        let mut s = TelemetrySnapshot::default();
+        s.system.boot_mode = RunningMode::Custom;
+        s.modem.connected = true;
+        s.modem.carrier = Some("中国联通".into());
+        s.modem.apn_profiles = custom_profiles.clone();
+        s.modem.active_apn_id = active_id.map(str::to_owned);
+        s.modem.active_apn_name = active_name.map(str::to_owned);
+        s.modem.apn = apn.map(str::to_owned);
+        s.modem.primary = Some(CellTelemetry {
+            rat: Some(Rat::NrSa),
+            band: Some(78),
+            bandwidth_khz: Some(100_000),
+            rsrp_dbm_x10: Some(-840),
+            rsrq_db_x10: Some(-100),
+            sinr_db_x10: Some(185),
+            ..Default::default()
+        });
+        s
+    };
+
+    // 1. Telemetry syncs 8 custom profiles + Auto + 4 built-in presets (13 total) and strips Emoji
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(make_snap(
+                Some("jp-roam"),
+                Some("🚀 日本漫游"),
+                Some("jp.roam.net"),
+            )),
+        }),
+    );
+    let opts: Vec<String> = (0..screen.ui.get_apn_options().row_count())
+        .map(|i| screen.ui.get_apn_options().row_data(i).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        opts,
+        vec![
+            "自动（默认）",
+            "日本漫游",
+            "iot.custom.apn",
+            "公司专网",
+            "香港漫游",
+            "美国漫游",
+            "新加坡专网",
+            "实验专网 1",
+            "实验专网 2",
+            "3gnet",
+            "cmnet",
+            "ctnet",
+            "cbnet",
+        ]
+    );
+    assert_eq!(screen.ui.get_apn_selected(), 1);
+    assert_eq!(screen.ui.get_apn_label(), "日本漫游");
+
+    // 2. Pure-Emoji profile name falls back cleanly to sanitized apn
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(make_snap(
+                Some("pure-emoji"),
+                Some("🔥⚡"),
+                Some("iot.custom.apn"),
+            )),
+        }),
+    );
+    assert_eq!(screen.ui.get_apn_selected(), 2);
+    assert_eq!(screen.ui.get_apn_label(), "iot.custom.apn");
+
+    // 3. Tolerant fallback when active_apn_id is None but active_apn_name is provided
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(make_snap(None, Some("🌐 临时专网"), Some("tmp.apn"))),
+        }),
+    );
+    assert_eq!(screen.ui.get_apn_label(), "临时专网");
+
+    // 4. Bare custom raw APN when active_apn_id is None & not in presets appends at index 13
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(make_snap(None, None, Some("custom.raw.apn"))),
+        }),
+    );
+    assert_eq!(screen.ui.get_apn_options().row_count(), 14);
+    assert_eq!(screen.ui.get_apn_selected(), 13);
+    assert_eq!(screen.ui.get_apn_label(), "custom.raw.apn");
+    assert_eq!(
+        c.action(&screen.ui, Action::Apn, 13),
+        Some(IpcRequest::SetApn {
+            apn: Some("custom.raw.apn".into())
+        })
+    );
+
+    // 5. Clicking custom profile -> SelectApnProfile { id: Some(...) } and Ok updates UI + GetStatus
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(make_snap(
+                Some("jp-roam"),
+                Some("🚀 日本漫游"),
+                Some("jp.roam.net"),
+            )),
+        }),
+    );
+    let req = c.action(&screen.ui, Action::Apn, 3).unwrap();
+    assert_eq!(
+        req,
+        IpcRequest::SelectApnProfile {
+            id: Some("corp-vpdn".into())
+        }
+    );
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+    assert_eq!(screen.ui.get_apn_selected(), 3);
+    assert_eq!(screen.ui.get_apn_label(), "公司专网");
+    assert_eq!(screen.ui.get_apn_options().row_count(), 13);
+
+    // 6. Clicking Auto (index 0) -> SelectApnProfile { id: None }
+    let req = c.action(&screen.ui, Action::Apn, 0).unwrap();
+    assert_eq!(req, IpcRequest::SelectApnProfile { id: None });
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+    assert_eq!(screen.ui.get_apn_selected(), 0);
+    assert_eq!(screen.ui.get_apn_label(), "自动");
+
+    // 7. Clicking built-in preset "3gnet" (index 9) -> SetApn { apn: Some("3gnet") } while preserving custom list
+    let req = c.action(&screen.ui, Action::Apn, 9).unwrap();
+    assert_eq!(
+        req,
+        IpcRequest::SetApn {
+            apn: Some("3gnet".into())
+        }
+    );
+    let follow = c.update(&screen.ui, Update::Reply(req, IpcResponse::Ok));
+    assert_eq!(follow, vec![IpcRequest::GetStatus]);
+    assert_eq!(screen.ui.get_apn_selected(), 9);
+    assert_eq!(screen.ui.get_apn_label(), "3gnet");
+    assert_eq!(screen.ui.get_apn_options().row_count(), 13);
+
+    // 8. Monitor (stock) mode blocks Action::Apn with read-only toast and no IPC
+    screen.ui.set_stock_mode(true);
+    assert_eq!(c.action(&screen.ui, Action::Apn, 1), None);
+    assert!(screen.ui.get_failed());
+    assert_eq!(screen.ui.get_toast(), "原厂模式只读");
+    assert_eq!(screen.ui.get_apn_selected(), 9);
+    screen.ui.set_stock_mode(false);
+
+    // 9. Render & export 320x480 apn-picker preview with 13 options and custom profile "公司专网" selected
+    c.update(
+        &screen.ui,
+        Update::Event(IpcEvent::Telemetry {
+            snapshot: Box::new(make_snap(
+                Some("corp-vpdn"),
+                Some("公司专网"),
+                Some("vpdn.corp"),
+            )),
+        }),
+    );
+    screen.ui.set_screen(0);
+    screen.ui.set_subpage(6);
+    screen.ui.set_toast("".into());
+    screen.ui.set_apn_picker(true);
+    assert_eq!(screen.draw(true), [Clip::FULL]);
+    export_frame_if_requested(&screen.frame, "apn_picker_custom");
+
+    // Card height is capped at 110 + 276 = 386px (y = 47..433), well within 480px.
+    // Title (y=61..87), visible options (y=95..371), and fixed bottom Cancel button (y=379..419) must all render.
+    assert!(ink(&screen.frame, (60, 61, 200, 26)) > 40, "missing picker title");
+    assert!(ink(&screen.frame, (34, 95, 252, 276)) > 400, "missing picker options");
+    assert!(
+        ink(&screen.frame, (100, 379, 120, 40)) > 25,
+        "missing fixed Cancel button at bottom of capped picker"
+    );
+
+    // 10. Vertical drag inside apn-picker scrolls Flickable WITHOUT triggering accidental click
+    emitted.borrow_mut().clear();
+    drag(&mut screen, (160, 340), (160, 120), 10);
+    assert!(
+        screen.ui.get_apn_picker(),
+        "vertical scroll inside apn-picker must not dismiss picker or trigger option click"
+    );
+    assert!(
+        emitted.borrow().is_empty(),
+        "vertical scroll inside apn-picker must suppress click: {:?}",
+        emitted.borrow()
+    );
+    // Scroll further to reach bottom presets
+    drag(&mut screen, (160, 340), (160, 120), 10);
+    assert!(screen.ui.get_apn_picker());
+    assert!(emitted.borrow().is_empty());
+
+    // Tap near bottom of visible list (y = 350): must hit a scrolled-into-view option (index >= 8), not top option!
+    tap_at(&mut screen, 160, 350);
+    assert!(!screen.ui.get_apn_picker());
+    let picked = emitted.borrow_mut().pop();
+    assert!(
+        matches!(picked, Some((Action::Apn, idx)) if idx >= 8),
+        "expected tapping after scrolling to pick a lower option (idx >= 8), got {picked:?}"
+    );
+
+    // 11. Re-open picker and verify fixed Cancel button at y=399 closes modal without emitting Action::Apn
+    screen.ui.set_apn_picker(true);
+    screen.draw(true);
+    emitted.borrow_mut().clear();
+    tap_at(&mut screen, 160, 399);
+    assert!(!screen.ui.get_apn_picker());
+    assert!(emitted.borrow().is_empty());
 }

@@ -43,6 +43,13 @@ pub struct CellTelemetry {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApnProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub apn: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModemTelemetry {
     pub connected: bool,
     /// 高铁模式配置档位（off / auto / on）。
@@ -57,6 +64,12 @@ pub struct ModemTelemetry {
     /// 已配置的 APN，None 表示由基带自动选择。
     #[serde(default)]
     pub apn: Option<String>,
+    #[serde(default)]
+    pub active_apn_id: Option<String>,
+    #[serde(default)]
+    pub active_apn_name: Option<String>,
+    #[serde(default)]
+    pub apn_profiles: Vec<ApnProfileSummary>,
     /// 运营商下发的 5G 5QI 或 LTE QCI（如 8 / 9），未获取到时为 None。
     #[serde(default)]
     pub qos_5qi: Option<u8>,

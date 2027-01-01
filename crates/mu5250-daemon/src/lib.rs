@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use mu5250_proto::{
     config::*,
     ipc::{ErrorCode, IpcEvent, IpcMessage, IpcRequest, IpcResponse},
-    telemetry::{ProxyTelemetry, RunningMode, TelemetrySnapshot, WifiTelemetry},
+    telemetry::{ApnProfileSummary, ProxyTelemetry, RunningMode, TelemetrySnapshot, WifiTelemetry},
     SecretString,
 };
 use mu5250_qmi::{codec::QmiError, euicc::apdu::NotEuicc, nas::Nas};
@@ -162,7 +162,18 @@ struct Runtime {
 }
 
 fn sync_modem_settings(snapshot: &mut TelemetrySnapshot, c: &ModemConfig) {
-    snapshot.modem.apn.clone_from(&c.apn);
+    snapshot.modem.apn = c.effective_apn().map(str::to_owned);
+    snapshot.modem.active_apn_id.clone_from(&c.active_apn_id);
+    snapshot.modem.active_apn_name = c.active_apn_profile().map(|p| p.name.clone());
+    snapshot.modem.apn_profiles = c
+        .apn_profiles
+        .iter()
+        .map(|p| ApnProfileSummary {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            apn: p.apn.clone(),
+        })
+        .collect();
     snapshot.modem.roaming_enabled = c.roaming;
     snapshot.modem.high_speed_rail_mode = c.high_speed_rail;
 }
@@ -527,6 +538,17 @@ impl App {
             } else if c.sms_forward.key().is_none() {
                 c.sms_forward.sendkey = current.sms_forward.sendkey;
             }
+            // 表单不含密码。持锁后按 ID 取最新值，显式清空由 UpsertApnProfile 处理。
+            for profile in &mut c.modem.apn_profiles {
+                if profile.password.is_none() {
+                    profile.password = current
+                        .modem
+                        .apn_profiles
+                        .iter()
+                        .find(|p| p.id == profile.id)
+                        .and_then(|p| p.password.clone());
+                }
+            }
             // 普通配置表单来自脱敏快照，不能覆盖其后更新的订阅或导入时间。
             c.proxy.subscription_url = current.proxy.subscription_url;
             c.proxy.config_updated_at = current.proxy.config_updated_at;
@@ -760,6 +782,9 @@ impl App {
                     | IpcRequest::SetDataRoaming { .. }
                     | IpcRequest::SetHighSpeedRail { .. }
                     | IpcRequest::SetApn { .. }
+                    | IpcRequest::UpsertApnProfile { .. }
+                    | IpcRequest::DeleteApnProfile { .. }
+                    | IpcRequest::SelectApnProfile { .. }
                     | IpcRequest::SetChargePolicy { .. }
                     | IpcRequest::SwapTypecPowerRole { .. }
                     | IpcRequest::SetPowerbankEnabled { .. }
@@ -1242,18 +1267,14 @@ impl Runtime {
                     && old.power == next.power
                     && old.screen.brightness_percent == next.screen.brightness_percent
                     && old.modem.apn == next.modem.apn
+                    && old.modem.active_apn_id == next.modem.active_apn_id
+                    && old.modem.apn_profiles == next.modem.apn_profiles
                     && old.modem.roaming == next.modem.roaming
                     && old.modem.high_speed_rail == next.modem.high_speed_rail),
             "monitor 模式不接管网络、电源与屏幕"
         );
         if old == next && !force_save && ports.is_empty() {
             return Ok(());
-        }
-        if old.modem.apn != next.modem.apn {
-            IpcRequest::SetApn {
-                apn: next.modem.apn.clone(),
-            }
-            .validate()?;
         }
         if next.wifi.enabled && radio_changed(&old.wifi, &next.wifi) {
             let f = wifi::Factory::read(&*app.device, next.wifi.band);
@@ -1317,7 +1338,7 @@ impl Runtime {
         self.sync_hsr_active(app, &old.modem, &next.modem, new_active)
             .await?;
         if app.takeover() && !self.enforce_roaming(app, &next.modem).await? {
-            let apn_changed = old.modem.apn != next.modem.apn;
+            let apn_changed = modem::dial_options(&old.modem) != modem::dial_options(&next.modem);
             let roaming_enabled = !old.modem.roaming && next.modem.roaming;
             if apn_changed && self.link.is_some() {
                 self.redial(app, &next.modem).await?;
@@ -1387,13 +1408,63 @@ impl Runtime {
         let mut ports = PortChange::default();
         let save_modem = matches!(
             req,
-            SetApn { .. } | SetDataRoaming { .. } | SetHighSpeedRail { .. }
+            SetApn { .. }
+                | UpsertApnProfile { .. }
+                | DeleteApnProfile { .. }
+                | SelectApnProfile { .. }
+                | SetDataRoaming { .. }
+                | SetHighSpeedRail { .. }
         );
         match req {
             Redial => self.redial(app, &c.modem).await?,
             SetDataRoaming { enabled } => c.modem.roaming = enabled,
             SetHighSpeedRail { mode } => c.modem.high_speed_rail = mode,
-            SetApn { apn } => c.modem.apn = apn.filter(|s| !s.is_empty()),
+            SetApn { apn } => {
+                c.modem.active_apn_id = None;
+                c.modem.apn = apn.filter(|s| !s.is_empty());
+            }
+            UpsertApnProfile {
+                mut profile,
+                activate,
+                preserve_password,
+            } => {
+                if activate {
+                    c.modem.active_apn_id = Some(profile.id.clone());
+                    c.modem.apn = None;
+                }
+                let profiles = &mut c.modem.apn_profiles;
+                if let Some(old) = profiles.iter_mut().find(|p| p.id == profile.id) {
+                    if preserve_password && profile.password.is_none() {
+                        profile.password = old.password.take();
+                    }
+                    *old = profile;
+                } else {
+                    if profiles.len() >= ModemConfig::MAX_APN_PROFILES {
+                        return Ok(error(ErrorCode::InvalidRequest, "最多保存 32 条 APN 配置"));
+                    }
+                    profiles.push(profile);
+                }
+            }
+            DeleteApnProfile { id } => {
+                let profiles = &mut c.modem.apn_profiles;
+                let Some(index) = profiles.iter().position(|p| p.id == id) else {
+                    return Ok(error(ErrorCode::InvalidRequest, "未找到该 APN 配置"));
+                };
+                profiles.remove(index);
+                if c.modem.active_apn_id.as_ref() == Some(&id) {
+                    c.modem.active_apn_id = None;
+                }
+            }
+            SelectApnProfile { id } => {
+                if id
+                    .as_ref()
+                    .is_some_and(|id| !c.modem.apn_profiles.iter().any(|p| p.id == *id))
+                {
+                    return Ok(error(ErrorCode::InvalidRequest, "未找到该 APN 配置"));
+                }
+                c.modem.active_apn_id = id;
+                c.modem.apn = None;
+            }
             SetNetworkMode { mode } => {
                 if c.modem.high_speed_rail == HighSpeedRailMode::Off && c.modem.network_mode == mode
                 {
@@ -2026,5 +2097,56 @@ mod boot_tests {
             .unwrap();
         let saved = AppConfig::load(path).unwrap().screen;
         assert_eq!((saved.brightness_percent, saved.timeout_secs), (42, 197));
+    }
+
+    #[test]
+    fn sync_modem_settings_exposes_apn_profile_summaries_without_secrets() {
+        let modem = ModemConfig {
+            apn_profiles: vec![
+                ApnProfile {
+                    id: "jp-roam".into(),
+                    name: "日本漫游".into(),
+                    apn: "jp.roam.net".into(),
+                    username: Some("secret-user".into()),
+                    password: Some("super-secret-pass".into()),
+                    auth: ApnAuth::Chap,
+                    ip_type: ApnIpType::Ipv4v6,
+                },
+                ApnProfile {
+                    id: "corp".into(),
+                    name: "公司专网".into(),
+                    apn: "vpdn.corp".into(),
+                    username: None,
+                    password: None,
+                    auth: ApnAuth::None,
+                    ip_type: ApnIpType::Ipv4,
+                },
+            ],
+            active_apn_id: Some("jp-roam".into()),
+            ..Default::default()
+        };
+        let mut snapshot = TelemetrySnapshot::default();
+        sync_modem_settings(&mut snapshot, &modem);
+        assert_eq!(snapshot.modem.apn.as_deref(), Some("jp.roam.net"));
+        assert_eq!(snapshot.modem.active_apn_id.as_deref(), Some("jp-roam"));
+        assert_eq!(snapshot.modem.active_apn_name.as_deref(), Some("日本漫游"));
+        assert_eq!(
+            snapshot.modem.apn_profiles,
+            vec![
+                ApnProfileSummary {
+                    id: "jp-roam".into(),
+                    name: "日本漫游".into(),
+                    apn: "jp.roam.net".into(),
+                },
+                ApnProfileSummary {
+                    id: "corp".into(),
+                    name: "公司专网".into(),
+                    apn: "vpdn.corp".into(),
+                },
+            ]
+        );
+        let serialized = serde_json::to_string(&snapshot).unwrap();
+        assert!(!serialized.contains("super-secret-pass"));
+        assert!(!serialized.contains("secret-user"));
     }
 }

@@ -10,8 +10,8 @@ use mu5250_proto::{
     esim::{EsimProfile, ProfileState, SimSlot},
     sms::{SmsDirection, SmsMessage},
     telemetry::{
-        DailyTraffic, DeviceIdentity, Rat, RunningMode, TelemetrySnapshot, TrafficHistory,
-        TypecPowerRole, WifiClient,
+        ApnProfileSummary, DailyTraffic, DeviceIdentity, ModemTelemetry, Rat, RunningMode,
+        TelemetrySnapshot, TrafficHistory, TypecPowerRole, WifiClient,
     },
 };
 use slint::{SharedString, VecModel};
@@ -189,31 +189,129 @@ pub fn mask_mac(mac: &str) -> String {
     }
 }
 
-pub fn set_apn(ui: &MainWindow, apn: Option<&str>) {
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApnChoice {
+    Auto,
+    Profile(String),
+    Preset(&'static str),
+    CustomRaw(String),
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub fn default_apn_choices() -> Vec<ApnChoice> {
+    let mut choices = Vec::with_capacity(1 + APN_PRESETS.len());
+    choices.push(ApnChoice::Auto);
+    for preset in APN_PRESETS {
+        choices.push(ApnChoice::Preset(preset));
+    }
+    choices
+}
+
+fn apn_profile_display(name: &str, apn: &str) -> SharedString {
+    let clean = readable(name, "");
+    if !clean.is_empty() {
+        clean
+    } else {
+        readable(apn, "自定义")
+    }
+}
+
+pub fn set_apn(
+    ui: &MainWindow,
+    profiles: &[ApnProfileSummary],
+    active_apn_id: Option<&str>,
+    active_apn_name: Option<&str>,
+    apn: Option<&str>,
+) -> Vec<ApnChoice> {
+    let active_id = active_apn_id.map(str::trim).filter(|s| !s.is_empty());
+    let active_name = active_apn_name.map(str::trim).filter(|s| !s.is_empty());
     let apn = apn.map(str::trim).filter(|s| !s.is_empty());
-    let mut options: Vec<SharedString> = Vec::with_capacity(APN_PRESETS.len() + 2);
+
+    let mut options: Vec<SharedString> = Vec::with_capacity(1 + profiles.len() + APN_PRESETS.len() + 1);
+    let mut choices: Vec<ApnChoice> = Vec::with_capacity(1 + profiles.len() + APN_PRESETS.len() + 1);
+
     options.push("自动（默认）".into());
+    choices.push(ApnChoice::Auto);
+
+    for p in profiles {
+        options.push(apn_profile_display(&p.name, &p.apn));
+        choices.push(ApnChoice::Profile(p.id.clone()));
+    }
+
+    let presets_start = options.len();
     for preset in APN_PRESETS {
         options.push(preset.into());
+        choices.push(ApnChoice::Preset(preset));
     }
-    let (selected, label) = match apn {
-        None => (0, SharedString::from("自动")),
-        Some(value) => {
+
+    let (selected, label) = if let Some(pos) =
+        active_id.and_then(|id| profiles.iter().position(|p| p.id == id))
+    {
+        let idx = 1 + pos;
+        let display = active_name
+            .map(|n| readable(n, ""))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| options[idx].clone());
+        (idx as i32, display)
+    } else if let Some(name) = active_name {
+        let display = readable(name, "");
+        if !display.is_empty() {
+            (-1, display)
+        } else if let Some(value) = apn {
             if let Some(pos) = APN_PRESETS
                 .iter()
                 .position(|p| p.eq_ignore_ascii_case(value))
             {
-                ((pos + 1) as i32, SharedString::from(APN_PRESETS[pos]))
+                ((presets_start + pos) as i32, SharedString::from(APN_PRESETS[pos]))
+            } else if active_id.is_none() {
+                let raw_display = readable(value, "自定义");
+                let idx = options.len() as i32;
+                options.push(raw_display.clone());
+                choices.push(ApnChoice::CustomRaw(value.to_owned()));
+                (idx, raw_display)
             } else {
-                let display = readable(value, "自定义");
-                options.push(display.clone());
-                ((APN_PRESETS.len() + 1) as i32, display)
+                (-1, readable(value, "自定义"))
+            }
+        } else {
+            (-1, SharedString::from("自定义"))
+        }
+    } else {
+        match apn {
+            None => (0, SharedString::from("自动")),
+            Some(value) => {
+                if let Some(pos) = APN_PRESETS
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(value))
+                {
+                    ((presets_start + pos) as i32, SharedString::from(APN_PRESETS[pos]))
+                } else if active_id.is_none() {
+                    let display = readable(value, "自定义");
+                    let idx = options.len() as i32;
+                    options.push(display.clone());
+                    choices.push(ApnChoice::CustomRaw(value.to_owned()));
+                    (idx, display)
+                } else {
+                    (-1, readable(value, "自定义"))
+                }
             }
         }
     };
+
     ui.set_apn_options(Rc::new(VecModel::from(options)).into());
     ui.set_apn_selected(selected);
     ui.set_apn_label(label);
+    choices
+}
+
+pub fn set_apn_from_modem(ui: &MainWindow, modem: &ModemTelemetry) -> Vec<ApnChoice> {
+    set_apn(
+        ui,
+        &modem.apn_profiles,
+        modem.active_apn_id.as_deref(),
+        modem.active_apn_name.as_deref(),
+        modem.apn.as_deref(),
+    )
 }
 
 pub fn format_msisdn(raw: &str) -> Option<String> {
@@ -686,7 +784,7 @@ pub fn telemetry_with_history_flag(
     ui: &MainWindow,
     s: &TelemetrySnapshot,
     has_history_total: bool,
-) {
+) -> Vec<ApnChoice> {
     update_clock(ui);
     ui.set_wan_connected(s.modem.connected);
     ui.set_wan_v4(
@@ -708,7 +806,7 @@ pub fn telemetry_with_history_flag(
         s.modem.high_speed_rail,
         s.modem.hst_detected,
     );
-    set_apn(ui, s.modem.apn.as_deref());
+    let apn_choices = set_apn_from_modem(ui, &s.modem);
 
     let cell = s.modem.primary.as_ref();
     let rat = cell.and_then(|c| c.rat);
@@ -1263,6 +1361,7 @@ pub fn telemetry_with_history_flag(
     };
     ui.set_status_subtitle(subtitle.into());
     sync_status_title(ui);
+    apn_choices
 }
 
 pub fn proxy_engine_label(engine: ProxyEngine) -> &'static str {

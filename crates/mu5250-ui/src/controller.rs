@@ -12,10 +12,9 @@ use mu5250_proto::{
     esim::{EsimProfile, SimKind, SimSlot, SimSlotInfo},
     ipc::{ErrorCode, ProxyGroupInfo},
     sms::{SmsDirection, SmsMessage},
-    telemetry::{DeviceIdentity, TrafficHistory, WifiClient},
+    telemetry::{ApnProfileSummary, DeviceIdentity, TrafficHistory, WifiClient},
     IpcEvent, IpcRequest, IpcResponse,
 };
-use slint::Model;
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
@@ -30,6 +29,8 @@ pub struct Controller {
     sms_messages: Vec<SmsMessage>,
     carrier: Option<String>,
     active_esim_profile: Option<String>,
+    apn_profiles: Vec<ApnProfileSummary>,
+    apn_choices: Vec<model::ApnChoice>,
     wifi_clients: Vec<WifiClient>,
     wifi_blacklist: Vec<String>,
     wifi_enabled: bool,
@@ -71,6 +72,8 @@ impl Default for Controller {
             sms_messages: Vec::new(),
             carrier: None,
             active_esim_profile: None,
+            apn_profiles: Vec::new(),
+            apn_choices: model::default_apn_choices(),
             wifi_clients: Vec::new(),
             wifi_blacklist: Vec::new(),
             wifi_enabled: true,
@@ -360,12 +363,23 @@ impl Controller {
                 enabled: value != 0,
             },
             Action::Apn => {
-                let apn = if value <= 0 {
-                    None
-                } else {
-                    Some(ui.get_apn_options().row_data(index)?.to_string())
-                };
-                SetApn { apn }
+                if ui.get_stock_mode() {
+                    self.toast(ui, "原厂模式只读", true);
+                    return None;
+                }
+                let idx = usize::try_from(value).ok()?;
+                match self.apn_choices.get(idx)? {
+                    model::ApnChoice::Auto => SelectApnProfile { id: None },
+                    model::ApnChoice::Profile(id) => SelectApnProfile {
+                        id: Some(id.clone()),
+                    },
+                    model::ApnChoice::Preset(apn) => SetApn {
+                        apn: Some((*apn).into()),
+                    },
+                    model::ApnChoice::CustomRaw(apn) => SetApn {
+                        apn: Some(apn.clone()),
+                    },
+                }
             }
             Action::Wifi => SetWifiEnabled {
                 enabled: value != 0,
@@ -752,6 +766,8 @@ impl Controller {
                     self.slots.clear();
                     self.carrier = None;
                     self.active_esim_profile = None;
+                    self.apn_profiles.clear();
+                    self.apn_choices = model::set_apn(ui, &[], None, None, None);
                     self.wifi_clients.clear();
                     self.wifi_blacklist.clear();
                     self.traffic_history = None;
@@ -787,6 +803,7 @@ impl Controller {
             | Reply(_, IpcResponse::Status { snapshot }) => {
                 self.carrier = snapshot.modem.carrier.clone();
                 self.active_esim_profile = snapshot.modem.active_esim_profile.clone();
+                self.apn_profiles = snapshot.modem.apn_profiles.clone();
                 self.wifi_enabled = snapshot.wifi.enabled;
                 if let Some(ssid) = &snapshot.wifi.ssid {
                     if !ssid.is_empty() {
@@ -813,7 +830,11 @@ impl Controller {
                     .push((snapshot.traffic.downlink_bps as f64 / 1e6) as f32);
                 let accent = wallpaper::theme(self.wallpaper_id).accent;
                 ui.set_waveform(self.waveform.render(accent));
-                model::telemetry_with_history_flag(ui, &snapshot, self.traffic_history.is_some());
+                self.apn_choices = model::telemetry_with_history_flag(
+                    ui,
+                    &snapshot,
+                    self.traffic_history.is_some(),
+                );
                 if !snapshot.proxy.running {
                     self.clear_proxy_groups(ui);
                 } else if snapshot.proxy.current_node.is_none() {
@@ -1071,7 +1092,32 @@ impl Controller {
                         return vec![GetStatus];
                     }
                     SetDataRoaming { enabled } => ui.set_roaming_enabled(enabled),
-                    SetApn { apn } => model::set_apn(ui, apn.as_deref()),
+                    SetApn { apn } => {
+                        self.apn_choices = model::set_apn(
+                            ui,
+                            &self.apn_profiles,
+                            None,
+                            None,
+                            apn.as_deref(),
+                        );
+                        return vec![GetStatus];
+                    }
+                    SelectApnProfile { id } => {
+                        let active_name = id.as_deref().and_then(|target| {
+                            self.apn_profiles
+                                .iter()
+                                .find(|p| p.id == target)
+                                .map(|p| p.name.as_str())
+                        });
+                        self.apn_choices = model::set_apn(
+                            ui,
+                            &self.apn_profiles,
+                            id.as_deref(),
+                            active_name,
+                            None,
+                        );
+                        return vec![GetStatus];
+                    }
                     SetChargePolicy { policy } => ui.set_charge(policy as i32),
                     SwapTypecPowerRole { to_source } => {
                         ui.set_typec_attached(true);

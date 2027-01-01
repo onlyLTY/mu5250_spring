@@ -303,6 +303,9 @@ export component MainWindow inherits Window {
     private property <length> proxy-card3-height:
         !root.proxy-running || root.proxy-groups.length == 0 ? 104px :
         root.proxy-nodes-y + max(1, root.proxy-nodes.length) * 48px + 10px;
+    private property <length> apn-viewport-h: root.apn-options.length * 46px;
+    private property <length> apn-list-h: min(root.apn-viewport-h, 276px);
+    private property <bool> apn-scrollable: root.apn-options.length > 6;
 
     function open-page(target: int, prev: int) {
         if GestureGuard.suppress-click {
@@ -3824,7 +3827,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        // APN picker modal
+        // APN picker modal (capped height with internal Flickable for long custom lists)
         if root.apn-picker: Rectangle {
             width: 320px;
             height: 480px;
@@ -3833,7 +3836,7 @@ export component MainWindow inherits Window {
             GlassCard {
                 x: 20px;
                 width: 280px;
-                height: 108px + root.apn-options.length * 46px;
+                height: 110px + root.apn-list-h;
                 y: (480px - self.height) / 2;
                 radius: 20px;
                 fill: Palette.glass-bg-strong;
@@ -3847,22 +3850,55 @@ export component MainWindow inherits Window {
                     horizontal-alignment: center;
                     text: "选择 APN";
                 }
-                for opt[i] in root.apn-options: GlassButton {
+                if root.apn-scrollable: Rectangle {
                     x: 14px;
-                    y: 48px + i * 46px;
+                    y: 44px;
                     width: 252px;
-                    height: 40px;
-                    radius: 13px;
-                    label: opt;
-                    selected: root.apn-selected == i;
-                    tapped => {
-                        root.apn-picker = false;
-                        root.action(Action.apn, i);
+                    height: 1px;
+                    background: Palette.divider;
+                }
+                apn-flick := Flickable {
+                    x: 14px;
+                    y: 48px;
+                    width: 252px;
+                    height: root.apn-list-h;
+                    viewport-width: self.width;
+                    viewport-height: root.apn-viewport-h;
+                    for opt[i] in root.apn-options: GlassButton {
+                        x: 0px;
+                        y: i * 46px;
+                        width: 252px;
+                        height: 40px;
+                        radius: 13px;
+                        label: opt;
+                        selected: root.apn-selected == i;
+                        tapped => {
+                            root.apn-picker = false;
+                            root.action(Action.apn, i);
+                        }
                     }
+                }
+                if root.apn-scrollable: Rectangle {
+                    private property <length> max-scroll: max(1px, root.apn-viewport-h - root.apn-list-h);
+                    private property <length> thumb-h: max(28px, root.apn-list-h * (root.apn-list-h / root.apn-viewport-h));
+                    private property <float> scroll-frac: clamp(-apn-flick.viewport-y / self.max-scroll, 0, 1);
+                    x: 271px;
+                    y: 48px + (root.apn-list-h - self.thumb-h) * self.scroll-frac;
+                    width: 3px;
+                    height: self.thumb-h;
+                    border-radius: 1.5px;
+                    background: #ffffff52;
+                }
+                if root.apn-scrollable: Rectangle {
+                    x: 14px;
+                    y: 51px + root.apn-list-h;
+                    width: 252px;
+                    height: 1px;
+                    background: Palette.divider;
                 }
                 GlassButton {
                     x: 14px;
-                    y: 54px + root.apn-options.length * 46px;
+                    y: 56px + root.apn-list-h;
                     width: 252px;
                     height: 40px;
                     radius: 13px;

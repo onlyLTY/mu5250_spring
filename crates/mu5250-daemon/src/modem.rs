@@ -11,7 +11,7 @@ use mu5250_qmi::{
     euicc::{Es9Client, EuiccManager, TrustProfile},
     nas::{self, CellLocation, HstInfo, NrCa, QosInfo, Registration},
     uim::Uim,
-    wds::{DialOptions, PacketStatus, Settings, WdsDialer},
+    wds::{PacketStatus, ProfileDialOptions, Settings, WdsDialer},
     wms::{assemble, pdu, Incoming, Part, SmsRecord, Wms},
 };
 use mu5250_sys::ipa;
@@ -22,6 +22,20 @@ mod sms;
 #[cfg(test)]
 pub(crate) use sms::tests as sms_tests;
 pub(super) use sms::Sms;
+
+pub(super) fn dial_options(c: &ModemConfig) -> ProfileDialOptions {
+    let mut opt = ProfileDialOptions {
+        apn: c.effective_apn().map(str::to_owned),
+        ..Default::default()
+    };
+    if let Some(profile) = c.active_apn_profile() {
+        opt.username.clone_from(&profile.username);
+        opt.password = profile.password.as_ref().map(|p| p.expose().to_owned());
+        opt.auth = profile.auth;
+        opt.ip_type = profile.ip_type;
+    }
+    opt
+}
 
 pub struct Link {
     dialer: WdsDialer,
@@ -37,10 +51,9 @@ impl Link {
             tracing::debug!("开启基带 QoS 日志缓存失败，{e:#}");
         }
         let settings = dialer
-            .dial(&DialOptions {
-                apn: c.apn.clone(),
+            .dial(ProfileDialOptions {
                 subscription,
-                profile: None,
+                ..dial_options(c)
             })
             .await?;
         let events = dialer.subscribe();

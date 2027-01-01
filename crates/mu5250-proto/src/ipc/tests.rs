@@ -190,6 +190,13 @@ fn snapshot() -> Box<TelemetrySnapshot> {
             high_speed_rail: true,
             hst_detected: true,
             apn: Some("cmnet".into()),
+            active_apn_id: Some("sim-1".into()),
+            active_apn_name: Some("移动".into()),
+            apn_profiles: vec![ApnProfileSummary {
+                id: "sim-1".into(),
+                name: "移动".into(),
+                apn: "cmnet".into(),
+            }],
             qos_5qi: Some(8),
             ambr_dl_kbps: Some(500_000),
             ambr_ul_kbps: Some(100_000),
@@ -346,11 +353,56 @@ fn modem_settings_wire_format_and_validation() {
 }
 
 #[test]
+fn apn_profile_requests_validate_and_roundtrip() {
+    use IpcRequest::*;
+    let upsert: IpcRequest = serde_json::from_str(
+        r#"{"op":"upsert_apn_profile","profile":{"id":"sim-1","name":"旅行","apn":"net","auth":"pap","password":"secret","ip_type":"ipv4"}}"#,
+    ).unwrap();
+    assert!(matches!(
+        &upsert,
+        UpsertApnProfile {
+            activate: false,
+            preserve_password: false,
+            ..
+        }
+    ));
+    roundtrip(request(upsert));
+    for id in ["", "a b", "../", &"x".repeat(49), "sim-1"] {
+        for req in [
+            DeleteApnProfile { id: id.into() },
+            SelectApnProfile {
+                id: Some(id.into()),
+            },
+            UpsertApnProfile {
+                profile: ApnProfile {
+                    id: id.into(),
+                    name: "旅行".into(),
+                    apn: "cmnet".into(),
+                    ..Default::default()
+                },
+                activate: true,
+                preserve_password: true,
+            },
+        ] {
+            if id == "sim-1" {
+                roundtrip(request(req));
+            } else {
+                assert!(req.validate().is_err());
+            }
+        }
+    }
+    roundtrip(request(SelectApnProfile { id: None }));
+}
+
+#[test]
 fn old_snapshots_default_missing_fields() {
     let mut value = serde_json::to_value(snapshot()).unwrap();
     let modem = value["modem"].as_object_mut().unwrap();
     for field in [
         "apn",
+        "active_apn_id",
+        "active_apn_name",
+        "apn_profiles",
         "roaming_enabled",
         "high_speed_rail",
         "high_speed_rail_mode",
@@ -371,6 +423,9 @@ fn old_snapshots_default_missing_fields() {
     let old: TelemetrySnapshot = serde_json::from_value(value).unwrap();
     assert!(old.modem.connected);
     assert_eq!(old.modem.apn, None);
+    assert_eq!(old.modem.active_apn_id, None);
+    assert_eq!(old.modem.active_apn_name, None);
+    assert!(old.modem.apn_profiles.is_empty());
     assert!(!old.modem.roaming_enabled);
     assert!(!old.modem.high_speed_rail);
     assert_eq!(old.modem.high_speed_rail_mode, HighSpeedRailMode::Off);

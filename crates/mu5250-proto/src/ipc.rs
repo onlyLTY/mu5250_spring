@@ -1,8 +1,8 @@
 //! Unix Domain Socket 上的 NDJSON 协议。客户端按 id 匹配响应，事件可穿插在响应之间。
 
 use crate::config::{
-    valid_mac, BandSelection, ChargePolicy, HighSpeedRailMode, NetworkMode, ProxyEngine, ProxyMode,
-    UsbMode, WifiBand, WifiBandwidth, WifiConfig,
+    valid_apn, valid_apn_id, valid_mac, ApnProfile, BandSelection, ChargePolicy, HighSpeedRailMode,
+    NetworkMode, ProxyEngine, ProxyMode, UsbMode, WifiBand, WifiBandwidth, WifiConfig,
 };
 use crate::esim::{ActivationCode, EsimNotification, EsimProfile, EuiccInfo, SimSlot, SimSlotInfo};
 use crate::sms::{SendSmsRequest, SmsMessage};
@@ -53,6 +53,19 @@ pub enum IpcRequest {
     },
     SetApn {
         apn: Option<String>,
+    },
+    UpsertApnProfile {
+        profile: ApnProfile,
+        #[serde(default)]
+        activate: bool,
+        #[serde(default)]
+        preserve_password: bool,
+    },
+    DeleteApnProfile {
+        id: String,
+    },
+    SelectApnProfile {
+        id: Option<String>,
     },
     SetNetworkMode {
         mode: NetworkMode,
@@ -350,10 +363,12 @@ impl IpcRequest {
         use IpcRequest::*;
         let reason = match self {
             Subscribe { interval_ms: 0 } => "订阅间隔必须大于零",
-            SetApn { apn: Some(s) }
-                if !(1..=64).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_graphic()) =>
-            {
+            SetApn { apn: Some(s) } if !valid_apn(s) => {
                 "APN 须为 1 至 64 个可打印的非空白 ASCII 字符"
+            }
+            UpsertApnProfile { profile, .. } if profile.validate().is_err() => "APN 配置无效",
+            DeleteApnProfile { id } | SelectApnProfile { id: Some(id) } if !valid_apn_id(id) => {
+                "APN 配置 ID 无效"
             }
             LockBands { bands }
                 if (bands.lte.is_empty() && bands.nr.is_empty())

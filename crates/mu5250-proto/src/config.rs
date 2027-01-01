@@ -119,11 +119,98 @@ pub struct BandSelection {
     pub nr: Vec<u16>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApnAuth {
+    #[default]
+    None,
+    Pap,
+    Chap,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApnIpType {
+    #[default]
+    Ipv4v6,
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApnProfile {
+    pub id: String,
+    pub name: String,
+    pub apn: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<SecretString>,
+    #[serde(default)]
+    pub auth: ApnAuth,
+    #[serde(default)]
+    pub ip_type: ApnIpType,
+}
+
+pub(crate) fn valid_apn(apn: &str) -> bool {
+    (1..=64).contains(&apn.len()) && apn.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub(crate) fn valid_apn_id(id: &str) -> bool {
+    (1..=48).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn valid_apn_credential(value: &str) -> bool {
+    (1..=64).contains(&value.len()) && value.bytes().all(|b| (b' '..=b'~').contains(&b))
+}
+
+impl ApnProfile {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !valid_apn_id(&self.id) {
+            return Err(ConfigError::Invalid("APN 配置 ID 无效"));
+        }
+        if self.name.trim().is_empty()
+            || self.name.chars().count() > 48
+            || self.name.contains(char::is_control)
+        {
+            return Err(ConfigError::Invalid("APN 配置名称无效"));
+        }
+        if !valid_apn(&self.apn) {
+            return Err(ConfigError::Invalid(
+                "APN 须为 1 至 64 个可打印的非空白 ASCII 字符",
+            ));
+        }
+        if self
+            .username
+            .as_deref()
+            .is_some_and(|u| !valid_apn_credential(u))
+            || self
+                .password
+                .as_ref()
+                .is_some_and(|p| !valid_apn_credential(p.expose()))
+        {
+            return Err(ConfigError::Invalid(
+                "APN 用户名和密码须为 1 至 64 个可打印 ASCII 字符",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModemConfig {
     pub network_mode: NetworkMode,
     pub apn: Option<String>,
+    #[serde(default)]
+    pub active_apn_id: Option<String>,
+    #[serde(default)]
+    pub apn_profiles: Vec<ApnProfile>,
     pub bands: BandSelection,
     pub roaming: bool,
     #[serde(default)]
@@ -131,6 +218,43 @@ pub struct ModemConfig {
 }
 
 impl ModemConfig {
+    pub const MAX_APN_PROFILES: usize = 32;
+
+    pub fn active_apn_profile(&self) -> Option<&ApnProfile> {
+        let id = self.active_apn_id.as_deref()?;
+        self.apn_profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn effective_apn(&self) -> Option<&str> {
+        self.active_apn_profile()
+            .map(|p| p.apn.as_str())
+            .or(self.apn.as_deref())
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.apn.as_deref().is_some_and(|s| !valid_apn(s)) {
+            return Err(ConfigError::Invalid(
+                "APN 须为 1 至 64 个可打印的非空白 ASCII 字符",
+            ));
+        }
+        if self.apn_profiles.len() > Self::MAX_APN_PROFILES {
+            return Err(ConfigError::Invalid("最多保存 32 条 APN 配置"));
+        }
+        for (i, profile) in self.apn_profiles.iter().enumerate() {
+            profile.validate()?;
+            if self.apn_profiles[..i].iter().any(|p| p.id == profile.id) {
+                return Err(ConfigError::Invalid("APN 配置 ID 重复"));
+            }
+        }
+        if self.active_apn_id.is_some() && self.active_apn_profile().is_none() {
+            return Err(ConfigError::Invalid("未找到该 APN 配置"));
+        }
+        if self.bands.lte.contains(&0) || self.bands.nr.contains(&0) {
+            return Err(ConfigError::Invalid("频段编号须大于零"));
+        }
+        Ok(())
+    }
+
     pub const HSR_LTE_BANDS: &'static [u16] = &[1, 3, 8, 28];
     pub const HSR_NR_BANDS: &'static [u16] = &[1, 3, 8, 28];
 
@@ -427,6 +551,9 @@ impl WifiConfig {
 impl AppConfig {
     pub fn redacted(&self) -> Self {
         let mut config = self.clone();
+        for profile in &mut config.modem.apn_profiles {
+            profile.password = None;
+        }
         config.wifi.passphrase = None;
         config.sms_forward.sendkey = None;
         config.proxy.subscription_url = None;
@@ -434,6 +561,7 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.modem.validate()?;
         self.wifi.validate()?;
         self.sms_forward.validate()?;
         let lan = &self.lan;
@@ -458,9 +586,6 @@ impl AppConfig {
         if self.boot.watchdog_secs == 0 || self.boot.strike_limit == 0 {
             return Err(ConfigError::Invalid("看门狗超时和熔断次数须大于零"));
         }
-        if self.modem.bands.lte.contains(&0) || self.modem.bands.nr.contains(&0) {
-            return Err(ConfigError::Invalid("频段编号须大于零"));
-        }
         Ok(())
     }
 
@@ -470,6 +595,7 @@ impl AppConfig {
             if input.contains("sendkey")
                 || input.contains("scx-")
                 || input.contains("subscription_url")
+                || input.contains("password")
             {
                 let start = error.span().map_or(0, |s| s.start);
                 ConfigError::DecodePrivate(
@@ -511,6 +637,94 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn apn_profiles_roundtrip_and_legacy_defaults() {
+        let mut c = AppConfig::from_toml("[modem]\napn = 'legacy'").unwrap();
+        assert_eq!(c.modem.effective_apn(), Some("legacy"));
+        assert!(c.modem.active_apn_id.is_none() && c.modem.apn_profiles.is_empty());
+        let mut profile: ApnProfile = toml::from_str("id='sim-1'\nname='旅行'\napn='net'").unwrap();
+        assert_eq!(
+            (profile.auth, profile.ip_type),
+            (ApnAuth::None, ApnIpType::Ipv4v6)
+        );
+        profile.username = Some("network user".into());
+        profile.password = Some("private pass".into());
+        profile.auth = ApnAuth::Both;
+        profile.ip_type = ApnIpType::Ipv6;
+        c.modem.active_apn_id = Some(profile.id.clone());
+        c.modem.apn_profiles.push(profile);
+        assert_eq!(c.modem.effective_apn(), Some("net"));
+        let saved = c.to_toml().unwrap();
+        assert_eq!(AppConfig::from_toml(&saved).unwrap(), c);
+        assert!(!c.redacted().to_toml().unwrap().contains("private pass"));
+        assert!(
+            !format!("{:?}", AppConfig::from_toml(&(saved + "bad=")).unwrap_err())
+                .contains("private pass")
+        );
+    }
+
+    #[test]
+    fn apn_validation_rejects_invalid_profiles_and_references() {
+        let p = ApnProfile {
+            id: "a_B-123".into(),
+            name: "移动".repeat(24),
+            apn: "a".repeat(64),
+            ..Default::default()
+        };
+        p.validate().unwrap();
+        for id in ["", "a.b", "空", &"1".repeat(49)] {
+            assert!(ApnProfile {
+                id: id.into(),
+                ..p.clone()
+            }
+            .validate()
+            .is_err());
+        }
+        for name in [" ", "bad\n", &"字".repeat(49)] {
+            assert!(ApnProfile {
+                name: name.into(),
+                ..p.clone()
+            }
+            .validate()
+            .is_err());
+        }
+        for text in ["", "a\0", "a\t", "中文", &"a".repeat(65)] {
+            assert!(ApnProfile {
+                username: Some(text.into()),
+                ..p.clone()
+            }
+            .validate()
+            .is_err());
+            assert!(ApnProfile {
+                password: Some(text.into()),
+                ..p.clone()
+            }
+            .validate()
+            .is_err());
+        }
+        let mut c = AppConfig::default();
+        c.modem.apn = Some("bad apn".into());
+        assert!(c.validate().is_err());
+        c.modem.apn = None;
+        c.modem.active_apn_id = Some(p.id.clone());
+        assert!(c.validate().is_err());
+        c.modem.apn_profiles = vec![p.clone(), p.clone()];
+        assert!(c.validate().is_err());
+        c.modem.apn_profiles.pop();
+        for i in 1..32 {
+            c.modem.apn_profiles.push(ApnProfile {
+                id: i.to_string(),
+                ..p.clone()
+            });
+        }
+        c.validate().unwrap();
+        c.modem.apn_profiles.push(ApnProfile {
+            id: "extra".into(),
+            ..p
+        });
+        assert!(c.validate().is_err());
+    }
+
     #[test]
     fn high_speed_rail_preserves_saved_radio_preferences() {
         let mut modem: ModemConfig = toml::from_str(

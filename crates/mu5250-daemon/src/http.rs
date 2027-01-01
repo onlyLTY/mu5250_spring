@@ -12,7 +12,7 @@ use axum::{
     Extension, Json, Router,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use mu5250_proto::esim::SimSlot;
+use mu5250_proto::esim::{ActivationCode, SimSlot};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +29,9 @@ const POSTS: &[(&str, &str)] = &[
     ("/api/modem/roaming", "set_data_roaming"),
     ("/api/modem/high-speed-rail", "set_high_speed_rail"),
     ("/api/modem/apn", "set_apn"),
+    ("/api/modem/apn/upsert", "upsert_apn_profile"),
+    ("/api/modem/apn/delete", "delete_apn_profile"),
+    ("/api/modem/apn/select", "select_apn_profile"),
     ("/api/modem/mode", "set_network_mode"),
     ("/api/modem/bands", "lock_bands"),
     ("/api/modem/unlock-bands", "unlock_bands"),
@@ -145,6 +148,7 @@ pub fn router(app: App) -> Router {
         )
         .route("/api/ws", get(ws))
         .route("/api/config", get(config).put(save))
+        .route("/api/esim/decode-qr", post(decode_qr))
         .route(
             "/api/traffic/history",
             get(async |State(a): State<App>| dispatch(&a, IpcRequest::GetTrafficHistory).await),
@@ -375,8 +379,88 @@ async fn health(State(app): State<App>) -> impl IntoResponse {
         Json(json!({"ok":ok,"mode":if app.takeover(){"takeover"}else{"monitor"}})),
     )
 }
-async fn config(State(app): State<App>) -> Json<AppConfig> {
-    Json(app.config.borrow().redacted())
+fn extract_lpa(raw: &str) -> Option<String> {
+    const PREFIX: &str = "LPA:1$";
+    let raw = raw.trim();
+    let start = raw
+        .as_bytes()
+        .windows(PREFIX.len())
+        .position(|s| s.eq_ignore_ascii_case(PREFIX.as_bytes()))?;
+    let body = raw[start + PREFIX.len()..].lines().next()?.trim_end();
+    let code = format!("{PREFIX}{body}");
+    // 只有地址时，用空 MatchingID 校验域名，保留二维码里的原始字段。
+    if body.contains('$') {
+        ActivationCode::parse(&code).ok()?;
+    } else {
+        ActivationCode::parse(&format!("{code}$")).ok()?;
+    }
+    Some(code)
+}
+
+fn read_qr(width: usize, height: usize, pixels: &[u8]) -> Option<(String, Option<String>)> {
+    let mut fallback = None;
+    for inverted in [false, true] {
+        let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
+            let p = pixels[y * width + x];
+            if inverted {
+                255 - p
+            } else {
+                p
+            }
+        });
+        for grid in image.detect_grids() {
+            if let Ok((_, raw)) = grid.decode() {
+                if let Some(lpa) = extract_lpa(&raw) {
+                    return Some((raw, Some(lpa)));
+                }
+                fallback.get_or_insert(raw);
+            }
+        }
+        if fallback.is_some() {
+            break;
+        }
+    }
+    fallback.map(|raw| (raw, None))
+}
+
+async fn decode_qr(body: Bytes) -> Response {
+    let invalid =
+        |message: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response();
+    let Some((&[a, b, c, d, e, f, g, h], pixels)) = body.split_first_chunk::<8>() else {
+        return invalid("灰度帧缺少宽度或高度");
+    };
+    let width = u32::from_le_bytes([a, b, c, d]) as usize;
+    let height = u32::from_le_bytes([e, f, g, h]) as usize;
+    if !(16..=1600).contains(&width)
+        || !(16..=1600).contains(&height)
+        || pixels.len() != width * height
+    {
+        return invalid("灰度帧宽高须为 16 至 1600，像素字节数须等于宽度乘以高度");
+    }
+    match tokio::task::spawn_blocking(move || read_qr(width, height, &body[8..])).await {
+        Ok(Some((raw, lpa))) => Json(json!({"ok":true, "raw":raw, "lpa":lpa})).into_response(),
+        Ok(None) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error":"未识别到二维码，请对准二维码重新拍摄或裁切后重试"})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"二维码解码失败"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn config(State(app): State<App>) -> Json<Value> {
+    let current = app.config.borrow();
+    let mut value = json!(current.redacted());
+    for (i, profile) in current.modem.apn_profiles.iter().enumerate() {
+        let view = &mut value["modem"]["apn_profiles"][i];
+        view.as_object_mut().unwrap().remove("password");
+        view["has_password"] = json!(profile.password.is_some());
+    }
+    Json(value)
 }
 async fn get_forward(State(app): State<App>) -> Json<Value> {
     Json(json!({"forward":app.forward_status()}))
@@ -426,7 +510,15 @@ fn done(result: Result<()>) -> Response {
         Err(e) => error(ErrorCode::InvalidRequest, e),
     })
 }
-async fn save(State(app): State<App>, Json(value): Json<Value>) -> Response {
+async fn save(State(app): State<App>, Json(mut value): Json<Value>) -> Response {
+    if let Some(profiles) = value
+        .pointer_mut("/modem/apn_profiles")
+        .and_then(Value::as_array_mut)
+    {
+        for profile in profiles.iter_mut().filter_map(Value::as_object_mut) {
+            profile.remove("has_password");
+        }
+    }
     let keep_forward = value.get("sms_forward").is_none();
     let Ok(c) = serde_json::from_value(value) else {
         return reply(error(ErrorCode::InvalidRequest, "配置参数无效"));
@@ -868,6 +960,233 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WireMessage};
+
+    async fn api_request(
+        routes: &Router,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: impl Into<Body>,
+    ) -> (u16, Value) {
+        let mut req = axum::extract::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost");
+        if !token.is_empty() {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        if method == "PUT" {
+            req = req.header("content-type", "application/json");
+        }
+        let res = routes
+            .clone()
+            .oneshot(req.body(body.into()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            },
+        )
+    }
+
+    fn qr_frame(raw: &str, inverted: bool) -> Vec<u8> {
+        let qr = qrcode::QrCode::new(raw).unwrap();
+        let size = (qr.width() + 8) * 6;
+        let mut frame = (size as u32).to_le_bytes().repeat(2);
+        for y in 0..size {
+            for x in 0..size {
+                let inside = 4..qr.width() + 4;
+                let dark = inside.contains(&(x / 6))
+                    && inside.contains(&(y / 6))
+                    && qr[(x / 6 - 4, y / 6 - 4)] == qrcode::Color::Dark;
+                frame.push(if dark ^ inverted { 0 } else { 255 });
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn lpa_prefix_is_normalized_without_changing_matching_id() {
+        assert_eq!(
+            extract_lpa("  lPa:1$smdp.example.com$Test-Case \n").as_deref(),
+            Some("LPA:1$smdp.example.com$Test-Case")
+        );
+        assert_eq!(
+            extract_lpa("LPA:1$smdp.example.com").as_deref(),
+            Some("LPA:1$smdp.example.com")
+        );
+        for invalid in [
+            "",
+            "LPA:1$",
+            "LPA:1$$token",
+            "LPA:1$ $foo",
+            "LPA:2$smdp.example.com$foo",
+        ] {
+            assert_eq!(extract_lpa(invalid), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn esim_qr_decodes_canvas_frames_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Mode::Monitor,
+            dir.path().join("config.toml"),
+            AppConfig::default(),
+        )
+        .unwrap();
+        let token = app.auth.login("mu5250".into()).await.unwrap();
+        let routes = router(app);
+        let path = "/api/esim/decode-qr";
+        let post = |frame| api_request(&routes, &token, "POST", path, frame);
+        let code = "LPA:1$smdp.example.com$TEST-MATCHING-ID";
+        assert_eq!(
+            api_request(&routes, "", "POST", path, qr_frame(code, false))
+                .await
+                .0,
+            401
+        );
+        for inverted in [false, true] {
+            assert_eq!(
+                post(qr_frame(code, inverted)).await,
+                (200, json!({"ok":true, "raw":code, "lpa":code}))
+            );
+        }
+        let raw = "https://example.com/info";
+        assert_eq!(
+            post(qr_frame(raw, false)).await,
+            (200, json!({"ok":true, "raw":raw, "lpa":null}))
+        );
+        let mut blank = 64u32.to_le_bytes().repeat(2);
+        blank.resize(8 + 64 * 64, 255);
+        assert_eq!(
+            post(blank.clone()).await,
+            (
+                422,
+                json!({"error":"未识别到二维码，请对准二维码重新拍摄或裁切后重试"})
+            )
+        );
+        blank.pop();
+        for invalid in [
+            vec![0; 7],
+            15u32.to_le_bytes().repeat(2),
+            1601u32.to_le_bytes().repeat(2),
+            blank,
+        ] {
+            let (status, value) = post(invalid).await;
+            assert_eq!(status, 400);
+            assert!(value["error"].is_string());
+        }
+        assert_eq!(post(vec![0; 2 * 1024 * 1024 + 1]).await.0, 413);
+    }
+
+    #[tokio::test]
+    async fn apn_profile_routes_persist_switch_and_redact_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let app = App::new(Mode::Takeover, path.clone(), AppConfig::default()).unwrap();
+        app.snapshot.send_modify(|s| s.modem.roaming = Some(true));
+        let token = app.auth.login("mu5250".into()).await.unwrap();
+        let routes = router(app.clone());
+        let post = |path: &'static str, data: Value| {
+            api_request(&routes, &token, "POST", path, data.to_string())
+        };
+        let upsert = "/api/modem/apn/upsert";
+        let select = "/api/modem/apn/select";
+        let delete = "/api/modem/apn/delete";
+        let mut p = json!({"id":"a","name":"移动","apn":"cmnet","username":"user","password":"secret","auth":"both","ip_type":"ipv6"});
+        assert_eq!(
+            post(upsert, json!({"profile":p,"activate":true})).await.0,
+            200
+        );
+        assert_eq!(app.status().modem.active_apn_name.as_deref(), Some("移动"));
+        assert_eq!(
+            post(
+                upsert,
+                json!({"profile":{"id":"b","name":"联通","apn":"3gnet"}})
+            )
+            .await
+            .0,
+            200
+        );
+        let (status, view) =
+            api_request(&routes, &token, "GET", "/api/config", Body::empty()).await;
+        assert_eq!(status, 200);
+        let profiles = &view["modem"]["apn_profiles"];
+        assert_eq!(profiles[0]["has_password"], true);
+        assert_eq!(profiles[1]["has_password"], false);
+        assert!(profiles[0].get("password").is_none() && !view.to_string().contains("secret"));
+        assert_eq!(
+            api_request(&routes, &token, "PUT", "/api/config", view.to_string())
+                .await
+                .0,
+            200
+        );
+        p["name"] = json!("移动 2");
+        p.as_object_mut().unwrap().remove("password");
+        assert_eq!(
+            post(upsert, json!({"profile":p, "preserve_password":true}))
+                .await
+                .0,
+            200
+        );
+        let saved = AppConfig::load(&path).unwrap();
+        let opt = modem::dial_options(&saved.modem);
+        assert_eq!(opt.apn.as_deref(), Some("cmnet"));
+        assert_eq!(opt.username.as_deref(), Some("user"));
+        assert_eq!(opt.password.as_deref(), Some("secret"));
+        assert_eq!((opt.auth, opt.ip_type), (ApnAuth::Both, ApnIpType::Ipv6));
+        let reloaded = App::new(Mode::Monitor, path.clone(), saved).unwrap();
+        let m = reloaded.status().modem;
+        assert_eq!(m.active_apn_name.as_deref(), Some("移动 2"));
+        assert_eq!(m.active_apn_id.as_deref(), Some("a"));
+        assert_eq!(m.apn.as_deref(), Some("cmnet"));
+        for req in [
+            IpcRequest::SelectApnProfile { id: None },
+            IpcRequest::DeleteApnProfile { id: "a".into() },
+            IpcRequest::UpsertApnProfile {
+                profile: serde_json::from_value(p.clone()).unwrap(),
+                activate: false,
+                preserve_password: false,
+            },
+        ] {
+            assert!(matches!(
+                reloaded.dispatch(1, req).await,
+                IpcResponse::Error {
+                    code: ErrorCode::Unsupported,
+                    ..
+                }
+            ));
+        }
+        let mut config = reloaded.config();
+        config.modem.apn_profiles[0].name = "changed".into();
+        assert!(reloaded.configure(config).await.is_err());
+        assert_eq!(post(upsert, json!({"profile":p})).await.0, 200);
+        assert!(app.config().modem.apn_profiles[0].password.is_none());
+        for route in [delete, select] {
+            let (status, error) = post(route, json!({"id":"missing"})).await;
+            assert_eq!(status, 400);
+            assert_eq!(error["message"], "未找到该 APN 配置");
+        }
+        assert_eq!(post(select, json!({"id":"b"})).await.0, 200);
+        assert_eq!(app.status().modem.apn.as_deref(), Some("3gnet"));
+        assert_eq!(post("/api/modem/apn", json!({"apn":"quick"})).await.0, 200);
+        assert!(app.status().modem.active_apn_id.is_none());
+        assert_eq!(post(select, json!({"id":null})).await.0, 200);
+        assert!(app.status().modem.apn.is_none());
+        assert_eq!(post(select, json!({"id":"a"})).await.0, 200);
+        assert_eq!(post(delete, json!({"id":"a"})).await.0, 200);
+        let saved = AppConfig::load(&path).unwrap();
+        assert_eq!(saved.modem.apn_profiles.len(), 1);
+        assert!(saved.modem.active_apn_id.is_none());
+        assert!(app.status().modem.apn.is_none());
+    }
 
     #[tokio::test]
     async fn power_routes_authenticate_validate_and_publish_live_state() {
